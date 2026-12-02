@@ -2,11 +2,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { absolute, checkFormat, confined, documentPath } from '../shared/path-guard';
+import { absolute, assetExtensions, checkFormat, confined, documentPath } from '../shared/path-guard';
 import { remember } from '../shared/context-discovery';
 import { readState, stateDir, writeState } from '../shared/state-store';
 import { exportHeadless, saveExport, themeFor } from '../shared/cli-runner';
 import { reveal } from '../shared/reveal-file';
+import { DEFAULT_SETTINGS, normalizeSetting, type SettingKey } from '../../../src/config/settings.generated';
 import { lookup, register } from './doc-registry';
 
 const exportsById = new Map<string, string>();
@@ -63,6 +64,14 @@ export async function rpc(type: string, id: string, p: Params) {
       writeState('watchDirs', [...new Set([...readState<string[]>('watchDirs', []), dir])]);
       return null;
     }
+    case 'SAVE_SETTING': {
+      const key = String(p.key) as SettingKey;
+      if (!Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS, key)) throw new Error('Unknown setting');
+      const data = settings();
+      const current = data.markdownViewerSettings as Record<string, unknown> | undefined;
+      writeState('settings', { ...data, markdownViewerSettings: { ...current, [key]: normalizeSetting(key, p.value) } });
+      return null;
+    }
     case 'STORAGE_GET': {
       const data = settings();
       const keys = Array.isArray(p.keys) ? p.keys : [p.keys];
@@ -80,11 +89,15 @@ export async function rpc(type: string, id: string, p: Params) {
       const file = confined(dirname(lookup(id)), String(p.path));
       return readFileSync(file, p.binary ? 'base64' : 'utf8');
     }
+    case 'DOWNLOAD_FILE':
     case 'SAVE_EXPORT':
     case 'EXPORT_PDF': {
       const source = lookup(id);
-      const format = checkFormat(type === 'EXPORT_PDF' ? 'pdf' : p.format);
-      const target = type === 'EXPORT_PDF' ? await exportHeadless(source, dirname(source), format, themeFor(p.theme))
+      const mime = String(p.mimeType);
+      if (type === 'DOWNLOAD_FILE' && !Object.prototype.hasOwnProperty.call(assetExtensions, mime)) throw new Error('Unsupported download type');
+      const format = type === 'DOWNLOAD_FILE' ? assetExtensions[mime as keyof typeof assetExtensions]
+        : checkFormat(type === 'EXPORT_PDF' ? 'pdf' : p.format);
+      const target = type === 'EXPORT_PDF' ? await exportHeadless(source, dirname(source), 'pdf', themeFor(p.theme))
         : await saveExport(source, dirname(source), format, temp => writeFile(temp, Buffer.from(String(p.data), 'base64')));
       const exportId = randomUUID();
       exportsById.set(exportId, target);

@@ -84,7 +84,8 @@ export interface PanelViewerOptions {
    * neither (their content is always plain markdown).
    */
   isSlidevFile?: (filename: string) => boolean;
-  onSlidevFile?: (filename: string, content: string) => void;
+  /** Return false when the shell is unavailable to render the source as Markdown. */
+  onSlidevFile?: (filename: string, content: string) => void | boolean | Promise<void | boolean>;
 }
 
 export interface PanelViewerUpdateOptions {
@@ -187,8 +188,7 @@ export function createPanelViewer(options: PanelViewerOptions): PanelViewerContr
     }
 
     // Slidev hook: the host takes over rendering for .slides.md files.
-    if (isSlidevFile(newFilename)) {
-      onSlidevFile(newFilename, content);
+    if (isSlidevFile(newFilename) && await onSlidevFile(newFilename, content) !== false) {
       return;
     }
 

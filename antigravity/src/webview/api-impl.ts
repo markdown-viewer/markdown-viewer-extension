@@ -1,6 +1,7 @@
 import type { PlatformAPI, ReadFileOptions } from '../../../src/types/platform';
+import type { SettingKey, SettingTypes } from '../../../src/types/settings';
 import type { FileState } from '../../../src/types/core';
-import { CacheService, RendererService, StorageService, createSettingsService } from '../../../src/services';
+import { CacheService, RendererService, StorageService, SettingsService } from '../../../src/services';
 import { BaseDocumentService } from '../../../src/services/document-service';
 import { IframeRenderHost } from '../../../src/renderers/host/iframe-render-host';
 import { ServiceChannel } from '../../../src/messaging/channels/service-channel';
@@ -9,6 +10,11 @@ import { call, docId, request, transport } from './sidecar-transport';
 const channel = new ServiceChannel(transport, { source: 'antigravity' });
 const storage = new StorageService(channel);
 const cache = new CacheService(channel);
+class SidecarSettings extends SettingsService {
+  protected override writeSetting<K extends SettingKey>(key: K, value: SettingTypes[K]) {
+    return call<void>('SAVE_SETTING', { key, value });
+  }
+}
 const positions = new Map<string, FileState>();
 const resource = {
   getURL: (path: string) => '/webview/' + path.replace(/^\/webview\//, ''),
@@ -19,18 +25,26 @@ const resource = {
   },
 };
 
+// Decode the URL path once, before passing a filesystem name to the sidecar.
+export function relativeFilePath(href: string) {
+  const path = href.split(/[?#]/, 1)[0];
+  try { return decodeURIComponent(path); } catch { return path; }
+}
+
 class DocumentService extends BaseDocumentService {
   protected override _needsUriRewrite = true;
   relativeResourceUrl(path: string) {
-    return '/api/doc-asset?' + new URLSearchParams({ docId, rel: decodeURIComponent(path.split('#')[0]) });
+    const hash = path.indexOf('#');
+    return '/api/doc-asset?' + new URLSearchParams({ docId, rel: relativeFilePath(path) })
+      + (hash < 0 ? '' : path.slice(hash));
   }
   readRelativeFile(path: string, options?: ReadFileOptions) {
-    return call<string>('READ_LOCAL_FILE', { path, binary: options?.binary });
+    return call<string>('READ_LOCAL_FILE', { path: relativeFilePath(path), binary: options?.binary });
   }
   readFile(path: string, options?: ReadFileOptions) {
     const url = new URL(path, location.href);
     if (url.pathname === '/api/doc-asset' && url.searchParams.get('docId') === docId) {
-      return this.readRelativeFile(url.searchParams.get('rel') || '', options);
+      return call<string>('READ_LOCAL_FILE', { path: url.searchParams.get('rel'), binary: options?.binary });
     }
     return this.readRelativeFile(path, options);
   }
@@ -39,7 +53,7 @@ class DocumentService extends BaseDocumentService {
 export interface SavedExport { path: string; exportId: string }
 export function createPlatform(onSave: (result: SavedExport) => void) {
   return {
-    platform: 'antigravity' as const, storage, cache, resource, settings: createSettingsService(storage),
+    platform: 'antigravity' as const, storage, cache, resource, settings: new SidecarSettings({ storage }),
     document: new DocumentService(),
     renderer: new RendererService({ cache, createHost: () => new IframeRenderHost({
       source: 'antigravity-parent', fetchHtmlContent: () => resource.fetch('iframe-render.html'),

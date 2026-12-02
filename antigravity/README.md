@@ -31,7 +31,8 @@ default, with numbered suffixes for collisions.
 Settings, pins, the last 20 documents and the render cache are stored under
 `docu-md-antigravity` in Application Support on macOS, LOCALAPPDATA on Windows,
 or XDG_STATE_HOME (default ~/.local/state) on Linux. Set `DOCU_MD_STATE_DIR`
-to an absolute directory to isolate a session.
+to an absolute directory to isolate a session. On macOS and Linux an existing
+override directory must have mode 0700.
 
 Run `npm run test:e2e:antigravity` after building. The suite uses a temporary
 state directory and a loopback sidecar with Playwright and installed Chrome.

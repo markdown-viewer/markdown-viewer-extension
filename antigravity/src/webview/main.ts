@@ -2,7 +2,7 @@ import { initializePanel, panelActions } from '../../../vscode/src/webview/main'
 import Localization from '../../../src/utils/localization';
 import { createExportMenu } from '../../../src/ui/export-menu';
 import { DEFAULT_SETTINGS, type SettingKey } from '../../../src/config/settings.generated';
-import { createPlatform, type SavedExport } from './api-impl';
+import { createPlatform, relativeFilePath, type SavedExport } from './api-impl';
 import { call, docId, request, selectDocument } from './sidecar-transport';
 
 interface DocumentItem { id: string; name: string; uri: string }
@@ -47,8 +47,9 @@ async function refresh(prefer?: string) {
   const conv = currentConversation();
   const context: Context = await (await request('/api/context?' + new URLSearchParams({ conversationId: conv, access }))).json();
   const newPin = context.pin !== pin || conv !== conversation || !docId;
+  const changed = docs.length !== context.docs.length || docs.some((doc, i) => doc.id !== context.docs[i].id);
   docs = context.docs;
-  selector.replaceChildren(...docs.map(doc => { const option = new Option(doc.name, doc.id); option.title = doc.uri; return option; }));
+  if (changed) selector.replaceChildren(...docs.map(doc => { const option = new Option(doc.name, doc.id); option.title = doc.uri; return option; }));
   const target = docs.find(d => d.id === prefer) || docs.find(d => newPin && d.id === context.pinnedId)
     || docs.find(d => conv === conversation && d.id === docId) || docs[0];
   if (target) {
@@ -56,9 +57,11 @@ async function refresh(prefer?: string) {
     selector.value = target.id;
     if (newPin && context.theme && target.id === context.pinnedId) await panelActions.theme(context.theme);
   } else {
-    selectDocument('');
-    rev = '';
-    await panelActions.open({ filename: '', content: '' });
+    if (docId) {
+      selectDocument('');
+      rev = '';
+      await panelActions.open({ filename: '', content: '' });
+    }
     status.textContent = translate('no_file_opened');
   }
   element<HTMLButtonElement>('export').disabled = !target;
@@ -91,6 +94,9 @@ async function poll(generation: number) {
         enqueue(() => render(doc, false));
         return;
       }
+      // A watch timeout also discovers files created since the last listing.
+      enqueue(() => refresh());
+      return;
     } catch (error) {
       if (generation !== revision) return;
       report(error);
@@ -108,21 +114,25 @@ async function start() {
   await initializePanel(platform, {
     sendRequest: call,
     addListener: () => () => {},
-    postMessage(type, payload) {
-      const p = payload as {key: SettingKey | 'locale'; value: never; success: boolean; error: string; path: string};
+    async postMessage(type, payload) {
+      const p = payload as {key: SettingKey | 'locale'; value: never; success: boolean; error: string; path: string; fragment?: string};
       if (type === 'OPEN_URL') {
         const url = new URL((payload as { url: string }).url, location.href);
         if (['http:', 'https:', 'mailto:'].includes(url.protocol)) window.open(url.href, '_blank', 'noopener,noreferrer');
       } else if (type === 'SAVE_SETTING') {
         const key = p.key === 'locale' ? 'preferredLocale' : p.key;
-        if (key in DEFAULT_SETTINGS) void platform.settings.set(key, p.value).then(labels).catch(report);
+        if (key in DEFAULT_SETTINGS) await platform.settings.set(key, p.value).then(labels).catch(report);
       } else if (type.endsWith('_RESULT') && !p.success) report(p.error);
       else if (type === 'OPEN_RELATIVE_FILE') enqueue(async () => {
-        const doc = await call<DocumentItem>('OPEN_RELATIVE', { path: p.path });
+        const doc = await call<DocumentItem>('OPEN_RELATIVE', { path: relativeFilePath(p.path) });
         await refresh(doc.id);
+        if (p.fragment) document.getElementById(p.fragment)?.scrollIntoView();
       });
     },
-  }, { init: () => platform.cache.init() });
+  }, {
+    init: () => platform.cache.init(),
+    onDownload: file => { void call<SavedExport>('DOWNLOAD_FILE', file).then(saved).catch(report); },
+  });
   labels();
   element('context').hidden = false;
   selector.onchange = () => { const id = selector.value; enqueue(() => refresh(id)); };

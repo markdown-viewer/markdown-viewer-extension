@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stateDir, readState } from './state-store';
-import { publish, type ExportFormat } from './path-guard';
+import { publish, type ExportFormat, type OutputExtension } from './path-guard';
 import { DEFAULT_SETTINGS } from '../../../src/config/settings.generated';
 import { EXTENSION_TO_FILE_TYPE } from '../../../src/types/formats';
 import { toFencedCode } from '../../../src/utils/code-preview';
@@ -45,7 +45,7 @@ async function runCli(args: string[], documentDir: string) {
   });
 }
 
-export async function saveExport(source: string, dir: string, format: ExportFormat, generate: (temp: string) => Promise<void>) {
+export async function saveExport(source: string, dir: string, format: OutputExtension, generate: (temp: string) => Promise<void>) {
   const temp = await mkdtemp(join(stateDir, 'export-'));
   try {
     const output = join(temp, 'document.' + format);

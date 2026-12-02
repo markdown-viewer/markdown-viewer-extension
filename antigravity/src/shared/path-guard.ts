@@ -34,13 +34,20 @@ export function confined(root: string, relative: string) {
 export const exportFormats = ['docx', 'epub', 'html', 'pdf'] as const;
 export type ExportFormat = typeof exportFormats[number];
 
+export const assetExtensions = {
+  'image/png': 'png', 'image/svg+xml': 'svg', 'image/jpeg': 'jpg', 'image/gif': 'gif',
+  'image/webp': 'webp', 'image/avif': 'avif', 'application/xml': 'drawio',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
+} as const;
+export type OutputExtension = ExportFormat | typeof assetExtensions[keyof typeof assetExtensions];
+
 export function checkFormat(value: unknown): ExportFormat {
   if (!exportFormats.includes(value as ExportFormat)) throw new Error('Unsupported export format');
   return value as ExportFormat;
 }
 
 // Publish only completed exports and never replace an existing destination.
-export async function publish(temp: string, source: string, dir: string, format: ExportFormat) {
+export async function publish(temp: string, source: string, dir: string, format: OutputExtension) {
   const stem = path.parse(source).name;
   for (let index = 0; ; index++) {
     const name = index ? stem + ' (' + index + ')' : stem;

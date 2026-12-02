@@ -36,7 +36,7 @@ import { createPanelViewer, type PanelViewerController } from '../../../src/core
 import { createSettingsPanel, type SettingsPanel, type ThemeOption, type LocaleOption } from './settings-panel';
 import { createSearchPanel, type SearchPanel, type HighlightMatch, type SearchOptions } from './search-panel';
 import { createTocPanel, type TocPanel } from '../../../src/ui/toc-panel';
-import { setupImageContextMenu } from '../../../src/ui/image-context-menu';
+import { setupImageContextMenu, type ImageContextMenuOptions } from '../../../src/ui/image-context-menu';
 import { setupTableContextMenu } from '../../../src/ui/table-context-menu';
 import { setupDiagramLightbox } from '../../../src/ui/diagram-lightbox';
 import { setupCodeBlockCopy } from '../../../src/ui/code-block-copy';
@@ -109,6 +109,7 @@ let settingsLocalesLoaded = false;
 
 export async function initializePanel(api: PanelPlatform, host: PlatformBridgeAPI, options: {
   init: () => Promise<void>;
+  onDownload?: ImageContextMenuOptions['onDownload'];
   setHostLine?: (key: string, line: number) => void;
 }): Promise<void> {
   globalThis.platform = platform = api;
@@ -139,7 +140,7 @@ export async function initializePanel(api: PanelPlatform, host: PlatformBridgeAP
   currentThemeId = await themeManager.loadSelectedTheme();
 
   // Initialize toolbar and settings panel (after theme is loaded)
-  initializeUI();
+  initializeUI(options.onDownload);
 
   // Shared panel viewer: the document state machine over the unified
   // renderMarkdownFlow (same controller as <markdown-viewer> elements and
@@ -405,7 +406,7 @@ async function handleDocumentUpdate(
  * Slidev hook: .slides.md files render as presentations instead of markdown.
  * Called by the shared panel viewer via isSlidevFile/onSlidevFile.
  */
-async function handleSlidevFile(filename: string, content: string): Promise<void> {
+async function handleSlidevFile(_filename: string, content: string): Promise<boolean> {
   try {
     isSlidevMode = true;
     tocPanel?.setHeadings([]);
@@ -431,15 +432,14 @@ async function handleSlidevFile(filename: string, content: string): Promise<void
       root.appendChild(slidevContainer);
     }
 
-    const baseUri = window.VSCODE_WEBVIEW_BASE_URI;
     const nonce = window.VSCODE_NONCE;
 
     // Cache theme bundles for reuse between getThemeCode and onThemeReady
     let themeBundles: Record<string, { code: string; fonts: Record<string, string>; fontUrl?: string; colorSchema?: string }> | null = null;
     async function fetchBundles() {
       if (!themeBundles) {
-        const resp = await fetch(`${baseUri}/slidev-theme-bundles.json`);
-        if (resp.ok) themeBundles = await resp.json();
+        const json = await platform.resource.fetch('slidev-theme-bundles.json').catch(() => null);
+        if (json) themeBundles = JSON.parse(json);
       }
       return themeBundles;
     }
@@ -469,9 +469,7 @@ async function handleSlidevFile(filename: string, content: string): Promise<void
           }
         },
         getShellHtml: async () => {
-          const resp = await fetch(`${baseUri}/slidev-shell-inline.html`);
-          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-          const html = await resp.text();
+          const html = await platform.resource.fetch('slidev-shell-inline.html');
           return html.replaceAll('__SLIDEV_NONCE__', nonce);
         },
         getThemeCode: async (name) => {
@@ -483,6 +481,7 @@ async function handleSlidevFile(filename: string, content: string): Promise<void
         setTimeout(() => reject(new Error(`Slidev init timed out after ${SLIDEV_TIMEOUT_MS}ms`)), SLIDEV_TIMEOUT_MS)
       ),
     ]);
+    return true;
   } catch (err) {
     console.error('[Slidev] Failed to initialize:', err);
     // Restore normal layout and fall through to regular markdown rendering
@@ -497,15 +496,7 @@ async function handleSlidevFile(filename: string, content: string): Promise<void
     document.body.style.cssText = '';
     const sc = document.getElementById('slidev-container');
     if (sc) sc.remove();
-    // Fall through to normal markdown rendering for this document
-    if (panelViewer) {
-      await panelViewer.openDocument(content, filename || 'document.md', {
-        documentKey: currentDocument.documentKey || undefined,
-        scrollLine: undefined,
-        forceRender: true,
-        documentBaseUri: currentDocument.baseUri || undefined,
-      });
-    }
+    return false;
   }
 }
 
@@ -733,7 +724,9 @@ window.closeSearch = () => {
 // UI Initialization
 // ============================================================================
 
-function initializeUI(): void {
+function initializeUI(onDownload: ImageContextMenuOptions['onDownload'] = file => {
+  void bridge.sendRequest('DOWNLOAD_FILE', file);
+}): void {
   const usesFloatingToc = resolveTocPresentation(VIEWER_CONTAINER_MODE) === 'floating';
 
   // Setup keyboard shortcut for search (Cmd/Ctrl+F)
@@ -814,7 +807,7 @@ function initializeUI(): void {
     },
     onLocaleChange: async (locale) => {
       await Localization.setPreferredLocale(locale);
-      bridge.postMessage('SAVE_SETTING', { key: 'locale', value: locale });
+      await bridge.postMessage('SAVE_SETTING', { key: 'locale', value: locale });
       
       // Update settings panel labels
       settingsPanel?.updateLabels();
@@ -831,39 +824,39 @@ function initializeUI(): void {
       // Re-render to apply new locale
       await rerenderCurrentDocument();
     },
-    onDocxHrDisplayChange: (display) => {
-      bridge.postMessage('SAVE_SETTING', { key: 'docxHrDisplay', value: display });
+    onDocxHrDisplayChange: async (display) => {
+      await bridge.postMessage('SAVE_SETTING', { key: 'docxHrDisplay', value: display });
     },
     onTableMergeEmptyChange: async (enabled) => {
-      bridge.postMessage('SAVE_SETTING', { key: 'tableMergeEmpty', value: enabled });
+      await bridge.postMessage('SAVE_SETTING', { key: 'tableMergeEmpty', value: enabled });
       // Re-render to apply new table merge setting
       await rerenderCurrentDocumentPreservingScroll();
     },
     onTableLayoutChange: async (layout) => {
-      bridge.postMessage('SAVE_SETTING', { key: 'tableLayout', value: layout });
+      await bridge.postMessage('SAVE_SETTING', { key: 'tableLayout', value: layout });
       // Re-render to apply new table layout setting
       await rerenderCurrentDocumentPreservingScroll();
     },
     onImageLayoutChange: async (layout) => {
-      bridge.postMessage('SAVE_SETTING', { key: 'imageLayout', value: layout });
+      await bridge.postMessage('SAVE_SETTING', { key: 'imageLayout', value: layout });
       // Re-render to apply new image layout setting
       await rerenderCurrentDocumentPreservingScroll();
     },
     onDiagramLayoutChange: async (layout) => {
-      bridge.postMessage('SAVE_SETTING', { key: 'diagramLayout', value: layout });
+      await bridge.postMessage('SAVE_SETTING', { key: 'diagramLayout', value: layout });
       // Re-render to apply new diagram layout setting
       await rerenderCurrentDocumentPreservingScroll();
     },
-    onDocxEmojiStyleChange: (style) => {
-      bridge.postMessage('SAVE_SETTING', { key: 'docxEmojiStyle', value: style });
+    onDocxEmojiStyleChange: async (style) => {
+      await bridge.postMessage('SAVE_SETTING', { key: 'docxEmojiStyle', value: style });
     },
     onFrontmatterDisplayChange: async (display) => {
-      bridge.postMessage('SAVE_SETTING', { key: 'frontmatterDisplay', value: display });
+      await bridge.postMessage('SAVE_SETTING', { key: 'frontmatterDisplay', value: display });
       // Re-render to apply new frontmatter display setting
       await rerenderCurrentDocumentPreservingScroll();
     },
     onFirstLineIndentChange: async (indent) => {
-      bridge.postMessage('SAVE_SETTING', { key: 'firstLineIndent', value: indent });
+      await bridge.postMessage('SAVE_SETTING', { key: 'firstLineIndent', value: indent });
       // firstLineIndent is baked into theme CSS via loadAndApplyTheme, so we must
       // re-apply the theme to regenerate text-indent before re-rendering content.
       await loadAndApplyTheme(currentThemeId);
@@ -929,18 +922,14 @@ function initializeUI(): void {
   if (contentContainer) {
     setupImageContextMenu({
       container: contentContainer,
-      onDownload: ({ filename, data, mimeType }) => {
-        bridge.sendRequest('DOWNLOAD_FILE', { filename, data, mimeType });
-      },
+      onDownload,
       translate: (key) => Localization.translate(key),
     });
 
     // Setup table context menu for copy/Excel export (shared cross-platform)
     setupTableContextMenu({
       container: contentContainer,
-      onDownload: ({ filename, data, mimeType }) => {
-        bridge.sendRequest('DOWNLOAD_FILE', { filename, data, mimeType });
-      },
+      onDownload,
       translate: (key) => Localization.translate(key),
     });
 

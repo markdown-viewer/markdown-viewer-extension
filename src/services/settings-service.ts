@@ -98,19 +98,8 @@ export class SettingsService implements ISettingsService {
     value: SettingTypes[K],
     options?: SetSettingOptions
   ): Promise<void> {
-    // Get current settings
-    const result = await this.storage.get([STORAGE_KEY]);
-    const current = (result[STORAGE_KEY] as Record<string, unknown>) || {};
-    
-    // Update the specific setting
-    const updated = {
-      ...current,
-      [key]: value,
-    };
-    
-    // Save to storage
-    await this.storage.set({ [STORAGE_KEY]: updated });
-    
+    await this.writeSetting(key, value);
+
     // Notify listeners
     this.notifyListeners(key, value);
     
@@ -118,6 +107,12 @@ export class SettingsService implements ISettingsService {
     if (options?.refresh && this.onRefresh) {
       await this.onRefresh(key, value);
     }
+  }
+
+  protected async writeSetting<K extends SettingKey>(key: K, value: SettingTypes[K]): Promise<void> {
+    const result = await this.storage.get([STORAGE_KEY]);
+    const current = result[STORAGE_KEY] as Partial<SettingTypes> | undefined;
+    await this.storage.set({ [STORAGE_KEY]: { ...current, [key]: value } });
   }
 
   /**

@@ -19,19 +19,24 @@ const tools = [
 ];
 
 async function callTool(name: string, args: Record<string, unknown>) {
-  const file = documentPath(String(args.file_path));
+  const tool = tools.find(tool => tool.name === name)!;
+  if (!args || typeof args !== 'object' || Array.isArray(args) || typeof args.file_path !== 'string'
+    || Object.keys(args).some(key => !Object.prototype.hasOwnProperty.call(tool.inputSchema.properties, key))) throw new Error('Invalid tool arguments');
+  if (args.theme !== undefined && typeof args.theme !== 'string') throw new Error('Invalid theme');
+  const file = documentPath(args.file_path);
   const selected = themeFor(args.theme);
   if (name === 'docu_pin_preview') {
     if (args.conversation_id !== undefined && typeof args.conversation_id !== 'string') throw new Error('Invalid conversation ID');
     writeState('pinned-target', { file, theme: args.theme, conversation: args.conversation_id, at: Date.now() });
     return '[docu.md Preview](sidecar://docu-md/viewer/)';
   }
-  const formats = args.formats ?? ['docx'];
+  const formats = args.formats === undefined ? ['docx'] : args.formats;
   if (!Array.isArray(formats) || !formats.length || formats.length > 4) throw new Error('Expected one to four export formats');
   const requested = formats.map(checkFormat);
   if (new Set(requested).size !== requested.length) throw new Error('Duplicate export format');
   if (args.reveal !== undefined && typeof args.reveal !== 'boolean') throw new Error('Invalid reveal flag');
-  const out = args.output_dir === undefined ? dirname(file) : absolute(String(args.output_dir));
+  if (args.output_dir !== undefined && typeof args.output_dir !== 'string') throw new Error('Invalid output directory');
+  const out = args.output_dir === undefined ? dirname(file) : absolute(args.output_dir);
   if (!statSync(out).isDirectory()) throw new Error('Output directory must exist');
   const paths: string[] = [];
   try {
@@ -44,6 +49,7 @@ async function callTool(name: string, args: Record<string, unknown>) {
 
 function reply(message: unknown) { process.stdout.write(JSON.stringify(message) + '\n'); }
 async function main() {
+  let exports = Promise.resolve();
   for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
     let msg;
     try { msg = JSON.parse(line); } catch {
@@ -63,18 +69,25 @@ async function main() {
         break;
       case 'ping': reply({ ...base, result: {} }); break;
       case 'tools/list': reply({ ...base, result: { tools } }); break;
-      case 'tools/call':
+      case 'tools/call': {
         if (!tools.some(tool => tool.name === msg.params?.name)) {
           reply({ ...base, error: { code: -32602, message: 'Unknown tool' } });
           break;
         }
-        try {
-          const text = await callTool(msg.params.name, msg.params.arguments ?? {});
-          reply({ ...base, result: { content: [{ type: 'text', text }] } });
-        } catch (error) { reply({ ...base, result: { isError: true, content: [{ type: 'text', text: String(error) }] } }); }
+        const invoke = async () => {
+          try {
+            const text = await callTool(msg.params.name, msg.params.arguments);
+            reply({ ...base, result: { content: [{ type: 'text', text }] } });
+          } catch (error) { reply({ ...base, result: { isError: true, content: [{ type: 'text', text: String(error) }] } }); }
+        };
+        // Keep expensive CLI jobs serial while still accepting pins and pings.
+        if (msg.params.name === 'docu_export') exports = exports.then(invoke);
+        else await invoke();
         break;
+      }
       default: reply({ ...base, error: { code: -32601, message: 'Method not found' } });
     }
   }
+  await exports;
 }
 void main().catch(error => { console.error(error); process.exitCode = 1; });

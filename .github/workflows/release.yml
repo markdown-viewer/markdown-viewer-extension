@@ -217,7 +217,9 @@ jobs:
           test -f "$zip_file"
           names="$(unzip -Z1 "$zip_file")"
           if [[ "${{ matrix.platform }}" == "antigravity" ]]; then
-            for entry in plugin.json mcp/server.mjs sidecars/viewer/main.mjs sidecars/viewer/webview/slidev-shell-inline.html; do
+            for entry in plugin.json mcp_config.json mcp/server.mjs mcp/cli/documd.js \
+              sidecars/viewer/sidecar.json sidecars/viewer/main.mjs sidecars/viewer/webview/bundle.js \
+              sidecars/viewer/webview/slidev-shell-inline.html sidecars/viewer/webview/slidev-theme-bundles.json; do
               grep -qxF "$entry" <<< "$names"
             done
             exit 0
@@ -575,6 +577,7 @@ jobs:
 
           expected="
           chrome-v${version}.zip
+          antigravity-v${version}.zip
           edge-v${version}.zip
           firefox-v${version}.zip
           vscode-v${version}.vsix

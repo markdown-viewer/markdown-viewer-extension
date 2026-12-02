@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -11,7 +11,12 @@ function stateDirectory() {
   const dir = env.DOCU_MD_STATE_DIR || path.join(base, 'docu-md-antigravity');
   if (!path.isAbsolute(dir)) throw new Error('State directory must be absolute');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  chmodSync(dir, 0o700);
+  const stat = lstatSync(dir);
+  if (!stat.isDirectory()) throw new Error('State directory must be a directory');
+  if (process.platform !== 'win32' && (stat.mode & 0o777) !== 0o700) {
+    if (env.DOCU_MD_STATE_DIR) throw new Error('DOCU_MD_STATE_DIR requires a private directory (0700)');
+    chmodSync(dir, 0o700);
+  }
   return dir;
 }
 
