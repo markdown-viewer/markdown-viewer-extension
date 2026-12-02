@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "export": {
+      "command": "node",
+      "args": [
+        "--no-warnings",
+        "${PLUGIN_ROOT}/mcp/server.mjs"
+      ]
+    }
+  }
+}

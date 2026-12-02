@@ -1,0 +1,21 @@
+{
+  "name": "docu-md",
+  "displayName": "docu.md Markdown Viewer & Exporter",
+  "description": "Side-by-side publication preview and one-click Word (DOCX), PDF, EPUB, and HTML export for Markdown and diagrams (Mermaid, PlantUML, Vega-Lite, KaTeX, DrawIO, Slidev) in the auxiliary pane.",
+  "version": "6.1.1",
+  "author": {
+    "name": "Markdown Viewer Team",
+    "url": "https://github.com/markdown-viewer"
+  },
+  "homepage": "https://docu.md",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/markdown-viewer/markdown-viewer-extension.git"
+  },
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the docu.md live preview in the side pane",
+    "Export this Markdown report to a Word document with editable math",
+    "Render this document as a publication-ready PDF using the academic theme"
+  ]
+}

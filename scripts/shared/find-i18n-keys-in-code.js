@@ -9,6 +9,7 @@ const SCAN_DIRS = {
   // Shared core code
   src: path.join(ROOT_DIR, 'src'),
   // Platform-specific TypeScript code
+  antigravity: path.join(ROOT_DIR, 'antigravity/src'),
   chrome: path.join(ROOT_DIR, 'chrome/src'),
   chromeRoot: path.join(ROOT_DIR, 'chrome'), // For manifest.json
   firefox: path.join(ROOT_DIR, 'firefox'), // src/ plus manifest.json
@@ -199,7 +200,7 @@ export function findI18nKeysInCode() {
   }
 
   // Scan TypeScript/JavaScript directories
-  const tsDirs = [SCAN_DIRS.src, SCAN_DIRS.chrome, SCAN_DIRS.chromeRoot, SCAN_DIRS.firefox, SCAN_DIRS.vscode, SCAN_DIRS.mobileSrc];
+  const tsDirs = [SCAN_DIRS.antigravity, SCAN_DIRS.src, SCAN_DIRS.chrome, SCAN_DIRS.chromeRoot, SCAN_DIRS.firefox, SCAN_DIRS.vscode, SCAN_DIRS.mobileSrc];
   for (const dir of tsDirs) {
     if (fs.existsSync(dir)) {
       scanDirectory(dir, ['.js', '.ts', '.html']);

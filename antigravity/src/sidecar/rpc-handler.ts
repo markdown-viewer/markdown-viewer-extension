@@ -1,0 +1,101 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { absolute, checkFormat, confined, documentPath } from '../shared/path-guard';
+import { remember } from '../shared/context-discovery';
+import { readState, stateDir, writeState } from '../shared/state-store';
+import { exportHeadless, saveExport, themeFor } from '../shared/cli-runner';
+import { reveal } from '../shared/reveal-file';
+import { lookup, register } from './doc-registry';
+
+const exportsById = new Map<string, string>();
+const settings = () => readState<Record<string, unknown>>('settings', {});
+type Params = Record<string, unknown>;
+
+function cache(p: Params) {
+  const dir = join(stateDir, 'cache');
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const key = createHash('sha256').update(String(p.key)).digest('hex');
+  const file = join(dir, key);
+  const entries = () => readdirSync(dir).filter(n => /^[a-f0-9]{64}$/.test(n)).flatMap(name => {
+    try { const s = statSync(join(dir, name)); return [{ key: name, size: s.size, accessTime: s.mtimeMs }]; }
+    catch { return []; }
+  }).sort((a,b) => b.accessTime - a.accessTime);
+  switch (p.operation) {
+    case 'get':
+      try {
+        const value = JSON.parse(readFileSync(file, 'utf8'));
+        utimesSync(file, new Date(), new Date());
+        return value;
+      } catch { return null; }
+    case 'set': {
+      const temp = join(dir, randomUUID());
+      writeFileSync(temp, JSON.stringify(p.value), { mode: 0o600 });
+      renameSync(temp, file);
+      for (const item of entries().slice(500)) rmSync(join(dir, item.key), { force: true });
+      return { success: true };
+    }
+    case 'delete': rmSync(file, { force: true }); return { success: true };
+    case 'clear':
+      for (const item of entries()) rmSync(join(dir, item.key), { force: true });
+      return { success: true };
+    case 'getStats': {
+      const items = entries();
+      const totalSize = items.reduce((sum, item) => sum + item.size, 0);
+      return { itemCount: items.length, maxItems: 500, totalSize, totalSizeMB: (totalSize / 1048576).toFixed(2), items };
+    }
+    default: throw new Error('Unknown cache operation');
+  }
+}
+
+export async function rpc(type: string, id: string, p: Params) {
+  switch (type) {
+    case 'OPEN_RELATIVE':
+    case 'OPEN_PATH': {
+      const file = documentPath(type === 'OPEN_RELATIVE' ? confined(dirname(lookup(id)), String(p.path)) : String(p.path));
+      remember(file);
+      return register(file);
+    }
+    case 'ADD_WATCH_DIR': {
+      const dir = absolute(String(p.path));
+      if (!statSync(dir).isDirectory()) throw new Error('Expected a directory');
+      writeState('watchDirs', [...new Set([...readState<string[]>('watchDirs', []), dir])]);
+      return null;
+    }
+    case 'STORAGE_GET': {
+      const data = settings();
+      const keys = Array.isArray(p.keys) ? p.keys : [p.keys];
+      return Object.fromEntries(keys.filter(k => Object.prototype.hasOwnProperty.call(data, k)).map(k => [k, data[k]]));
+    }
+    case 'STORAGE_SET': writeState('settings', { ...settings(), ...p.items as Params }); return null;
+    case 'STORAGE_REMOVE': {
+      const data = settings();
+      for (const key of Array.isArray(p.keys) ? p.keys : [p.keys]) delete data[String(key)];
+      writeState('settings', data);
+      return null;
+    }
+    case 'CACHE_OPERATION': return cache(p);
+    case 'READ_LOCAL_FILE': {
+      const file = confined(dirname(lookup(id)), String(p.path));
+      return readFileSync(file, p.binary ? 'base64' : 'utf8');
+    }
+    case 'SAVE_EXPORT':
+    case 'EXPORT_PDF': {
+      const source = lookup(id);
+      const format = checkFormat(type === 'EXPORT_PDF' ? 'pdf' : p.format);
+      const target = type === 'EXPORT_PDF' ? await exportHeadless(source, dirname(source), format, themeFor(p.theme))
+        : await saveExport(source, dirname(source), format, temp => writeFile(temp, Buffer.from(String(p.data), 'base64')));
+      const exportId = randomUUID();
+      exportsById.set(exportId, target);
+      return { path: target, exportId };
+    }
+    case 'REVEAL': {
+      const file = exportsById.get(String(p.exportId));
+      if (!file) throw new Error('Unknown export');
+      await reveal(file);
+      return null;
+    }
+    default: throw new Error('Unknown operation');
+  }
+}

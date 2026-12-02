@@ -1,6 +1,11 @@
 {
   "$schema": "https://unpkg.com/knip@5/schema.json",
   "entry": [
+    "antigravity/build.js",
+    "antigravity/src/sidecar/main.ts",
+    "antigravity/src/mcp/server.ts",
+    "antigravity/src/webview/bootstrap.ts",
+    "antigravity/src/webview/main.ts",
     "chrome/src/webview/content-detector.ts",
     "chrome/src/webview/main.ts",
     "chrome/src/webview/viewer-main.ts",
@@ -13,7 +18,7 @@
     "mobile/src/webview/main.ts",
     "mobile/src/iframe-render-worker.ts",
     "mobile/src/webview/iframe-render-worker.ts",
-    "vscode/src/webview/main.ts",
+    "vscode/src/webview/entry.ts",
     "vscode/src/host/extension.ts",
     "scripts/*.js",
     "test/**/*.test.{js,ts}"
@@ -23,6 +28,7 @@
     "mobile/build/**"
   ],
   "ignoreDependencies": [
+    "sidecar_sdk",
     "@anthropic-ai/tokenizer"
   ]
 }

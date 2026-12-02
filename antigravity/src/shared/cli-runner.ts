@@ -1,0 +1,67 @@
+import { spawn } from 'node:child_process';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { dirname, extname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { stateDir, readState } from './state-store';
+import { publish, type ExportFormat } from './path-guard';
+import { DEFAULT_SETTINGS } from '../../../src/config/settings.generated';
+import { EXTENSION_TO_FILE_TYPE } from '../../../src/types/formats';
+import { toFencedCode } from '../../../src/utils/code-preview';
+import registry from '../../../src/themes/registry.json';
+
+export const themes = registry.themes.map(entry => entry.id);
+export function themeFor(value?: unknown) {
+  const theme = value ?? readState<{markdownViewerSettings?: {themeId?: string}}>('settings', {}).markdownViewerSettings?.themeId ?? DEFAULT_SETTINGS.themeId;
+  if (typeof theme !== 'string' || !themes.includes(theme)) throw new Error('Unknown theme');
+  return theme;
+}
+
+async function runCli(args: string[], documentDir: string) {
+  const entry = fileURLToPath(import.meta.url);
+  const cli = resolve(dirname(entry), entry.endsWith('server.mjs') ? 'cli/documd.js' : '../../mcp/cli/documd.js');
+  await new Promise<void>((done, fail) => {
+    const child = spawn(process.execPath, [cli, ...args], { detached: process.platform !== 'win32',
+      env: { ...process.env, DOCUMD_DOCUMENT_ROOT: documentDir }, stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = '';
+    child.stderr.on('data', data => { stderr = (stderr + data).slice(-4096); });
+    const stop = () => {
+      if (!child.pid) return;
+      if (process.platform === 'win32') {
+        spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' }).on('error', () => child.kill());
+      } else {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch {}
+      }
+    };
+    const timeout = setTimeout(stop, 120000);
+    process.once('exit', stop);
+    child.once('error', fail);
+    child.once('close', code => {
+      clearTimeout(timeout);
+      process.off('exit', stop);
+      if (process.platform !== 'win32') stop();
+      if (code === 0) done();
+      else fail(new Error(stderr.trim() || 'Export process stopped'));
+    });
+  });
+}
+
+export async function saveExport(source: string, dir: string, format: ExportFormat, generate: (temp: string) => Promise<void>) {
+  const temp = await mkdtemp(join(stateDir, 'export-'));
+  try {
+    const output = join(temp, 'document.' + format);
+    await generate(output);
+    return await publish(output, source, dir, format);
+  } finally { await rm(temp, { recursive: true, force: true }); }
+}
+
+export function exportHeadless(source: string, dir: string, format: ExportFormat, theme: string) {
+  return saveExport(source, dir, format, async output => {
+    let input = source;
+    const diagram = EXTENSION_TO_FILE_TYPE[extname(source).slice(1).toLowerCase()];
+    if (diagram && diagram !== 'slidev') {
+      input = join(dirname(output), 'source.md');
+      await writeFile(input, toFencedCode(await readFile(source, 'utf8'), diagram));
+    }
+    await runCli([input, output, '--theme', theme, '--format', format], dirname(source));
+  });
+}

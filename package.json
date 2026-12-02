@@ -11,6 +11,8 @@
     "dist/cli"
   ],
   "scripts": {
+    "build:antigravity": "node antigravity/build.js",
+    "test:e2e:antigravity": "node --import tsx/esm --test --test-concurrency=1 test/e2e/antigravity.test.ts",
     "build:chrome": "node chrome/build.js",
     "dev:chrome": "node chrome/dev.js",
     "build:edge": "node edge/build.js",

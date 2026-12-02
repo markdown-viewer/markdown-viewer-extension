@@ -7,7 +7,7 @@ import { dagreShimPlugin } from './dagre-shim-plugin.js';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(scriptDir, '..');
-const outputDir = path.join(projectRoot, 'dist', 'cli');
+const outputDir = path.join(projectRoot, 'dist', ...(process.argv.includes('--antigravity') ? ['antigravity', 'mcp', 'cli'] : ['cli']));
 
 await fs.rm(outputDir, { recursive: true, force: true });
 await fs.mkdir(outputDir, { recursive: true });

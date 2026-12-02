@@ -1,0 +1,24 @@
+{
+  "command": "node",
+  "args": [
+    "--no-warnings",
+    "main.mjs"
+  ],
+  "restart_policy": "always",
+  "display_name": "docu.md Preview",
+  "description": "Live publication-grade Markdown and diagram preview with 34 themes and instant DOCX/PDF/EPUB/HTML export.",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "docu.md",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "docu.md"
+      }
+    ]
+  }
+}

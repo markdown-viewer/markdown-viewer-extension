@@ -11,7 +11,7 @@ import type { FileState } from './core';
 // Platform Identification
 // =============================================================================
 
-export type PlatformType = 'chrome' | 'firefox' | 'mobile' | 'vscode' | 'obsidian';
+export type PlatformType = 'chrome' | 'firefox' | 'mobile' | 'vscode' | 'obsidian' | 'antigravity';
 
 // =============================================================================
 // Platform Service Interfaces
@@ -185,6 +185,8 @@ export interface DocumentService {
   
   /** Whether relative image paths need URI rewriting (VS Code only) */
   readonly needsUriRewrite: boolean;
+  /** Build a scoped asset URL for hosts that route document resources through an API. */
+  relativeResourceUrl?(relativePath: string): string;
   
   // === File Operations ===
   

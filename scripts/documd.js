@@ -483,8 +483,15 @@ function isWithin(root, candidate) {
   return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
 }
 
-async function sendFile(response, filePath) {
+async function sendFile(response, filePath, root) {
   try {
+    if (root) {
+      filePath = await fs.realpath(filePath);
+      if (!isWithin(root, filePath)) {
+        response.writeHead(403).end('Outside document directory');
+        return;
+      }
+    }
     const data = await fs.readFile(filePath);
     response.writeHead(200, {
       'content-type': mimeType(filePath),
@@ -556,6 +563,9 @@ function localPathFromVirtual(value) {
 async function startAssetServer(documentDir) {
   const token = crypto.randomBytes(18).toString('hex');
   const basePath = `/__documd/${token}`;
+  // Embedded callers can supply an explicit root when the input is a staged document.
+  const documentRoot = process.env.DOCUMD_DOCUMENT_ROOT ? await fs.realpath(process.env.DOCUMD_DOCUMENT_ROOT) : undefined;
+  documentDir = documentRoot ?? documentDir;
   const virtualDirectory = virtualDocumentDirectory(documentDir);
   const rendererPath = `${basePath}/fs/${virtualDirectory}/__documd_renderer__.html`;
 
@@ -584,7 +594,7 @@ async function startAssetServer(documentDir) {
         } else if (!path.isAbsolute(localPath)) {
           localPath = path.resolve(documentDir, localPath);
         }
-        await sendFile(response, localPath);
+        await sendFile(response, localPath, documentRoot);
         return;
       }
 
@@ -595,13 +605,13 @@ async function startAssetServer(documentDir) {
           response.writeHead(403).end('Outside document directory');
           return;
         }
-        await sendFile(response, localPath);
+        await sendFile(response, localPath, documentRoot);
         return;
       }
 
       if (decodedPathname.startsWith(`${basePath}/fs/`)) {
         const virtualPath = decodedPathname.slice(`${basePath}/fs/`.length);
-        await sendFile(response, localPathFromVirtual(virtualPath));
+        await sendFile(response, localPathFromVirtual(virtualPath), documentRoot);
         return;
       }
 

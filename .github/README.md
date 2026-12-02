@@ -27,6 +27,7 @@
 | `edge-v<version>.zip` | Microsoft Edge | `npm run build:edge` |
 | `firefox-v<version>.zip` | Firefox | `npm run build:firefox` |
 | `vscode-v<version>.vsix` | VS Code / Open VSX | `npm run build:vscode` |
+| `antigravity-v<version>.zip` | Antigravity auxiliary pane and MCP tools | `npm run build:antigravity -- --pack` |
 | `obsidian-v<version>.zip` | Obsidian (bundle) | `npm run build:obsidian` |
 | `main.js`, `manifest.json`, `styles.css` | Obsidian (registry files) | `npm run build:obsidian` |
 | `documd-cli-v<version>.tgz` | HTML CLI (npm tarball) | `npm run build:cli` |

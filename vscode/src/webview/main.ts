@@ -7,7 +7,8 @@
  * Shares core rendering logic with Chrome and Mobile platforms.
  */
 
-import { platform, vscodeBridge } from './api-impl';
+import type { PlatformAPI, PlatformBridgeAPI } from '../../../src/types';
+import type { RendererService } from '../../../src/services';
 import type { AsyncTaskManager, FrontmatterDisplay, HeadingInfo } from '../../../src/core/markdown-processor';
 import { wrapFileContent } from '../../../src/utils/file-wrapper';
 import type { ScrollSyncController } from '../../../src/core/line-based-scroll';
@@ -55,7 +56,10 @@ declare global {
 }
 
 // Make platform globally available (required by loadAndApplyTheme)
-globalThis.platform = platform;
+type PanelPlatform = PlatformAPI & { renderer: RendererService };
+let platform: PanelPlatform;
+let bridge: PlatformBridgeAPI;
+let setHostLine: ((key: string, line: number) => void) | undefined;
 
 // ============================================================================
 // Global State (same pattern as Mobile)
@@ -94,7 +98,7 @@ let currentHighlights: Map<HTMLElement, HTMLElement> = new Map(); // Original el
 const VIEWER_CONTAINER_MODE: ViewerContainerMode = 'panel';
 
 // Create plugin renderer using shared utility
-const pluginRenderer = createPluginRenderer(platform);
+let pluginRenderer: ReturnType<typeof createPluginRenderer>;
 let settingsThemesLoaded = false;
 let settingsThemesLoading: Promise<void> | null = null;
 let settingsLocalesLoaded = false;
@@ -103,89 +107,85 @@ let settingsLocalesLoaded = false;
 // Initialization (similar to Mobile)
 // ============================================================================
 
-async function initialize(): Promise<void> {
-  try {
-    // Set bridge on FileStateService for scroll sync communication
-    platform.fileState.setBridge(vscodeBridge);
+export async function initializePanel(api: PanelPlatform, host: PlatformBridgeAPI, options: {
+  init: () => Promise<void>;
+  setHostLine?: (key: string, line: number) => void;
+}): Promise<void> {
+  globalThis.platform = platform = api;
+  bridge = host;
+  setHostLine = options.setHostLine;
+  pluginRenderer = createPluginRenderer(platform);
+  initScrollSyncController();
 
-    // Listen for messages from extension host FIRST - before any async operations
-    // This ensures we don't miss early messages like SYNC_HOST_NAVIGATION
-    vscodeBridge.addListener((message) => {
-      handleExtensionMessage(message as ExtensionMessage);
-    });
+  // Listen for messages from extension host FIRST - before any async operations
+  // This ensures we don't miss early messages like SYNC_HOST_NAVIGATION
+  bridge.addListener((message) => {
+    handleExtensionMessage(message as ExtensionMessage);
+  });
 
-    // Set resource base URI
-    if (window.VSCODE_WEBVIEW_BASE_URI) {
-      platform.setResourceBaseUri(window.VSCODE_WEBVIEW_BASE_URI);
-    }
+  await options.init();
 
-    // Initialize platform (includes renderer initialization)
-    await platform.init();
-
-    const bootstrap = window.VSCODE_THEME_BOOTSTRAP;
-    if (bootstrap?.fontConfig && bootstrap?.registry) {
-      themeManager.initializeWithData(bootstrap.fontConfig, null, bootstrap.registry);
-    }
-
-    // Initialize localization (shared with Chrome/Mobile)
-    await Localization.init();
-
-    // Load saved theme using shared themeManager (same as Chrome)
-    // This reads 'selectedTheme' from platform.storage
-    // Must be done BEFORE initializeUI() so settingsPanel gets the correct initial theme
-    currentThemeId = await themeManager.loadSelectedTheme();
-
-    // Initialize toolbar and settings panel (after theme is loaded)
-    initializeUI();
-
-    // Shared panel viewer: the document state machine over the unified
-    // renderMarkdownFlow (same controller as <markdown-viewer> elements and
-    // Obsidian). Slidev files are taken over by the hooks below; scroll
-    // persistence is handled by the external createViewerScrollSync.
-    const contentContainer = document.getElementById('markdown-content');
-    if (contentContainer) {
-      panelViewer = createPanelViewer({
-        container: contentContainer,
-        platform,
-        renderer: pluginRenderer,
-        translate: (key, subs) => Localization.translate(key, subs),
-        persistScroll: false,
-        scrollController: scrollSyncController,
-        deferAsyncRenderUntilFirstPaint: window.VSCODE_CONFIG?.deferAsyncRenderUntilFirstPaint === true,
-        onHeadings: (headings) => {
-          tocPanel?.setHeadings(headings as HeadingInfo[]);
-          updateActiveTocHeading();
-          vscodeBridge.postMessage('HEADINGS_UPDATED', headings);
-        },
-        onProgress: (completed, total) => {
-          vscodeBridge.postMessage('RENDER_PROGRESS', { completed, total });
-        },
-        applyTheme: (themeId) => loadAndApplyTheme(themeId),
-        saveTheme: (themeId) => themeManager.saveSelectedTheme(themeId),
-        isSlidevFile: (filename) => filename.toLowerCase().endsWith('.slides.md'),
-        onSlidevFile: handleSlidevFile,
-      });
-    }
-
-    // Pre-initialize render iframe in background to reduce first diagram/html render latency
-    platform.renderer.ensureReady().catch((error: Error) => {
-      console.warn('[VSCode Webview] Render frame pre-init failed:', error?.message, error?.stack);
-    });
-
-    // Load and apply initial theme (all theme logic is in loadAndApplyTheme)
-    try {
-      await loadAndApplyTheme(currentThemeId);
-    } catch (error) {
-      console.warn('[VSCode Webview] Failed to load theme, using defaults:', error);
-    }
-
-    // Notify extension that webview is ready
-    vscodeBridge.postMessage('READY', {});
-
-    void warmSettingsPanelData();
-  } catch (error) {
-    console.error('[VSCode Webview] Init failed:', error);
+  const bootstrap = window.VSCODE_THEME_BOOTSTRAP;
+  if (bootstrap?.fontConfig && bootstrap?.registry) {
+    themeManager.initializeWithData(bootstrap.fontConfig, null, bootstrap.registry);
   }
+
+  // Initialize localization (shared with Chrome/Mobile)
+  await Localization.init();
+
+  // Load saved theme using shared themeManager (same as Chrome)
+  // This reads 'selectedTheme' from platform.storage
+  // Must be done BEFORE initializeUI() so settingsPanel gets the correct initial theme
+  currentThemeId = await themeManager.loadSelectedTheme();
+
+  // Initialize toolbar and settings panel (after theme is loaded)
+  initializeUI();
+
+  // Shared panel viewer: the document state machine over the unified
+  // renderMarkdownFlow (same controller as <markdown-viewer> elements and
+  // Obsidian). Slidev files are taken over by the hooks below; scroll
+  // persistence is handled by the external createViewerScrollSync.
+  const contentContainer = document.getElementById('markdown-content');
+  if (contentContainer) {
+    panelViewer = createPanelViewer({
+      container: contentContainer,
+      platform,
+      renderer: pluginRenderer,
+      translate: (key, subs) => Localization.translate(key, subs),
+      persistScroll: false,
+      scrollController: scrollSyncController,
+      deferAsyncRenderUntilFirstPaint: window.VSCODE_CONFIG?.deferAsyncRenderUntilFirstPaint === true,
+      onHeadings: (headings) => {
+        tocPanel?.setHeadings(headings as HeadingInfo[]);
+        updateActiveTocHeading();
+        bridge.postMessage('HEADINGS_UPDATED', headings);
+      },
+      onProgress: (completed, total) => {
+        bridge.postMessage('RENDER_PROGRESS', { completed, total });
+      },
+      applyTheme: (themeId) => loadAndApplyTheme(themeId),
+      saveTheme: (themeId) => themeManager.saveSelectedTheme(themeId),
+      isSlidevFile: (filename) => filename.toLowerCase().endsWith('.slides.md'),
+      onSlidevFile: handleSlidevFile,
+    });
+  }
+
+  // Pre-initialize render iframe in background to reduce first diagram/html render latency
+  platform.renderer.ensureReady().catch((error: Error) => {
+    console.warn('[VSCode Webview] Render frame pre-init failed:', error?.message, error?.stack);
+  });
+
+  // Load and apply initial theme (all theme logic is in loadAndApplyTheme)
+  try {
+    await loadAndApplyTheme(currentThemeId);
+  } catch (error) {
+    console.warn('[VSCode Webview] Failed to load theme, using defaults:', error);
+  }
+
+  // Notify extension that webview is ready
+  bridge.postMessage('READY', {});
+
+  void warmSettingsPanelData();
 }
 
 async function warmSettingsPanelData(): Promise<void> {
@@ -584,7 +584,7 @@ async function handleSetTheme(payload: SetThemePayload): Promise<void> {
       },
     });
 
-    vscodeBridge.postMessage('THEME_CHANGED', { themeId });
+    bridge.postMessage('THEME_CHANGED', { themeId });
   } catch (error) {
     console.error('[VSCode Webview] Theme change failed:', error);
   }
@@ -600,13 +600,13 @@ async function handleExportDocx(): Promise<void> {
     filename: currentDocument.filename,
     renderer: pluginRenderer,
     onProgress: (completed, total) => {
-      vscodeBridge.postMessage('EXPORT_PROGRESS', { completed, total, phase: 'processing', format: 'docx' });
+      bridge.postMessage('EXPORT_PROGRESS', { completed, total, phase: 'processing', format: 'docx' });
     },
     onSuccess: (filename) => {
-      vscodeBridge.postMessage('EXPORT_DOCX_RESULT', { success: true, filename });
+      bridge.postMessage('EXPORT_DOCX_RESULT', { success: true, filename });
     },
     onError: (error) => {
-      vscodeBridge.postMessage('EXPORT_DOCX_RESULT', { success: false, error });
+      bridge.postMessage('EXPORT_DOCX_RESULT', { success: false, error });
     },
   });
 }
@@ -623,7 +623,7 @@ async function handleExportHtml(): Promise<void> {
     title: currentDocument.filename || document.title || 'Markdown Viewer',
     platform,
     onProgress: (completed, total, phase) => {
-      vscodeBridge.postMessage('EXPORT_PROGRESS', {
+      bridge.postMessage('EXPORT_PROGRESS', {
         completed,
         total,
         phase: phase || 'processing',
@@ -631,10 +631,10 @@ async function handleExportHtml(): Promise<void> {
       });
     },
     onSuccess: (filename) => {
-      vscodeBridge.postMessage('EXPORT_HTML_RESULT', { success: true, filename });
+      bridge.postMessage('EXPORT_HTML_RESULT', { success: true, filename });
     },
     onError: (error) => {
-      vscodeBridge.postMessage('EXPORT_HTML_RESULT', { success: false, error });
+      bridge.postMessage('EXPORT_HTML_RESULT', { success: false, error });
     },
   });
 }
@@ -651,7 +651,7 @@ async function handleExportEpub(): Promise<void> {
     title: currentDocument.filename || document.title || 'Markdown Viewer',
     platform,
     onProgress: (completed, total, phase) => {
-      vscodeBridge.postMessage('EXPORT_PROGRESS', {
+      bridge.postMessage('EXPORT_PROGRESS', {
         completed,
         total,
         phase: phase || 'processing',
@@ -659,10 +659,10 @@ async function handleExportEpub(): Promise<void> {
       });
     },
     onSuccess: (filename) => {
-      vscodeBridge.postMessage('EXPORT_EPUB_RESULT', { success: true, filename });
+      bridge.postMessage('EXPORT_EPUB_RESULT', { success: true, filename });
     },
     onError: (error) => {
-      vscodeBridge.postMessage('EXPORT_EPUB_RESULT', { success: false, error });
+      bridge.postMessage('EXPORT_EPUB_RESULT', { success: false, error });
     },
   });
 }
@@ -771,7 +771,7 @@ function initializeUI(): void {
       
       // External links (http/https/mailto/tel/custom schemes)
       if (isExternalUrl(href)) {
-        vscodeBridge.postMessage('OPEN_URL', { url: href });
+        bridge.postMessage('OPEN_URL', { url: href });
       }
       // Anchor links
       else if (href.startsWith('#')) {
@@ -785,12 +785,12 @@ function initializeUI(): void {
       else {
         const { path, fragment } = splitPathAndFragment(href);
         if (fragment !== undefined) {
-          vscodeBridge.postMessage('OPEN_RELATIVE_FILE', {
+          bridge.postMessage('OPEN_RELATIVE_FILE', {
             path,
             fragment: decodeURIComponent(fragment),
           });
         } else {
-          vscodeBridge.postMessage('OPEN_RELATIVE_FILE', { path });
+          bridge.postMessage('OPEN_RELATIVE_FILE', { path });
         }
       }
     });
@@ -814,7 +814,7 @@ function initializeUI(): void {
     },
     onLocaleChange: async (locale) => {
       await Localization.setPreferredLocale(locale);
-      vscodeBridge.postMessage('SAVE_SETTING', { key: 'locale', value: locale });
+      bridge.postMessage('SAVE_SETTING', { key: 'locale', value: locale });
       
       // Update settings panel labels
       settingsPanel?.updateLabels();
@@ -832,38 +832,38 @@ function initializeUI(): void {
       await rerenderCurrentDocument();
     },
     onDocxHrDisplayChange: (display) => {
-      vscodeBridge.postMessage('SAVE_SETTING', { key: 'docxHrDisplay', value: display });
+      bridge.postMessage('SAVE_SETTING', { key: 'docxHrDisplay', value: display });
     },
     onTableMergeEmptyChange: async (enabled) => {
-      vscodeBridge.postMessage('SAVE_SETTING', { key: 'tableMergeEmpty', value: enabled });
+      bridge.postMessage('SAVE_SETTING', { key: 'tableMergeEmpty', value: enabled });
       // Re-render to apply new table merge setting
       await rerenderCurrentDocumentPreservingScroll();
     },
     onTableLayoutChange: async (layout) => {
-      vscodeBridge.postMessage('SAVE_SETTING', { key: 'tableLayout', value: layout });
+      bridge.postMessage('SAVE_SETTING', { key: 'tableLayout', value: layout });
       // Re-render to apply new table layout setting
       await rerenderCurrentDocumentPreservingScroll();
     },
     onImageLayoutChange: async (layout) => {
-      vscodeBridge.postMessage('SAVE_SETTING', { key: 'imageLayout', value: layout });
+      bridge.postMessage('SAVE_SETTING', { key: 'imageLayout', value: layout });
       // Re-render to apply new image layout setting
       await rerenderCurrentDocumentPreservingScroll();
     },
     onDiagramLayoutChange: async (layout) => {
-      vscodeBridge.postMessage('SAVE_SETTING', { key: 'diagramLayout', value: layout });
+      bridge.postMessage('SAVE_SETTING', { key: 'diagramLayout', value: layout });
       // Re-render to apply new diagram layout setting
       await rerenderCurrentDocumentPreservingScroll();
     },
     onDocxEmojiStyleChange: (style) => {
-      vscodeBridge.postMessage('SAVE_SETTING', { key: 'docxEmojiStyle', value: style });
+      bridge.postMessage('SAVE_SETTING', { key: 'docxEmojiStyle', value: style });
     },
     onFrontmatterDisplayChange: async (display) => {
-      vscodeBridge.postMessage('SAVE_SETTING', { key: 'frontmatterDisplay', value: display });
+      bridge.postMessage('SAVE_SETTING', { key: 'frontmatterDisplay', value: display });
       // Re-render to apply new frontmatter display setting
       await rerenderCurrentDocumentPreservingScroll();
     },
     onFirstLineIndentChange: async (indent) => {
-      vscodeBridge.postMessage('SAVE_SETTING', { key: 'firstLineIndent', value: indent });
+      bridge.postMessage('SAVE_SETTING', { key: 'firstLineIndent', value: indent });
       // firstLineIndent is baked into theme CSS via loadAndApplyTheme, so we must
       // re-apply the theme to regenerate text-indent before re-rendering content.
       await loadAndApplyTheme(currentThemeId);
@@ -930,7 +930,7 @@ function initializeUI(): void {
     setupImageContextMenu({
       container: contentContainer,
       onDownload: ({ filename, data, mimeType }) => {
-        vscodeBridge.sendRequest('DOWNLOAD_FILE', { filename, data, mimeType });
+        bridge.sendRequest('DOWNLOAD_FILE', { filename, data, mimeType });
       },
       translate: (key) => Localization.translate(key),
     });
@@ -939,7 +939,7 @@ function initializeUI(): void {
     setupTableContextMenu({
       container: contentContainer,
       onDownload: ({ filename, data, mimeType }) => {
-        vscodeBridge.sendRequest('DOWNLOAD_FILE', { filename, data, mimeType });
+        bridge.sendRequest('DOWNLOAD_FILE', { filename, data, mimeType });
       },
       translate: (key) => Localization.translate(key),
     });
@@ -1078,7 +1078,7 @@ async function loadCacheStats(): Promise<void> {
 
   try {
     const stats = await platform.cache.getStats();
-    if (stats) {
+    if (stats && 'itemCount' in stats) {
       settingsPanel.setCacheStats({
         itemCount: stats.itemCount,
         totalSizeMB: stats.totalSizeMB,
@@ -1315,7 +1315,7 @@ function handleSyncHostNavigation(payload: SyncHostNavigationPayload): void {
   // Update FileStateService (for consistency with Chrome/Mobile)
   const documentKey = currentDocument.documentKey || currentDocument.filename;
   if (documentKey) {
-    platform.fileState.setScrollLineFromHost(documentKey, line);
+    setHostLine?.(documentKey, line);
   }
   
   if (scrollSyncController) {
@@ -1323,18 +1323,13 @@ function handleSyncHostNavigation(payload: SyncHostNavigationPayload): void {
   }
 }
 
-// ============================================================================
-// Entry Point
-// ============================================================================
-
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', () => {
-    // Initialize scroll sync controller FIRST so it's ready for early messages
-    initScrollSyncController();
-    initialize();
-  });
-} else {
-  // Initialize scroll sync controller FIRST so it's ready for early messages
-  initScrollSyncController();
-  initialize();
-}
+export const panelActions = {
+  open: handleOpenDocument,
+  update: handleUpdateContent,
+  theme: (themeId: string) => handleSetTheme({ themeId }),
+  settings: handleOpenSettings,
+  search: handleOpenSearch,
+  docx: handleExportDocx,
+  epub: handleExportEpub,
+  html: handleExportHtml,
+};

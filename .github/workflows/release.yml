@@ -173,6 +173,8 @@ jobs:
         include:
           - platform: chrome
             build: npm run build:chrome
+          - platform: antigravity
+            build: npm run build:slidev && npx tsx slidev-shell/build-themes.ts && npm run build:antigravity -- --pack
           - platform: edge
             build: npm run build:edge
           - platform: firefox
@@ -214,6 +216,12 @@ jobs:
 
           test -f "$zip_file"
           names="$(unzip -Z1 "$zip_file")"
+          if [[ "${{ matrix.platform }}" == "antigravity" ]]; then
+            for entry in plugin.json mcp/server.mjs sidecars/viewer/main.mjs sidecars/viewer/webview/slidev-shell-inline.html; do
+              grep -qxF "$entry" <<< "$names"
+            done
+            exit 0
+          fi
           grep -qxF 'manifest.json' <<< "$names"
           # The Slidev shell is assembled from dist/slidev-shell + dist/themes;
           # the build scripts only warn when those are missing, so assert that

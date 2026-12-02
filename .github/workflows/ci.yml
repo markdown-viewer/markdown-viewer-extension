@@ -88,6 +88,11 @@ jobs:
           npm run build:chrome
           npm run build:mobile
 
+      - name: Build and test Antigravity sidecar
+        run: |
+          npm run build:antigravity
+          npm run test:e2e:antigravity
+
       - name: Run fibjs compatibility tests
         run: npm run test:unit
 

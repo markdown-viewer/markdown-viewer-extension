@@ -38,6 +38,7 @@ const SCAN_DIRS = [
   'src',
   'vscode/src',
   'obsidian/src',
+  'antigravity/src',
   'chrome/src',
   'firefox/src',
   'edge/src',

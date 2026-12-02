@@ -24,6 +24,7 @@
   },
   "include": [
     "src/**/*",
+    "antigravity/src/**/*",
     "chrome/src/**/*",
     "firefox/src/**/*",
     "vscode/src/**/*",
