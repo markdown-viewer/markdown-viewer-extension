@@ -88,8 +88,14 @@ jobs:
           npm run build:chrome
           npm run build:mobile
 
+      - name: Install PDF text extraction for Antigravity export assertions
+        run: command -v pdftotext || sudo apt-get install -y poppler-utils
+
       - name: Build and test Antigravity sidecar
+        env:
+          MV_E2E_ARTIFACT_DIR: test-results/antigravity-e2e
         run: |
+          npm run build:slidev
           npm run build:antigravity
           npm run test:e2e:antigravity
 
@@ -106,7 +112,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: extension-e2e-diagnostics
-          path: test-results/extension-e2e
+          path: test-results/
           if-no-files-found: ignore
 
   # Mobile E2E (Flutter + WebView).

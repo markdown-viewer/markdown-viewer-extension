@@ -194,7 +194,7 @@ function saveImage(
   try {
     const url = new URL(src);
     const segments = url.pathname.split('/');
-    filename = decodeURIComponent(segments[segments.length - 1]) || 'image.png';
+    filename = decodeURIComponent(img.dataset.sourceFilename || segments[segments.length - 1]) || 'image.png';
   } catch { /* use default */ }
 
   extractImageAsBase64(img).then(({ data, mimeType }) => {

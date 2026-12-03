@@ -54,7 +54,7 @@ Some platform builds only warn when a Slidev asset is absent and then ship
 without Slidev support. `release.yml` builds those assets explicitly and asserts
 them in the artifacts:
 
-- `npm run build:vscode` needs `npm run build:slidev` and
+- `npm run build:vscode` and `npm run build:antigravity` need `npm run build:slidev` and
   `npx tsx slidev-shell/build-themes.ts` to have run first.
 - `npm run build:obsidian` reads `dist/vscode/webview/slidev-shell-inline.html`
   and `slidev-theme-bundles.json`, so it needs a VS Code build first.

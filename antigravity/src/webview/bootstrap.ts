@@ -9,6 +9,7 @@ function mountWhenVisible() {
     document.head.append(link);
   }
   const script = document.createElement('script');
+  script.nonce = (document.getElementById('panel-bootstrap') as HTMLScriptElement).nonce;
   script.src = '/webview/bundle.js';
   document.head.append(script);
 }

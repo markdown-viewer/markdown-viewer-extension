@@ -26,7 +26,7 @@ The project has two explicit test commands:
 |---|---|---|
 | `npm run test:unit` | fibjs | Compatibility-sensitive unit, DOM, browser-contract, export-contract and repository-gate suites registered by `test/all.test.js` — the gates (theme system + design, settings centralization, locale coverage, homepage i18n) run here instead of as separate manual check scripts |
 | `npm run test:e2e` | Node.js + Playwright | The real built Chrome extension, including extension pages, file opening modes, workspace previews, SUMMARY navigation, context menus, clipboard payloads, and downloads |
-| `npm run test:e2e:antigravity` | Node.js + Playwright | Built auxiliary pane on loopback with temporary state, local Chrome, MCP stdio and export validation. Run `npm run build:antigravity` first. |
+| `npm run test:e2e:antigravity` | Node.js + Playwright | Built auxiliary pane on loopback with temporary state, local Chrome and MCP stdio. Requires unzip and pdftotext. Build the Slidev shell with `npm run build:slidev`, then run `npm run build:antigravity`. |
 | `npm run test:e2e:vscode` | Node.js + Playwright (Electron) | The real installed VS Code with the built extension from `dist/vscode`: contributed commands, the preview panel lifecycle, and what the webview actually renders |
 | `npm test` | both (browser) | Runs `test:unit` first, then the independent extension E2E command. The VS Code layer is not part of `npm test`: it needs a local VS Code install, so it stays an explicit command (it self-skips when none is found) |
 

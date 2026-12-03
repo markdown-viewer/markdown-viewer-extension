@@ -217,7 +217,9 @@ jobs:
           test -f "$zip_file"
           names="$(unzip -Z1 "$zip_file")"
           if [[ "${{ matrix.platform }}" == "antigravity" ]]; then
-            for entry in plugin.json mcp_config.json mcp/server.mjs mcp/cli/documd.js \
+            for entry in LICENSE assets/logo.svg skills/docu-md/SKILL.md plugin.json mcp_config.json \
+              mcp/server.mjs mcp/cli/documd.js mcp/cli/browser-renderer.js mcp/cli/node_modules/playwright-core/package.json \
+              sidecars/viewer/index.html sidecars/viewer/bootstrap.js sidecars/viewer/webview/iframe-render.html \
               sidecars/viewer/sidecar.json sidecars/viewer/main.mjs sidecars/viewer/webview/bundle.js \
               sidecars/viewer/webview/slidev-shell-inline.html sidecars/viewer/webview/slidev-theme-bundles.json; do
               grep -qxF "$entry" <<< "$names"

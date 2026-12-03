@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
-import { absolute, assetExtensions, checkFormat, confined, documentPath } from '../shared/path-guard';
+import { basename, dirname, join } from 'node:path';
+import { absolute, assetExtensions, checkFormat, confined, documentPath, InputError } from '../shared/path-guard';
 import { remember } from '../shared/context-discovery';
 import { readState, stateDir, writeState } from '../shared/state-store';
 import { exportHeadless, saveExport, themeFor } from '../shared/cli-runner';
@@ -32,8 +32,10 @@ function cache(p: Params) {
       } catch { return null; }
     case 'set': {
       const temp = join(dir, randomUUID());
-      writeFileSync(temp, JSON.stringify(p.value), { mode: 0o600 });
-      renameSync(temp, file);
+      try {
+        writeFileSync(temp, JSON.stringify(p.value), { mode: 0o600 });
+        renameSync(temp, file);
+      } finally { rmSync(temp, { force: true }); }
       for (const item of entries().slice(500)) rmSync(join(dir, item.key), { force: true });
       return { success: true };
     }
@@ -46,7 +48,7 @@ function cache(p: Params) {
       const totalSize = items.reduce((sum, item) => sum + item.size, 0);
       return { itemCount: items.length, maxItems: 500, totalSize, totalSizeMB: (totalSize / 1048576).toFixed(2), items };
     }
-    default: throw new Error('Unknown cache operation');
+    default: throw new InputError('Unknown cache operation');
   }
 }
 
@@ -60,13 +62,13 @@ export async function rpc(type: string, id: string, p: Params) {
     }
     case 'ADD_WATCH_DIR': {
       const dir = absolute(String(p.path));
-      if (!statSync(dir).isDirectory()) throw new Error('Expected a directory');
+      if (!statSync(dir).isDirectory()) throw new InputError('Expected a directory');
       writeState('watchDirs', [...new Set([...readState<string[]>('watchDirs', []), dir])]);
       return null;
     }
     case 'SAVE_SETTING': {
       const key = String(p.key) as SettingKey;
-      if (!Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS, key)) throw new Error('Unknown setting');
+      if (!Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS, key)) throw new InputError('Unknown setting');
       const data = settings();
       const current = data.markdownViewerSettings as Record<string, unknown> | undefined;
       writeState('settings', { ...data, markdownViewerSettings: { ...current, [key]: normalizeSetting(key, p.value) } });
@@ -77,7 +79,12 @@ export async function rpc(type: string, id: string, p: Params) {
       const keys = Array.isArray(p.keys) ? p.keys : [p.keys];
       return Object.fromEntries(keys.filter(k => Object.prototype.hasOwnProperty.call(data, k)).map(k => [k, data[k]]));
     }
-    case 'STORAGE_SET': writeState('settings', { ...settings(), ...p.items as Params }); return null;
+    case 'STORAGE_SET': {
+      const items = p.items as Params;
+      if ('markdownViewerSettings' in items) throw new InputError('Use SAVE_SETTING to change viewer settings');
+      writeState('settings', { ...settings(), ...items });
+      return null;
+    }
     case 'STORAGE_REMOVE': {
       const data = settings();
       for (const key of Array.isArray(p.keys) ? p.keys : [p.keys]) delete data[String(key)];
@@ -94,21 +101,26 @@ export async function rpc(type: string, id: string, p: Params) {
     case 'EXPORT_PDF': {
       const source = lookup(id);
       const mime = String(p.mimeType);
-      if (type === 'DOWNLOAD_FILE' && !Object.prototype.hasOwnProperty.call(assetExtensions, mime)) throw new Error('Unsupported download type');
+      if (type === 'DOWNLOAD_FILE' && !Object.prototype.hasOwnProperty.call(assetExtensions, mime)) throw new InputError('Unsupported download type');
       const format = type === 'DOWNLOAD_FILE' ? assetExtensions[mime as keyof typeof assetExtensions]
         : checkFormat(type === 'EXPORT_PDF' ? 'pdf' : p.format);
+      // The document selects the destination directory. A suggested name can
+      // only supply a basename; the MIME allowlist above selects the extension.
+      const filename = type === 'DOWNLOAD_FILE' && typeof p.filename === 'string'
+        ? basename(p.filename.replace(/\\/g, '/')).replace(/[<>:"|?*\x00-\x1f]/g, '_') : '';
       const target = type === 'EXPORT_PDF' ? await exportHeadless(source, dirname(source), 'pdf', themeFor(p.theme))
-        : await saveExport(source, dirname(source), format, temp => writeFile(temp, Buffer.from(String(p.data), 'base64')));
+        : await saveExport(source, dirname(source), format, temp => writeFile(temp, Buffer.from(String(p.data), 'base64')), filename || source);
       const exportId = randomUUID();
       exportsById.set(exportId, target);
+      if (exportsById.size > 100) exportsById.delete(exportsById.keys().next().value!);
       return { path: target, exportId };
     }
     case 'REVEAL': {
       const file = exportsById.get(String(p.exportId));
-      if (!file) throw new Error('Unknown export');
+      if (!file) throw new InputError('Unknown export', 404);
       await reveal(file);
       return null;
     }
-    default: throw new Error('Unknown operation');
+    default: throw new InputError('Unknown operation');
   }
 }

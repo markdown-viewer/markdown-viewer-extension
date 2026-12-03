@@ -24,12 +24,13 @@ async function callTool(name: string, args: Record<string, unknown>) {
     || Object.keys(args).some(key => !Object.prototype.hasOwnProperty.call(tool.inputSchema.properties, key))) throw new Error('Invalid tool arguments');
   if (args.theme !== undefined && typeof args.theme !== 'string') throw new Error('Invalid theme');
   const file = documentPath(args.file_path);
-  const selected = themeFor(args.theme);
   if (name === 'docu_pin_preview') {
+    if (args.theme !== undefined) themeFor(args.theme);
     if (args.conversation_id !== undefined && typeof args.conversation_id !== 'string') throw new Error('Invalid conversation ID');
     writeState('pinned-target', { file, theme: args.theme, conversation: args.conversation_id, at: Date.now() });
     return '[docu.md Preview](sidecar://docu-md/viewer/)';
   }
+  const selected = themeFor(args.theme);
   const formats = args.formats === undefined ? ['docx'] : args.formats;
   if (!Array.isArray(formats) || !formats.length || formats.length > 4) throw new Error('Expected one to four export formats');
   const requested = formats.map(checkFormat);
@@ -51,6 +52,7 @@ function reply(message: unknown) { process.stdout.write(JSON.stringify(message) 
 async function main() {
   let exports = Promise.resolve();
   for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+    if (!line.trim()) continue;
     let msg;
     try { msg = JSON.parse(line); } catch {
       reply({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });

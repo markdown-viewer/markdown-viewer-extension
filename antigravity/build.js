@@ -4,9 +4,11 @@ import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { dagreShimPlugin } from '../scripts/dagre-shim-plugin.js';
 import { generateThemeBundles, writeRenderFrame, writeSlidevShell } from '../scripts/shared/panel-assets.js';
+import { checkI18nKeys, printI18nKeyReport } from '../test/gates/i18n-keys.js';
 
 const repo = path.resolve(import.meta.dirname, '..');
 process.chdir(repo);
+if (printI18nKeyReport(checkI18nKeys())) throw new Error('Locale validation failed');
 const output = path.join(repo, 'dist/antigravity');
 const viewer = path.join(output, 'sidecars/viewer');
 const web = path.join(viewer, 'webview');
@@ -37,7 +39,7 @@ const browser = { bundle: true, platform: 'browser', target: 'chrome120', format
   loader: { '.css': 'empty', '.woff': 'dataurl', '.woff2': 'dataurl', '.ttf': 'dataurl' } };
 const define = { 'process.env.NODE_ENV': '"production"', MV_PLATFORM: '"antigravity"', global: 'globalThis' };
 await build({ ...browser, define: { ...define, MV_RUNTIME: '"webview"' }, entryPoints: ['antigravity/src/webview/main.ts'], outfile: path.join(web, 'bundle.js') });
-await build({ entryPoints: ['antigravity/src/webview/bootstrap.ts'], outfile: path.join(viewer, 'bootstrap.js'), minify: true, bundle: true });
+await build({ entryPoints: ['antigravity/src/webview/bootstrap.ts'], outfile: path.join(viewer, 'bootstrap.js'), minify: true, bundle: true, platform: 'browser', format: 'iife', target: 'chrome120' });
 await build({ ...browser, define: { ...define, MV_RUNTIME: '"worker"' }, external: ['mermaid','web-worker'],
   entryPoints: ['mobile/src/webview/iframe-render-worker.ts'], outfile: path.join(web, 'iframe-render-worker.js') });
 writeRenderFrame(viewer);

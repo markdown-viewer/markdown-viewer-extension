@@ -15,6 +15,7 @@ It is built for technical documentation, engineering notes, research drafts, wee
 - **Firefox:** https://addons.mozilla.org/firefox/addon/markdown-viewer-extension/
 - **Obsidian:** https://community.obsidian.md/plugins/markdown-viewer-extension
 - **VS Code:** https://marketplace.visualstudio.com/items?itemName=xicilion.markdown-viewer-extension · https://open-vsx.org/extension/xicilion/markdown-viewer-extension
+- **Antigravity** — [Install the auxiliary preview and MCP tools](antigravity/README.md).
 - **Mobile:** See the [mobile app docs](https://github.com/markdown-viewer/docs/blob/main/platforms/mobile.md)
 
 ## Node.js HTML CLI

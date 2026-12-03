@@ -56,7 +56,7 @@ export function createPlatform(onSave: (result: SavedExport) => void) {
     platform: 'antigravity' as const, storage, cache, resource, settings: new SidecarSettings({ storage }),
     document: new DocumentService(),
     renderer: new RendererService({ cache, createHost: () => new IframeRenderHost({
-      source: 'antigravity-parent', fetchHtmlContent: () => resource.fetch('iframe-render.html'),
+      source: 'antigravity-parent', nonce: window.VSCODE_NONCE, fetchHtmlContent: () => resource.fetch('iframe-render.html'),
       serviceRequestHandler: async (type, payload) => {
         if (type !== 'FETCH_RESOURCE') throw new Error('Unknown renderer request');
         return resource.fetch((payload as {path: string}).path);

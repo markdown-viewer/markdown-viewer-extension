@@ -26,7 +26,9 @@ The settings panel controls the publication theme and language.
 
 DOCX, EPUB and HTML use the active webview. PDF and the MCP tool
 `docu_export` use the bundled CLI. Exports are saved beside the source by
-default, with numbered suffixes for collisions.
+default, with numbered suffixes for collisions. Headless exports use the saved
+theme, front matter display, table and image alignment, diagram alignment,
+table cell merging and first-line indentation.
 
 Settings, pins, the last 20 documents and the render cache are stored under
 `docu-md-antigravity` in Application Support on macOS, LOCALAPPDATA on Windows,
@@ -36,5 +38,6 @@ override directory must have mode 0700.
 
 Run `npm run test:e2e:antigravity` after building. The suite uses a temporary
 state directory and a loopback sidecar with Playwright and installed Chrome.
+The export assertions require unzip and pdftotext (Poppler).
 To open that server independently, run
 `node dist/antigravity/sidecars/viewer/main.mjs --standalone` and visit the printed URL.

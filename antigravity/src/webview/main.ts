@@ -3,7 +3,7 @@ import Localization from '../../../src/utils/localization';
 import { createExportMenu } from '../../../src/ui/export-menu';
 import { DEFAULT_SETTINGS, type SettingKey } from '../../../src/config/settings.generated';
 import { createPlatform, relativeFilePath, type SavedExport } from './api-impl';
-import { call, docId, request, selectDocument } from './sidecar-transport';
+import { call, docId, request, selectDocument, SidecarError } from './sidecar-transport';
 
 interface DocumentItem { id: string; name: string; uri: string }
 interface Context { docs: DocumentItem[]; pin: string; pinnedId?: string; theme?: string }
@@ -17,6 +17,7 @@ let conversation = '';
 let access = '';
 let watch: AbortController | undefined;
 let revision = 0;
+let watchSequence = 0;
 let queue: Promise<void> = Promise.resolve();
 const visible = () => innerWidth > 0 && innerHeight > 0 && !document.hidden;
 const currentConversation = () => window.sidecar?.conversationId || new URLSearchParams(location.search).get('conversationId') || '';
@@ -45,13 +46,22 @@ async function render(doc: DocumentItem, open: boolean) {
 }
 async function refresh(prefer?: string) {
   const conv = currentConversation();
-  const context: Context = await (await request('/api/context?' + new URLSearchParams({ conversationId: conv, access }))).json();
+  const previous = docs.find(doc => doc.id === docId)?.uri;
+  const load = () => request('/api/context?' + new URLSearchParams({ conversationId: conv, access }));
+  if (!access) access = await call<string>('CONTEXT_ACCESS');
+  let response;
+  try { response = await load(); } catch (error) {
+    if (!(error instanceof SidecarError) || error.status !== 409) throw error;
+    access = await call<string>('CONTEXT_ACCESS');
+    response = await load();
+  }
+  const context: Context = await response.json();
   const newPin = context.pin !== pin || conv !== conversation || !docId;
   const changed = docs.length !== context.docs.length || docs.some((doc, i) => doc.id !== context.docs[i].id);
   docs = context.docs;
   if (changed) selector.replaceChildren(...docs.map(doc => { const option = new Option(doc.name, doc.id); option.title = doc.uri; return option; }));
   const target = docs.find(d => d.id === prefer) || docs.find(d => newPin && d.id === context.pinnedId)
-    || docs.find(d => conv === conversation && d.id === docId) || docs[0];
+    || docs.find(d => conv === conversation && d.uri === previous) || docs[0];
   if (target) {
     if (target.id !== docId) { status.replaceChildren(); await render(target, true); }
     selector.value = target.id;
@@ -81,8 +91,13 @@ function enqueue(action: () => Promise<void>) {
 async function poll(generation: number) {
   while (visible() && generation === revision) {
     watch = new AbortController();
+    const controller = watch;
+    const watchId = String(++watchSequence);
+    const session = access;
+    const cancel = () => { void call('CANCEL_WATCH', { access: session, watchId }).catch(() => {}); };
+    if (window.sidecar?.fetch) controller.signal.addEventListener('abort', cancel, { once: true });
     try {
-      const url = '/api/watch?' + new URLSearchParams({ docId, rev, pin, waitMs: '12000' });
+      const url = '/api/watch?' + new URLSearchParams({ docId, rev, pin, access, watchId, waitMs: '12000' });
       const next = await (await request(url, { signal: watch.signal })).json();
       if (!visible() || generation !== revision) return;
       if (next.pin !== pin || conversation !== currentConversation() || (docId && !next.rev)) {
@@ -94,23 +109,23 @@ async function poll(generation: number) {
         enqueue(() => render(doc, false));
         return;
       }
-      // A watch timeout also discovers files created since the last listing.
-      enqueue(() => refresh());
-      return;
+      if (next.contextChanged) { enqueue(() => refresh()); return; }
     } catch (error) {
       if (generation !== revision) return;
+      if (error instanceof SidecarError && error.status === 409) { enqueue(() => refresh()); return; }
       report(error);
       await new Promise(done => setTimeout(done, 1000));
+    } finally {
+      controller.signal.removeEventListener('abort', cancel);
     }
   }
 }
 
 async function start() {
-  access = await call<string>('CONTEXT_ACCESS');
   const settings = await platform.settings.getAll();
   window.VSCODE_CONFIG = { ...settings, locale: settings.preferredLocale };
   window.VSCODE_WEBVIEW_BASE_URI = '/webview';
-  window.VSCODE_NONCE = '';
+  window.VSCODE_NONCE = element<HTMLScriptElement>('panel-bootstrap').nonce || '';
   await initializePanel(platform, {
     sendRequest: call,
     addListener: () => () => {},
@@ -171,8 +186,15 @@ async function start() {
   function visibility() {
     if (shown === visible()) return;
     shown = visible();
+    if (!shown) closeContext();
     enqueue(async () => { if (shown) await refresh(); });
   }
+  function closeContext() {
+    const session = access;
+    access = '';
+    if (session) void call('CLOSE_CONTEXT', { access: session }).catch(() => {});
+  }
+  window.addEventListener('pagehide', closeContext);
   new ResizeObserver(visibility).observe(document.documentElement);
   document.addEventListener('visibilitychange', visibility);
   enqueue(() => refresh());

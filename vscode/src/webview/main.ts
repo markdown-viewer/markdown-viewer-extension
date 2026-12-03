@@ -991,9 +991,7 @@ async function loadThemesForSettings(): Promise<void> {
 
   settingsThemesLoading = (async () => {
     // Fetch theme registry
-    const registryUrl = platform.resource.getURL('themes/registry.json');
-    const response = await fetch(registryUrl);
-    const registry = await response.json() as {
+    const registry = JSON.parse(await platform.resource.fetch('themes/registry.json')) as {
       categories: Record<string, { name: string; name_en: string; order?: number }>;
       themes: Array<{ id: string; file: string; category: string; order?: number }>;
     };
@@ -1001,9 +999,7 @@ async function loadThemesForSettings(): Promise<void> {
     // Load theme metadata
     const themePromises = registry.themes.map(async (info) => {
       try {
-        const url = platform.resource.getURL(`themes/presets/${info.file}`);
-        const res = await fetch(url);
-        const data = await res.json() as { id: string; name: string; name_en: string };
+        const data = JSON.parse(await platform.resource.fetch(`themes/presets/${info.file}`)) as { id: string; name: string; name_en: string };
         const locale = Localization.getLocale();
         const useEnglish = !locale.startsWith('zh');
         const categoryInfo = registry.categories[info.category];

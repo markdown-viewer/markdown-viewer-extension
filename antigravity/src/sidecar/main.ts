@@ -3,9 +3,10 @@ import { createServer } from 'node:http';
 import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { confined } from '../shared/path-guard';
+import { confined, InputError } from '../shared/path-guard';
 import { discover, remember } from '../shared/context-discovery';
 import { register, lookup, snapshot, waitForChange, pinRevision } from './doc-registry';
+import { ContextSession } from './context-session';
 import { rpc } from './rpc-handler';
 
 const root = dirname(fileURLToPath(import.meta.url));
@@ -16,7 +17,7 @@ const headers = { 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-stor
 type Result = { body: string | Buffer; status: number; contentType: string; headers: Record<string,string> };
 type Params = Record<string, unknown>;
 type Route = (p: Params, signal?: AbortSignal) => Result | Promise<Result>;
-const contextAccess = randomUUID();
+
 const routes = new Map<string, Route>();
 function result(body: string | Buffer, contentType: string, status = 200): Result { return { body, contentType, status, headers }; }
 const json = (value: unknown) => result(JSON.stringify(value), 'application/json');
@@ -29,10 +30,12 @@ function staticFiles(subdir: string) {
 }
 staticFiles('webview');
 routes.set('GET /bootstrap.js', () => result(readFileSync(join(root, 'bootstrap.js')), mime['.js']));
-routes.set('GET /api/context', p => {
-  if (p.access !== contextAccess) return result('Forbidden', 'text/plain', 403);
+const expired = () => result('Session expired', 'text/plain', 409);
+routes.set('GET /api/context', async p => {
+  const session = ContextSession.get(p.access);
+  if (!session) return expired();
   const pin = pinRevision();
-  const context = discover(String(p.conversationId || ''));
+  const context = await discover(String(p.conversationId || ''), session.beginListing());
   const docs = context.files.map(register);
   const active = context.pin && context.files.includes(context.pin.file) ? context.pin : null;
   return json({ docs, pin, pinnedId: active ? register(active.file).id : null, theme: active?.theme });
@@ -42,20 +45,40 @@ routes.set('GET /api/document', p => {
   if (p.open === '1') remember(lookup(id));
   return json(snapshot(id));
 });
-routes.set('GET /api/watch', async (p, signal) => json(await waitForChange(String(p.docId || ''), String(p.rev || ''), String(p.pin || ''),
-  Number(p.waitMs ?? 12000), signal)));
+routes.set('GET /api/watch', async (p, signal) => {
+  const session = ContextSession.get(p.access);
+  if (!session) return expired();
+  return json(await session.wait(Number(p.watchId), signal, abort =>
+    waitForChange(String(p.docId || ''), String(p.rev || ''), String(p.pin || ''), Number(p.waitMs ?? 12000), abort)));
+});
 routes.set('GET /api/doc-asset', p => {
   const file = confined(dirname(lookup(String(p.docId))), String(p.rel));
   const type = mime[extname(file).toLowerCase()];
   if (!type?.startsWith('image/')) return result('Unsupported asset', 'text/plain', 403);
   return { ...result(readFileSync(file), type), headers: { ...headers, 'Content-Security-Policy': "sandbox; default-src 'none'; style-src 'unsafe-inline'" } };
 });
-routes.set('POST /api/rpc', async p => p.type === 'CONTEXT_ACCESS' ? json(contextAccess) : json(await rpc(String(p.type), String(p.docId || ''), (p.payload || {}) as Params)));
+routes.set('POST /api/rpc', async p => {
+  const payload = (p.payload || {}) as Params;
+  switch (p.type) {
+    case 'CONTEXT_ACCESS': return json(new ContextSession().id);
+    case 'CANCEL_WATCH': ContextSession.get(payload.access)?.cancel(Number(payload.watchId)); return json(null);
+    case 'CLOSE_CONTEXT': ContextSession.get(payload.access)?.close(); return json(null);
+    default: return json(await rpc(String(p.type), String(p.docId || ''), payload));
+  }
+});
 async function handle(handler: Route, p: Params, signal?: AbortSignal) {
   try { return await handler(p, signal); }
-  catch (error) { return result(error instanceof Error ? error.message : 'Request failed', 'text/plain', 404); }
+  catch (error) {
+    if (error instanceof InputError) return result(error.message, 'text/plain', error.status);
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return result('File not found', 'text/plain', 404);
+    if (code === 'EACCES' || code === 'EPERM') return result('Permission denied', 'text/plain', 403);
+    console.error('Sidecar request failed', error);
+    return result('Request failed', 'text/plain', 500);
+  }
 }
-const page = () => readFileSync(join(root, 'index.html'), 'utf8');
+const template = readFileSync(join(root, 'index.html'), 'utf8');
+const page = () => template.replaceAll('__PANEL_NONCE__', randomUUID());
 
 async function standalone() {
   routes.set('GET /', () => result(page(), 'text/html'));
@@ -105,7 +128,7 @@ async function main() {
     for (const [key, handler] of routes) {
       const [method, route] = key.split(' ');
       app.api(route, async params => {
-        const response = await handle(handler, { conversationId: app.config.conversationId, ...params });
+        const response = await handle(handler, { ...params, conversationId: params.conversationId || app.config.conversationId });
         return new sdk.Response(response.body, response);
       }, method);
     }

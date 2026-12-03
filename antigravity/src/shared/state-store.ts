@@ -26,6 +26,10 @@ export function readState<T>(name: StateName, fallback: T): T {
   try { return JSON.parse(readFileSync(path.join(stateDir, name + '.json'), 'utf8')); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return fallback;
+    if (error instanceof SyntaxError) {
+      console.warn(`Ignoring invalid JSON in ${name}.json`);
+      return fallback;
+    }
     throw error;
   }
 }

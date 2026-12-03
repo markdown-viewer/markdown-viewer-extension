@@ -359,10 +359,7 @@ class ThemeManager {
     const themes = await Promise.all(
       this.registry.themes.map(async (themeInfo): Promise<ThemeMetadata | null> => {
         try {
-          const response = await fetch(
-            platform.resource.getURL(`themes/presets/${themeInfo.file}`)
-          );
-          const theme = await response.json() as Theme;
+          const theme = await fetchJSON<Theme>(platform.resource.getURL(`themes/presets/${themeInfo.file}`));
           
           return {
             id: theme.id,

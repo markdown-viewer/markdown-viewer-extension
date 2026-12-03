@@ -2,7 +2,7 @@ import { createHmac, randomBytes } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import { readFileSync, statSync, watch, type FSWatcher } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { documentPath } from '../shared/path-guard';
+import { documentPath, InputError } from '../shared/path-guard';
 import { stateDir } from '../shared/state-store';
 
 const secret = randomBytes(32);
@@ -14,7 +14,7 @@ export function register(file: string) {
 }
 export function lookup(id: string) {
   const file = documents.get(id);
-  if (!file || documentPath(file) !== file) throw new Error('Unknown document');
+  if (!file || documentPath(file) !== file) throw new InputError('Unknown document', 404);
   return file;
 }
 function revision(file: string) {
@@ -34,7 +34,7 @@ export function snapshot(id: string) {
 
 export function waitForChange(id: string, rev: string, pin: string, waitMs: number, signal?: AbortSignal) {
   const file = id ? documents.get(id) : '';
-  if (id && !file) throw new Error('Unknown document');
+  if (id && !file) throw new InputError('Unknown document', 404);
   return new Promise<{ rev: string; pin: string }>((resolve, reject) => {
     const watchers: FSWatcher[] = [];
     let debounce: NodeJS.Timeout;

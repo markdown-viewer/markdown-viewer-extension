@@ -1139,7 +1139,7 @@ export function applyThemeCSS(css: string): void {
 export async function loadAndApplyTheme(themeId: string): Promise<void> {
   try {
     const platform = getPlatform();
-    const bundleSupported = platform.platform === 'vscode';
+    const bundleSupported = platform.platform === 'vscode' || platform.platform === 'antigravity';
 
     let theme: ThemeConfig;
     let layoutScheme: LayoutScheme;

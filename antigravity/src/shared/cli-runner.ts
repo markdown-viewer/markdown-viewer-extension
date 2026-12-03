@@ -4,14 +4,15 @@ import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stateDir, readState } from './state-store';
 import { publish, type ExportFormat, type OutputExtension } from './path-guard';
-import { DEFAULT_SETTINGS } from '../../../src/config/settings.generated';
+import { DEFAULT_SETTINGS, normalizeSetting, type SettingTypes } from '../../../src/config/settings.generated';
 import { EXTENSION_TO_FILE_TYPE } from '../../../src/types/formats';
 import { toFencedCode } from '../../../src/utils/code-preview';
 import registry from '../../../src/themes/registry.json';
 
 export const themes = registry.themes.map(entry => entry.id);
 export function themeFor(value?: unknown) {
-  const theme = value ?? readState<{markdownViewerSettings?: {themeId?: string}}>('settings', {}).markdownViewerSettings?.themeId ?? DEFAULT_SETTINGS.themeId;
+  const saved = readState<{ markdownViewerSettings?: Partial<SettingTypes> }>('settings', {}).markdownViewerSettings;
+  const theme = value ?? (saved?.themeId && themes.includes(saved.themeId) ? saved.themeId : DEFAULT_SETTINGS.themeId);
   if (typeof theme !== 'string' || !themes.includes(theme)) throw new Error('Unknown theme');
   return theme;
 }
@@ -45,12 +46,12 @@ async function runCli(args: string[], documentDir: string) {
   });
 }
 
-export async function saveExport(source: string, dir: string, format: OutputExtension, generate: (temp: string) => Promise<void>) {
+export async function saveExport(source: string, dir: string, format: OutputExtension, generate: (temp: string) => Promise<void>, filename = source) {
   const temp = await mkdtemp(join(stateDir, 'export-'));
   try {
     const output = join(temp, 'document.' + format);
     await generate(output);
-    return await publish(output, source, dir, format);
+    return await publish(output, filename, dir, format);
   } finally { await rm(temp, { recursive: true, force: true }); }
 }
 
@@ -58,10 +59,19 @@ export function exportHeadless(source: string, dir: string, format: ExportFormat
   return saveExport(source, dir, format, async output => {
     let input = source;
     const diagram = EXTENSION_TO_FILE_TYPE[extname(source).slice(1).toLowerCase()];
-    if (diagram && diagram !== 'slidev') {
+    if (diagram && diagram !== 'markdown' && diagram !== 'slidev') {
       input = join(dirname(output), 'source.md');
       await writeFile(input, toFencedCode(await readFile(source, 'utf8'), diagram));
     }
-    await runCli([input, output, '--theme', theme, '--format', format], dirname(source));
+    const saved = readState<{ markdownViewerSettings?: Partial<SettingTypes> }>('settings', {}).markdownViewerSettings || {};
+    const args = [input, output, '--theme', theme, '--format', format,
+      '--frontmatter', normalizeSetting('frontmatterDisplay', saved.frontmatterDisplay),
+      '--table-layout', normalizeSetting('tableLayout', saved.tableLayout),
+      '--image-layout', normalizeSetting('imageLayout', saved.imageLayout),
+      '--diagram-layout', normalizeSetting('diagramLayout', saved.diagramLayout),
+      '--first-line-indent', String(normalizeSetting('firstLineIndent', saved.firstLineIndent)),
+      normalizeSetting('tableMergeEmpty', saved.tableMergeEmpty) ? '--merge-empty-cells' : '--no-merge-empty-cells',
+    ];
+    await runCli(args, dirname(source));
   });
 }

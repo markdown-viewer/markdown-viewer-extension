@@ -76,7 +76,7 @@ Options:
       --table-layout <mode> left, center, or center-full-width (default: ${DEFAULT_RENDER_SETTINGS.tableLayout})
       --image-layout <mode> left or center (default: ${DEFAULT_RENDER_SETTINGS.imageLayout})
       --diagram-layout <mode> left or center (default: ${DEFAULT_RENDER_SETTINGS.diagramLayout})
-      --merge-empty-cells   Merge empty Markdown table cells (default: on)
+      --[no-]merge-empty-cells  Enable or disable merging empty Markdown table cells (default: on)
       --first-line-indent <n>  First-line indent in characters, 0-4 (default: ${DEFAULT_RENDER_SETTINGS.firstLineIndent})
       --png-width <px>      Viewport width for --format png on a document (default: 1180)
       --png-scale <n>       Device pixel ratio for --format png, 1-4 (default: 2)
@@ -223,8 +223,8 @@ export function parseArgs(args) {
     } else if (arg === '--diagram-layout') {
       options.diagramLayout = takeValue(args, i, arg);
       i += 1;
-    } else if (arg === '--merge-empty-cells') {
-      options.tableMergeEmpty = true;
+    } else if (arg === '--merge-empty-cells' || arg === '--no-merge-empty-cells') {
+      options.tableMergeEmpty = arg === '--merge-empty-cells';
     } else if (arg === '--first-line-indent') {
       const chars = Number(takeValue(args, i, arg));
       if (!Number.isInteger(chars) || chars < 0 || chars > 4) {

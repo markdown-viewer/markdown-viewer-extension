@@ -1,8 +1,12 @@
 import type { MessageTransport } from '../../../src/messaging/transports/transport';
 
+export class SidecarError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
+
 export async function request(url: string, options?: RequestInit) {
   const response = window.sidecar?.fetch ? await window.sidecar.fetch(url, options) : await fetch(url, options);
-  if (!response.ok) throw new Error(await response.text() || response.statusText);
+  if (!response.ok) throw new SidecarError(response.status, await response.text() || response.statusText);
   return response;
 }
 
