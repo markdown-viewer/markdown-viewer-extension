@@ -4,10 +4,14 @@ import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { dagreShimPlugin } from '../scripts/dagre-shim-plugin.js';
 import { generateThemeBundles, writeRenderFrame, writeSlidevShell } from '../scripts/shared/panel-assets.js';
+import syncFormats from '../scripts/sync-formats.js';
+import syncSettings from '../scripts/sync-settings.js';
 import { checkI18nKeys, printI18nKeyReport } from '../test/gates/i18n-keys.js';
 
 const repo = path.resolve(import.meta.dirname, '..');
 process.chdir(repo);
+if (syncFormats({ check: true })) throw new Error('Generated format files are out of date. Run `npm run sync:formats`.');
+if (syncSettings({ check: true })) throw new Error('Generated settings files are out of date. Run `npm run sync:settings`.');
 if (printI18nKeyReport(checkI18nKeys())) throw new Error('Locale validation failed');
 const output = path.join(repo, 'dist/antigravity');
 const viewer = path.join(output, 'sidecars/viewer');

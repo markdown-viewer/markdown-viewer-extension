@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stateDir, readState } from './state-store';
-import { publish, type ExportFormat, type OutputExtension } from './path-guard';
+import { InputError, publish, type ExportFormat, type OutputExtension } from './path-guard';
 import { DEFAULT_SETTINGS, normalizeSetting, type SettingTypes } from '../../../src/config/settings.generated';
 import { EXTENSION_TO_FILE_TYPE } from '../../../src/types/formats';
 import { toFencedCode } from '../../../src/utils/code-preview';
@@ -13,7 +13,7 @@ export const themes = registry.themes.map(entry => entry.id);
 export function themeFor(value?: unknown) {
   const saved = readState<{ markdownViewerSettings?: Partial<SettingTypes> }>('settings', {}).markdownViewerSettings;
   const theme = value ?? (saved?.themeId && themes.includes(saved.themeId) ? saved.themeId : DEFAULT_SETTINGS.themeId);
-  if (typeof theme !== 'string' || !themes.includes(theme)) throw new Error('Unknown theme');
+  if (typeof theme !== 'string' || !themes.includes(theme)) throw new InputError('Unknown theme');
   return theme;
 }
 
@@ -35,14 +35,20 @@ async function runCli(args: string[], documentDir: string) {
     };
     const timeout = setTimeout(stop, 120000);
     process.once('exit', stop);
-    child.once('error', fail);
-    child.once('close', code => {
+    let settled = false;
+    const settle = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timeout);
       process.off('exit', stop);
+      fn();
+    };
+    child.once('error', error => settle(() => fail(error)));
+    child.once('close', code => settle(() => {
       if (process.platform !== 'win32') stop();
       if (code === 0) done();
       else fail(new Error(stderr.trim() || 'Export process stopped'));
-    });
+    }));
   });
 }
 

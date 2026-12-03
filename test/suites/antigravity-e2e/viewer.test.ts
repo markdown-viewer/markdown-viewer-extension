@@ -93,7 +93,7 @@ cp.ChildProcess.prototype.spawn = function(options) {
   const frame = page.frames().find(f => f.url().includes('conversationId='))!;
   await frame.waitForFunction('document.readyState === "complete" && innerWidth === 0 && innerHeight === 0');
   assert.equal(bundles, 0);
-  await page.locator('iframe').evaluate(el => { el.style.width = '1120px'; el.style.height = '720px'; });
+  await evalJs(page, "() => { const el = document.querySelector('iframe'); el.style.width = '1120px'; el.style.height = '720px'; }");
   await frame.waitForFunction("document.querySelector('#status').textContent && document.querySelector('#export').disabled");
   // The renderer publishes the PNG before its asynchronous cache write finishes.
   const [cacheWrite] = await Promise.all([
@@ -109,7 +109,7 @@ cp.ChildProcess.prototype.spawn = function(options) {
   assert.equal(bundles, 1);
   assert.equal(await frame.locator('#markdown-content h1').innerText(), 'Example');
   await frame.waitForFunction('document.querySelector("img[alt=Local]")?.naturalWidth > 0');
-  assert.equal(new URL(await frame.locator('img[alt=Local]').evaluate(img => img.src)).hash, '#preview');
+  assert.equal(new URL(await evalJs<string>(frame, '() => document.querySelector("img[alt=Local]").src')).hash, '#preview');
   const sourceImage = await fs.readFile(path.join(imageDir, 'diagram 50%23.png'));
   await frame.locator('img[alt=Local]').click({ button: 'right' });
   await frame.getByText('Save Image As', { exact: false }).last().click();
@@ -132,7 +132,7 @@ cp.ChildProcess.prototype.spawn = function(options) {
   }
   await t.test('atomic save updates the DOM within 300 ms and preserves scroll', async () => {
     await evalJs(frame, "() => document.querySelector('#markdown-wrapper').scrollTop = 450");
-    const scroll = await frame.locator('#markdown-wrapper').evaluate(el => el.scrollTop);
+    const scroll = await evalJs<number>(frame, "() => document.querySelector('#markdown-wrapper').scrollTop");
     assert.ok(scroll > 0);
     // Timestamp the DOM mutation in the page, independently of Playwright polling.
     await evalJs(frame, `() => {
@@ -144,14 +144,24 @@ cp.ChildProcess.prototype.spawn = function(options) {
       });
       observer.observe(content, { childList: true, characterData: true, subtree: true });
     }`);
-    await fs.writeFile(file + '.tmp', body.replace('Before update', 'After update'));
-    const start = Date.now();
-    await fs.rename(file + '.tmp', file);
-    await frame.waitForFunction("document.querySelector('#markdown-content').dataset.updatedAt");
-    const latency = Number(await frame.locator('#markdown-content').getAttribute('data-updated-at')) - start;
-    t.diagnostic('Atomic save to DOM: ' + latency + ' ms');
-    assert.ok(latency < 300, 'Atomic save reached DOM in ' + latency + ' ms');
-    assert.equal(await frame.locator('#markdown-wrapper').evaluate(el => el.scrollTop), scroll);
+    let contextRescans = 0;
+    const onRequest = (req: { url: () => string }) => {
+      if (new URL(req.url()).pathname === '/api/context') contextRescans++;
+    };
+    page.on('request', onRequest);
+    try {
+      await fs.writeFile(file + '.tmp', body.replace('Before update', 'After update'));
+      const start = Date.now();
+      await fs.rename(file + '.tmp', file);
+      await frame.waitForFunction("document.querySelector('#markdown-content').dataset.updatedAt");
+      const latency = Number(await frame.locator('#markdown-content').getAttribute('data-updated-at')) - start;
+      t.diagnostic('Atomic save to DOM: ' + latency + ' ms');
+      assert.ok(latency < 300, 'Atomic save reached DOM in ' + latency + ' ms');
+      assert.equal(contextRescans, 0, 'atomic save should not trigger a context directory rescan');
+      assert.equal(await evalJs<number>(frame, "() => document.querySelector('#markdown-wrapper').scrollTop"), scroll);
+    } finally {
+      page.off('request', onRequest);
+    }
   });
 
   await t.test('in-pane document exports and duplicate filenames', async () => {
@@ -342,8 +352,15 @@ test('visible pane reconnects after sidecar restart and watches newly created ar
 });
 
 test('pane sessions honor early SDK cancellation and directory changes in another pane', async t => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'docu-md-watch-'));
-  const { origin, stop } = await startViewer({ ...process.env, DOCU_MD_STATE_DIR: path.join(root, 'state') });
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'docu-md-watch-')));
+  const conv = '12345678-abcd';
+  const artifactDir = path.join(root, 'app/brain', conv);
+  await fs.mkdir(artifactDir, { recursive: true });
+  const { origin, stop } = await startViewer({
+    ...process.env,
+    DOCU_MD_STATE_DIR: path.join(root, 'state'),
+    ANTIGRAVITY_EXECUTABLE_DATA_DIR: path.join(root, 'app/sidecar_data/docu-md/viewer/data'),
+  });
   t.after(async () => { await stop(); await fs.rm(root, { recursive: true, force: true }); });
   async function rpc(type: string, payload = {}) {
     const res = await fetch(origin + '/api/rpc', { method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -352,7 +369,7 @@ test('pane sessions honor early SDK cancellation and directory changes in anothe
     return res.json();
   }
   const access = await rpc('CONTEXT_ACCESS');
-  const context = () => fetch(origin + '/api/context?' + new URLSearchParams({ access }));
+  const context = () => fetch(origin + '/api/context?' + new URLSearchParams({ access, conversationId: conv }));
   await (await context()).json();
   const watch = (watchId: string) => fetch(origin + '/api/watch?' + new URLSearchParams({ access, watchId }),
     { signal: AbortSignal.timeout(3000) });
@@ -364,7 +381,23 @@ test('pane sessions honor early SDK cancellation and directory changes in anothe
   await fs.writeFile(path.join(folder, 'New.md'), '# New');
   await rpc('ADD_WATCH_DIR', { path: folder });
   assert.equal((await (await watch('2')).json()).contextChanged, true);
-  assert.deepEqual((await (await context()).json()).docs.map(d => d.name), ['New.md']);
+  const listed = await (await context()).json();
+  assert.deepEqual(listed.docs.map(d => d.name), ['New.md']);
+  // Opening an already-listed document updates MRU without triggering a spurious rescan.
+  const opened = await (await fetch(origin + '/api/document?' + new URLSearchParams({ docId: listed.docs[0].id, open: '1' }))).json();
+  const settle = await (await fetch(origin + '/api/watch?' + new URLSearchParams({
+    access, watchId: '3', docId: listed.docs[0].id, rev: opened.rev, waitMs: '150',
+  }), { signal: AbortSignal.timeout(3000) })).json();
+  assert.equal(settle.contextChanged, false);
+  // Adding the conversation artifact directory to watchDirs must preserve depth-2 observation.
+  await rpc('ADD_WATCH_DIR', { path: artifactDir });
+  assert.equal((await (await watch('4')).json()).contextChanged, true);
+  await (await context()).json();
+  const nestedWatch = watch('5');
+  await fs.mkdir(path.join(artifactDir, 'nested'));
+  await fs.writeFile(path.join(artifactDir, 'nested', 'missed.md'), '# Nested');
+  assert.equal((await (await nestedWatch).json()).contextChanged, true);
+  assert.ok((await (await context()).json()).docs.some(d => d.name === 'missed.md'));
   await rpc('CLOSE_CONTEXT', { access });
-  assert.equal((await watch('3')).status, 409);
+  assert.equal((await watch('6')).status, 409);
 });

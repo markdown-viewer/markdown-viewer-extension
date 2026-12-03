@@ -35,10 +35,11 @@ export function snapshot(id: string) {
 export function waitForChange(id: string, rev: string, pin: string, waitMs: number, signal?: AbortSignal) {
   const file = id ? documents.get(id) : '';
   if (id && !file) throw new InputError('Unknown document', 404);
+  const current = () => ({ rev: file ? revision(file) : '', pin: pinRevision() });
+  if (signal?.aborted) return Promise.resolve(current());
   return new Promise<{ rev: string; pin: string }>((resolve, reject) => {
     const watchers: FSWatcher[] = [];
     let debounce: NodeJS.Timeout;
-    const current = () => ({ rev: file ? revision(file) : '', pin: pinRevision() });
     const finish = () => { cleanup(); resolve(current()); };
     const timer = setTimeout(finish, Math.min(12000, Math.max(0, waitMs)));
     const cleanup = () => {

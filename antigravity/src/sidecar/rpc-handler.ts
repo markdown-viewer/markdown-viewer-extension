@@ -8,6 +8,7 @@ import { readState, stateDir, writeState } from '../shared/state-store';
 import { exportHeadless, saveExport, themeFor } from '../shared/cli-runner';
 import { reveal } from '../shared/reveal-file';
 import { DEFAULT_SETTINGS, normalizeSetting, type SettingKey } from '../../../src/config/settings.generated';
+import { ContextSession } from './context-session';
 import { lookup, register } from './doc-registry';
 
 const exportsById = new Map<string, string>();
@@ -64,6 +65,7 @@ export async function rpc(type: string, id: string, p: Params) {
       const dir = absolute(String(p.path));
       if (!statSync(dir).isDirectory()) throw new InputError('Expected a directory');
       writeState('watchDirs', [...new Set([...readState<string[]>('watchDirs', []), dir])]);
+      ContextSession.notifyWatchDirsChanged();
       return null;
     }
     case 'SAVE_SETTING': {
@@ -80,14 +82,17 @@ export async function rpc(type: string, id: string, p: Params) {
       return Object.fromEntries(keys.filter(k => Object.prototype.hasOwnProperty.call(data, k)).map(k => [k, data[k]]));
     }
     case 'STORAGE_SET': {
-      const items = p.items as Params;
+      const items = p.items;
+      if (!items || typeof items !== 'object' || Array.isArray(items)) throw new InputError('Invalid storage items');
       if ('markdownViewerSettings' in items) throw new InputError('Use SAVE_SETTING to change viewer settings');
-      writeState('settings', { ...settings(), ...items });
+      writeState('settings', { ...settings(), ...items as Params });
       return null;
     }
     case 'STORAGE_REMOVE': {
+      const keys = (Array.isArray(p.keys) ? p.keys : [p.keys]).map(String);
+      if (keys.includes('markdownViewerSettings')) throw new InputError('Use SAVE_SETTING to change viewer settings');
       const data = settings();
-      for (const key of Array.isArray(p.keys) ? p.keys : [p.keys]) delete data[String(key)];
+      for (const key of keys) delete data[key];
       writeState('settings', data);
       return null;
     }

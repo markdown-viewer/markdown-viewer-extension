@@ -55,6 +55,7 @@ const formats = config.formats.map(f => {
 });
 
 let changed = false;
+let checkOnly = false;
 
 // ---------------------------------------------------------------------------
 // Helper: write file only if content actually changed
@@ -62,8 +63,12 @@ let changed = false;
 function writeIfChanged(filePath, content) {
   const existing = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : '';
   if (existing !== content) {
-    fs.writeFileSync(filePath, content, 'utf8');
-    console.log(`  • Updated ${path.relative(projectRoot, filePath)}`);
+    if (checkOnly) {
+      console.error(`  ✗ Out of date: ${path.relative(projectRoot, filePath)}`);
+    } else {
+      fs.writeFileSync(filePath, content, 'utf8');
+      console.log(`  • Updated ${path.relative(projectRoot, filePath)}`);
+    }
     changed = true;
   }
 }
@@ -77,8 +82,12 @@ function updateJsonFile(filePath, mutator) {
   mutator(json);
   const updated = JSON.stringify(json, null, 2) + '\n';
   if (raw !== updated) {
-    fs.writeFileSync(filePath, updated, 'utf8');
-    console.log(`  • Updated ${path.relative(projectRoot, filePath)}`);
+    if (checkOnly) {
+      console.error(`  ✗ Out of date: ${path.relative(projectRoot, filePath)}`);
+    } else {
+      fs.writeFileSync(filePath, updated, 'utf8');
+      console.log(`  • Updated ${path.relative(projectRoot, filePath)}`);
+    }
     changed = true;
   }
 }
@@ -301,8 +310,12 @@ function updatePopupHtml(popupPath) {
   );
 
   if (updated !== html) {
-    fs.writeFileSync(popupPath, updated, 'utf8');
-    console.log(`  • Updated ${path.relative(projectRoot, popupPath)}`);
+    if (checkOnly) {
+      console.error(`  ✗ Out of date: ${path.relative(projectRoot, popupPath)}`);
+    } else {
+      fs.writeFileSync(popupPath, updated, 'utf8');
+      console.log(`  • Updated ${path.relative(projectRoot, popupPath)}`);
+    }
     changed = true;
   }
 }
@@ -310,21 +323,27 @@ function updatePopupHtml(popupPath) {
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
-export default function syncFormats() {
-  console.log('📋 Syncing supported formats...');
+export default function syncFormats({ check = false } = {}) {
+  console.log(check ? '📋 Checking supported formats...' : '📋 Syncing supported formats...');
   changed = false;
+  checkOnly = check;
 
-  generateFormatsTs();
+  try {
+    generateFormatsTs();
 
-  updateManifest(path.join(projectRoot, 'chrome/manifest.json'));
-  updateManifest(path.join(projectRoot, 'firefox/manifest.json'));
+    updateManifest(path.join(projectRoot, 'chrome/manifest.json'));
+    updateManifest(path.join(projectRoot, 'firefox/manifest.json'));
 
-  updatePackageJson();
+    updatePackageJson();
 
-  updatePopupHtml(path.join(projectRoot, 'chrome/src/popup/popup.html'));
+    updatePopupHtml(path.join(projectRoot, 'chrome/src/popup/popup.html'));
 
-  if (!changed) {
-    console.log('  ✓ All format files are up to date');
+    if (!changed) {
+      console.log('  ✓ All format files are up to date');
+    }
+    return changed;
+  } finally {
+    checkOnly = false;
   }
 }
 

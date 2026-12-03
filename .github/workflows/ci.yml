@@ -89,7 +89,7 @@ jobs:
           npm run build:mobile
 
       - name: Install PDF text extraction for Antigravity export assertions
-        run: command -v pdftotext || sudo apt-get install -y poppler-utils
+        run: command -v pdftotext || (sudo apt-get update -qq && sudo apt-get install -y poppler-utils)
 
       - name: Build and test Antigravity sidecar
         env:

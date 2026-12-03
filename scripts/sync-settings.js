@@ -37,6 +37,7 @@ const renderSettings = schema.settings.filter(
 );
 
 let changed = false;
+let checkOnly = false;
 
 // ---------------------------------------------------------------------------
 // Helper: write file only if content actually changed
@@ -44,8 +45,12 @@ let changed = false;
 function writeIfChanged(filePath, content) {
   const existing = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : '';
   if (existing !== content) {
-    fs.writeFileSync(filePath, content, 'utf8');
-    console.log(`  • Updated ${path.relative(projectRoot, filePath)}`);
+    if (checkOnly) {
+      console.error(`  ✗ Out of date: ${path.relative(projectRoot, filePath)}`);
+    } else {
+      fs.writeFileSync(filePath, content, 'utf8');
+      console.log(`  • Updated ${path.relative(projectRoot, filePath)}`);
+    }
     changed = true;
   }
 }
@@ -218,17 +223,22 @@ function generateSettingsDart() {
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
-export default function syncSettings() {
-  console.log('⚙️  Syncing settings schema...');
+export default function syncSettings({ check = false } = {}) {
+  console.log(check ? '⚙️  Checking settings schema...' : '⚙️  Syncing settings schema...');
   changed = false;
+  checkOnly = check;
 
-  generateSettingsTs();
-  generateSettingsDart();
+  try {
+    generateSettingsTs();
+    generateSettingsDart();
 
-  if (!changed) {
-    console.log('  ✓ No changes (generated files already up to date)');
+    if (!changed) {
+      console.log('  ✓ No changes (generated files already up to date)');
+    }
+    return changed;
+  } finally {
+    checkOnly = false;
   }
-  return changed;
 }
 
 // Allow direct execution: node scripts/sync-settings.js
