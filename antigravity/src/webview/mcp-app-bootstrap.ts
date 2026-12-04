@@ -168,8 +168,9 @@ async function boot() {
 
   const waiting: Array<() => void> = [];
   let active = 0;
+  const MAX_CONCURRENT_RPCS = 16;
   const rpcChunk = async (payload: Record<string, unknown>): Promise<AssetChunkResponse> => {
-    if (active === 4) {
+    if (active >= MAX_CONCURRENT_RPCS) {
       await new Promise<void>(resolve => waiting.push(resolve));
     } else {
       active++;

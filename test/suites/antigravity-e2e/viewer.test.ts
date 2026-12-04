@@ -14,6 +14,7 @@ import { evalJs, installPageDiagnostics, waitFor } from '../../helpers/page-driv
 import { isWithinRoot } from '../../../src/utils/local-asset-path';
 import { routeDiagramAssets } from '../../../antigravity/src/mcp/diagram-worker';
 import { chromium } from 'playwright-core';
+import { publish } from '../../../antigravity/src/shared/path-guard';
 
 const plugin = path.resolve('dist/antigravity');
 const mcp = path.join(plugin, 'mcp/server.mjs');
@@ -106,10 +107,10 @@ async function mountAux(page: Awaited<ReturnType<typeof browserPage>>, auxHtml: 
         iframe.contentWindow.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: toolResult }, '*');
       } else if (msg.method === 'tools/call') {
         const result = await window.__mcpCallTool(msg.params.name, msg.params.arguments);
-        iframe.contentWindow.postMessage({ jsonrpc: '2.0', id: msg.id, result }, '*');
+        iframe.contentWindow?.postMessage({ jsonrpc: '2.0', id: msg.id, result }, '*');
       } else if (msg.method === 'ui/update-model-context' || msg.method === 'ui/message' || msg.method === 'com.google.antigravity/toggle-aux-pane') {
         const result = await window.__recordHostEvent(msg.method, msg.params);
-        iframe.contentWindow.postMessage({ jsonrpc: '2.0', id: msg.id, result }, '*');
+        iframe.contentWindow?.postMessage({ jsonrpc: '2.0', id: msg.id, result }, '*');
       }
     });
     iframe.srcdoc = html;
@@ -141,6 +142,25 @@ test('revision polls read metadata without reading the document body', async t =
     assert.equal(reads.mock.calls.filter(call => call.arguments[0] === file).length, 1);
   } finally {
     reads.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('a failed atomic replace leaves the previous export intact', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'docu-publish-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const input = path.join(dir, 'generated');
+  const target = path.join(dir, 'report.pdf');
+  await fs.writeFile(input, 'new PDF');
+  await fs.writeFile(target, 'original PDF');
+  const rename = t.mock.method(fs, 'rename', async () => { throw new Error('replace failed'); });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(publish(input, 'report.md', dir, 'pdf', true), /replace failed/);
+    assert.equal(await fs.readFile(target, 'utf8'), 'original PDF');
+    assert.deepEqual((await fs.readdir(dir)).sort(), ['generated', 'report.pdf']);
+  } finally {
+    rename.mock.restore();
     syncBuiltinESMExports();
   }
 });
@@ -456,7 +476,7 @@ test('Single-file MCP App renders diagrams, relative assets, Artifacts, drawer, 
     inFlight++;
     peakCalls = Math.max(peakCalls, inFlight);
     try {
-      if (inFlight > 4) return { isError: true, content: [{ type: 'text', text: 'Host concurrency limit' }] };
+      if (inFlight > 24) return { isError: true, content: [{ type: 'text', text: 'Host concurrency limit' }] };
       const result = (await server.send('tools/call', { name, arguments: args })).result;
       const call = args as { type: string; docId: string; payload: Record<string, unknown> };
       if (call.type === 'EXPORT_PDF') pdfTheme = call.payload.theme;
@@ -498,7 +518,7 @@ test('Single-file MCP App renders diagrams, relative assets, Artifacts, drawer, 
   const largeSrc = await frame.locator('img[alt="Large"]').getAttribute('src');
   assert.ok(Buffer.from(largeSrc!.split(',')[1], 'base64').equals(bmp), 'all image chunks reassemble in order');
   assert.deepEqual(openedDocuments, [previewResult.structuredContent.doc.id]);
-  assert.ok(peakCalls <= 4, `peak simultaneous tools/call was ${peakCalls}`);
+  assert.ok(peakCalls <= 24, `peak simultaneous tools/call was ${peakCalls}`);
   assert.ok(maxRpcResponseBytes < MOBILE_PROXY_LIMIT, `max RPC response was ${maxRpcResponseBytes} bytes`);
 
   // Temporary preview theme ('academic') must NOT overwrite persisted settings.json default!
@@ -601,7 +621,7 @@ test('Single-file MCP App renders diagrams, relative assets, Artifacts, drawer, 
         }, '*');
       } else if (msg.method === 'tools/call') {
         const result = await window.__mcpCallTool(msg.params.name, msg.params.arguments);
-        iframe.contentWindow.postMessage({ jsonrpc: '2.0', id: msg.id, result }, '*');
+        iframe.contentWindow?.postMessage({ jsonrpc: '2.0', id: msg.id, result }, '*');
       }
     });
     iframe.srcdoc = html;
@@ -855,7 +875,7 @@ test('panel preserves scroll on same-doc re-preview and watch expiry, skips pres
   const docFile = path.join(root, 'LongReport.md');
   const body = [
     '# Long Report',
-    '```mermaid\ngraph LR\n  Start-->Finish\n```',
+    '```mermaid\ngraph LR\n  Start["Start<br/>here"]-->Finish\n```',
     ...Array.from({ length: 70 }, (_, i) => `Paragraph ${i} with enough content to scroll.`),
     'Marker before edit',
   ].join('\n\n');
@@ -897,6 +917,10 @@ test('panel preserves scroll on same-doc re-preview and watch expiry, skips pres
   await frame.locator('[data-plugin-type="mermaid"] img').first().waitFor({ timeout: 20000 });
   const appFrame = page.frames().find(f => f !== page.mainFrame())!;
 
+  const mermaidConfig = await evalJs(appFrame, `() => window.mermaid.mermaidAPI.getConfig().securityLevel`);
+  assert.equal(mermaidConfig, 'strict');
+  await waitFor(appFrame, `() => document.querySelector('[data-plugin-type="mermaid"] img')?.naturalWidth > 0`);
+
   // 1. Zero eager preset fetches (no 34-request queue jam), BOOT merged startup, zero server RENDER_DIAGRAM for Mermaid.
   const presetFetches = rpcLog.filter(r =>
     r.type === 'READ_ASSET_CHUNK' && String(r.payload.path || '').includes('themes/presets/'),
@@ -937,12 +961,13 @@ test('panel preserves scroll on same-doc re-preview and watch expiry, skips pres
   const readsBeforeExpiry = rpcLog.filter(r => r.type === 'READ_DOC').length;
   simulateExpiredNextWait = true;
   await waitFor(appFrame, `() => true`, 1000);
-  // Wait for at least one LIST_DOCS triggered by the simulated watch expiry.
+  // Wait for at least one tree/list rebuild triggered by the simulated watch expiry.
+  const hasListRefresh = () => rpcLog.some(r => r.type === 'LIST_ROOTS' || r.type === 'LIST_DOCS');
   const deadline = Date.now() + 5000;
-  while (Date.now() < deadline && !rpcLog.some(r => r.type === 'LIST_DOCS')) {
+  while (Date.now() < deadline && !hasListRefresh()) {
     await new Promise(r => setTimeout(r, 100));
   }
-  assert.ok(rpcLog.some(r => r.type === 'LIST_DOCS'), 'expired watch should silently rebuild LIST_DOCS');
+  assert.ok(hasListRefresh(), 'expired watch should silently rebuild watch');
   assert.equal(
     rpcLog.filter(r => r.type === 'READ_DOC').length,
     readsBeforeExpiry,
@@ -1019,6 +1044,20 @@ test('agent contract: optional file_path, overwrite default, trimmed theme schem
   assert.equal(firstPaths.length, 3);
   assert.ok(firstPaths[0].endsWith('Spec.docx') && firstPaths[1].endsWith('Spec.pdf') && firstPaths[2].endsWith('Spec.html'));
 
+  const otherSession = (await server.send('tools/call', {
+    name: 'docu_export', arguments: { formats: ['html'] },
+    _meta: { 'antigravity.google/conversation_id': 'no-preview-yet' },
+  })).result as { isError?: boolean; content: Array<{ text: string }> };
+  assert.equal(otherSession.isError, true);
+  assert.match(otherSession.content[0].text, /pass file_path/);
+
+  const otherFile = path.join(root, 'other.md');
+  await fs.writeFile(otherFile, '# Other');
+  const explicit = (await server.send('tools/call', {
+    name: 'docu_export', arguments: { file_path: otherFile, formats: ['html'] }, _meta: convMeta,
+  })).result as { structuredContent: { source: string } };
+  assert.equal(explicit.structuredContent.source, otherFile);
+
   // 3. Re-exporting with default overwrite=true replaces Spec.html in place (no Spec (1).html).
   const secondHtml = (await server.send('tools/call', {
     name: 'docu_export',
@@ -1036,4 +1075,304 @@ test('agent contract: optional file_path, overwrite default, trimmed theme schem
   })).result as { isError?: boolean; content: Array<{ text: string }> };
   assert.ok(!numberedHtml.isError);
   assert.equal(numberedHtml.content[0].text, path.join(root, 'Spec (1).html'));
+});
+
+test('Workbench Stages 1-3: deep git LIST_TREE, compact folders, breadcrumbs, state restore, fuzzy/keyboard nav, modified dot, and opaque file upgrade', { timeout: 120000 }, async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'docu-md-wb-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const state = path.join(root, 'state');
+  const proj = path.join(root, 'proj');
+  const guideDir = path.join(proj, 'docs', 'guide');
+  const imgDir = path.join(proj, 'docs', 'images');
+  await fs.mkdir(guideDir, { recursive: true });
+  await fs.mkdir(imgDir, { recursive: true });
+  await fs.copyFile('demo/icon48.png', path.join(imgDir, 'badge.png'));
+
+  const installFile = path.join(guideDir, 'install.md');
+  const designFile = path.join(guideDir, 'design.md');
+  const readmeFile = path.join(proj, 'README.md');
+  const archive = path.join(proj, 'archive');
+  await fs.mkdir(archive);
+  await fs.writeFile(path.join(archive, 'old.md'), '# Old');
+  await fs.writeFile(installFile, [
+    '# Install Guide',
+    '![Badge](../images/badge.png)',
+    ...Array.from({ length: 65 }, (_, i) => `Install paragraph ${i} with enough lines to scroll cleanly.`),
+    'End of install guide.',
+  ].join('\n\n'));
+  await fs.writeFile(designFile, '# Architecture Design\n\nDesign details here.\n');
+  await fs.writeFile(readmeFile, '# Project Readme\n\nSee [install](./docs/guide/install.md).\n');
+
+  const server = startMcpServer(t, { ...process.env, DOCU_MD_STATE_DIR: state });
+  await server.send('initialize', uiInit);
+
+  // Stage 1 acceptance: git repo LIST_TREE returns deep nested files (>3 levels) in this repository!
+  const repoPath = await fs.realpath(process.cwd());
+  const gitTreeRes = (await server.send('tools/call', {
+    name: 'docu_app_rpc',
+    arguments: { type: 'LIST_TREE', payload: { root: repoPath, limit: 5000 } },
+  })).result as { isError?: boolean; structuredContent?: { data?: { files: Array<{ rel: string }>; total: number } } };
+  assert.ok(!gitTreeRes.isError);
+  const repoFiles = gitTreeRes.structuredContent?.data?.files || [];
+  assert.ok(
+    repoFiles.some(f => f.rel === 'test/fixtures/book-nested/chapters/reference/06-identity.md'),
+    `LIST_TREE on git repo should include 4-level deep file (got ${repoFiles.length} files)`,
+  );
+
+  // Register our test project folder and open README.md.
+  await server.send('tools/call', {
+    name: 'docu_app_rpc',
+    arguments: { type: 'ADD_WATCH_DIR', payload: { path: proj } },
+  });
+  const previewReadme = (await server.send('tools/call', {
+    name: 'docu_preview',
+    arguments: { file_path: readmeFile, workspace_root: proj },
+  })).result;
+
+  const auxHtml = ((await server.send('resources/read', { uri: 'ui://docu-md/aux.html' })).result as {
+    contents: Array<{ text: string }>;
+  }).contents[0].text;
+  const fileHtml = ((await server.send('resources/read', { uri: 'ui://docu-md/file.html' })).result as {
+    contents: Array<{ text: string }>;
+  }).contents[0].text;
+
+  const page = await browserPage(t, { width: 1200, height: 800 });
+  const pageErrors: string[] = [];
+  page.on('pageerror', error => pageErrors.push(error.message));
+  const rpcLog: Array<{ type: string; payload: Record<string, unknown> }> = [];
+  let releaseTree!: () => void;
+  const treeGate = new Promise<void>(resolve => { releaseTree = resolve; });
+  await page.exposeFunction('__mcpCallTool', async (name: string, args: { type: string; docId: string; payload: Record<string, unknown> }) => {
+    rpcLog.push({ type: args.type, payload: args.payload || {} });
+    if (args.type === 'LIST_TREE') await treeGate;
+    return (await server.send('tools/call', { name, arguments: args })).result;
+  });
+  await page.exposeFunction('__recordHostEvent', () => ({}));
+
+  await mountAux(page, auxHtml, previewReadme);
+  const frame = page.frameLocator('#app');
+  try {
+    await frame.getByRole('heading', { name: 'Project Readme', exact: true }).waitFor({ timeout: 20000 });
+  } finally {
+    releaseTree();
+  }
+  const appFrame = page.frames().find(f => f !== page.mainFrame())!;
+
+  // Stage 1: Compact folder "docs/guide" is displayed cleanly!
+  await frame.locator('.tree-folder', { hasText: 'docs/guide' }).waitFor({ timeout: 5000 });
+
+  // Stage 1: Clicking a non-diagram file renders fast (< 300ms) without LIST_DOCS/LIST_ROOTS.
+  const listCallsBefore = rpcLog.filter(r => r.type === 'LIST_DOCS' || r.type === 'LIST_ROOTS').length;
+  const clickT0 = Date.now();
+  await frame.locator('#drawer-list [role="option"][data-doc-name="install.md"]').click();
+  await frame.getByRole('heading', { name: 'Install Guide', exact: true }).waitFor({ timeout: 5000 });
+  const switchMs = Date.now() - clickT0;
+  t.diagnostic(`Direct file-tree click switch took ${switchMs} ms`);
+  assert.ok(switchMs < 300, `Tree switch took ${switchMs} ms`);
+  assert.equal(
+    rpcLog.filter(r => r.type === 'LIST_DOCS' || r.type === 'LIST_ROOTS').length,
+    listCallsBefore,
+    'direct tree click must not trigger full rescan',
+  );
+
+  // Stage 2: Breadcrumbs show root / docs / guide / install.md!
+  const crumbText = await frame.locator('#breadcrumbs').innerText();
+  assert.ok(crumbText.includes('docs') && crumbText.includes('guide') && crumbText.includes('install.md'), `Unexpected breadcrumbs: ${crumbText}`);
+
+  // Stage 2: Scroll install.md, switch to README.md, switch back to install.md -> scroll line restored!
+  await evalJs(appFrame, `() => {
+    const w = document.querySelector('#markdown-wrapper');
+    w.scrollTop = 650;
+    w.dispatchEvent(new Event('scroll'));
+  }`);
+  await new Promise(r => setTimeout(r, 400));
+  await frame.locator('#drawer-list [role="option"][data-doc-name="README.md"]').click();
+  await frame.getByRole('heading', { name: 'Project Readme', exact: true }).waitFor({ timeout: 5000 });
+  await frame.locator('#drawer-list [role="option"][data-doc-name="install.md"]').click();
+  await frame.getByRole('heading', { name: 'Install Guide', exact: true }).waitFor({ timeout: 5000 });
+  await waitFor(appFrame, '() => document.querySelector("#markdown-wrapper").scrollTop > 100', 5000);
+
+  // Stage 2: Agent creates a new file -> appears in tree within 2s via per-root LIST_TREE, without re-reading install.md.
+  const readsBeforeNew = rpcLog.filter(r => r.type === 'READ_DOC').length;
+  const freshFile = path.join(guideDir, 'changelog.md');
+  await fs.writeFile(freshFile, '# Changelog\n\nInitial release.\n');
+  await frame.locator('#drawer-list [role="option"][data-doc-name="changelog.md"]').waitFor({ timeout: 2000 });
+  assert.equal(
+    rpcLog.filter(r => r.type === 'READ_DOC').length,
+    readsBeforeNew,
+    'adding another file must not re-read active document',
+  );
+
+  // Stage 3: Editing a non-active file lights up .tree-mod-dot, and opening it clears the dot.
+  await fs.writeFile(designFile, '# Architecture Design\n\nUpdated by agent!\n');
+  await frame.locator('#drawer-list [role="option"][data-doc-name="design.md"] .tree-mod-dot').waitFor({ timeout: 5000 });
+
+  // Stage 3: Fuzzy filter "dsgn" hits design.md and pressing Enter opens it without mouse!
+  const filter = frame.locator('#drawer-filter');
+  await filter.fill('dsgn');
+  await frame.locator('#drawer-list [role="option"][data-doc-name="design.md"]').waitFor({ timeout: 5000 });
+  await filter.press('Enter');
+  await frame.getByRole('heading', { name: 'Architecture Design', exact: true }).waitFor({ timeout: 5000 });
+  await filter.press('Escape');
+  assert.equal(await filter.inputValue(), '');
+  assert.equal(await frame.locator('#drawer-list [role="option"][data-doc-name="design.md"] .tree-mod-dot').count(), 0);
+
+  // Persist a collapsed sibling and make another file newer than the last preview.
+  await frame.locator('.tree-folder', { hasText: 'archive' }).click();
+  await waitFor(appFrame, `() => !document.querySelector('.tree-file[data-doc-name="old.md"]')`);
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    const saved = JSON.parse(await fs.readFile(path.join(state, 'settings.json'), 'utf8'));
+    if (saved.docu_tree_expanded?.[proj] && !saved.docu_tree_expanded[proj].includes('archive')) break;
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  await fs.writeFile(readmeFile, '# More recently modified');
+  const globalResult = (await server.send('tools/call', { name: 'docu_preview', arguments: {} })).result;
+  assert.equal((globalResult as { structuredContent: { doc: { name: string } } }).structuredContent.doc.name, 'design.md');
+  await page.setContent(`<!doctype html><html><body style="margin:0;height:100vh"><iframe id="global-app" style="width:100%;height:100%;border:0"></iframe></body></html>`);
+  await evalJs(page, `({ html, globalResult }) => {
+    const iframe = document.getElementById('global-app');
+    window.addEventListener('message', async event => {
+      if (event.source !== iframe.contentWindow) return;
+      const msg = event.data;
+      if (!msg || msg.jsonrpc !== '2.0') return;
+      if (msg.method === 'ui/initialize') {
+        iframe.contentWindow.postMessage({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            protocolVersion: '2026-01-26',
+            hostInfo: { name: 'antigravity-global', version: '1.0.0' },
+            hostContext: { theme: 'light' },
+            hostCapabilities: { serverTools: {} },
+          },
+        }, '*');
+      } else if (msg.method === 'ui/notifications/initialized') {
+        iframe.contentWindow.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: globalResult }, '*');
+      } else if (msg.method === 'tools/call') {
+        const result = await window.__mcpCallTool(msg.params.name, msg.params.arguments);
+        iframe.contentWindow?.postMessage({ jsonrpc: '2.0', id: msg.id, result }, '*');
+      }
+    });
+    iframe.srcdoc = html;
+  }`, { html: withHostCsp(auxHtml), globalResult });
+  const globalFrame = page.frameLocator('#global-app');
+  await globalFrame.getByRole('heading', { name: 'Architecture Design', exact: true }).waitFor({ timeout: 20000 });
+  await globalFrame.locator('.tree-folder', { hasText: 'archive' }).waitFor();
+  assert.equal(await globalFrame.locator('.tree-file[data-doc-name="old.md"]').count(), 0);
+  await globalFrame.locator('#doc-drawer').waitFor({ state: 'visible' });
+  assert.equal(await globalFrame.locator('#copy-path').isVisible(), true, 'Global view should show Copy Path button');
+
+  // Stage 3: Opaque file mode -> click "Open in Workbench" upgrades seamlessly to full local preview with relative image!
+  const installContent = await fs.readFile(installFile, 'utf8');
+  const opaqueBlob = Buffer.from(installContent, 'utf8').toString('base64');
+  await page.setContent(`<!doctype html><html><body style="margin:0;height:100vh"><iframe id="file-app" style="width:100%;height:100%;border:0"></iframe></body></html>`);
+  await evalJs(page, `({ html, blob }) => {
+    const iframe = document.getElementById('file-app');
+    window.addEventListener('message', async event => {
+      if (event.source !== iframe.contentWindow) return;
+      const msg = event.data;
+      if (!msg || msg.jsonrpc !== '2.0') return;
+      if (msg.method === 'ui/initialize') {
+        iframe.contentWindow.postMessage({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            protocolVersion: '2026-01-26',
+            hostInfo: { name: 'antigravity-file', version: '1.0.0' },
+            hostContext: { theme: 'light' },
+            hostCapabilities: { serverTools: {} },
+          },
+        }, '*');
+      } else if (msg.method === 'ui/notifications/initialized') {
+        iframe.contentWindow.postMessage({
+          jsonrpc: '2.0',
+          method: 'ui/notifications/tool-input',
+          params: { arguments: { file: { name: 'install.md', resourceUri: 'antigravity-file://opaque-99/install.md' } } },
+        }, '*');
+      } else if (msg.method === 'resources/read') {
+        iframe.contentWindow.postMessage({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { contents: [{ uri: msg.params.uri, mimeType: 'application/octet-stream', blob }] },
+        }, '*');
+      } else if (msg.method === 'tools/call') {
+        const result = await window.__mcpCallTool(msg.params.name, msg.params.arguments);
+        iframe.contentWindow?.postMessage({ jsonrpc: '2.0', id: msg.id, result }, '*');
+      }
+    });
+    iframe.srcdoc = html;
+  }`, { html: withHostCsp(fileHtml), blob: opaqueBlob });
+  const fFrame = page.frameLocator('#file-app');
+  await fFrame.getByRole('heading', { name: 'Install Guide', exact: true }).waitFor({ timeout: 20000 });
+  await fFrame.locator('#upgrade-workbench').click();
+  await fFrame.locator('#doc-drawer').waitFor({ state: 'visible', timeout: 10000 });
+  const fileSubFrame = page.frames().find(f => f !== page.mainFrame())!;
+  await waitFor(fileSubFrame, `() => {
+    const img = document.querySelector('img[alt="Badge"]');
+    return img && img.naturalWidth === 48 && img.naturalHeight === 48;
+  }`, 10000);
+  await page.close();
+  assert.deepEqual(pageErrors, []);
+});
+
+test('tree RPCs bound responses and enumerate every indexed file and exact match', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'docu-tree-pages-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const server = startMcpServer(t, { ...process.env, DOCU_MD_STATE_DIR: path.join(root, 'state') });
+  await server.send('initialize', uiInit);
+  let maxPageBytes = 0;
+  let bootBytes = 0;
+  async function rpc<T>(type: string, payload: Record<string, unknown>) {
+    const reply = await server.send('tools/call', { name: 'docu_app_rpc', arguments: { type, payload } });
+    const result = reply.result as { isError?: boolean; content: Array<{ text: string }>; structuredContent: { data: T } };
+    assert.ok(!result.isError, result.content[0].text);
+    const bytes = Buffer.byteLength(JSON.stringify(reply));
+    if (type === 'BOOT') bootBytes = bytes;
+    if (type === 'LIST_TREE') maxPageBytes = Math.max(maxPageBytes, bytes);
+    assert.ok(bytes < 2 * 1024 * 1024, type + ' exceeds mobile response limit');
+    return result.structuredContent.data;
+  }
+  const project = path.join(root, 'project');
+  await fs.mkdir(project);
+  const sections = Array.from({ length: 8 }, (_, i) => path.join(project, 'section-' + i));
+  for (const section of sections) {
+    await fs.mkdir(section);
+    await rpc('ADD_WATCH_DIR', { path: section });
+  }
+  const count = 5001;
+  for (let start = 0; start < count; start += 100) {
+    await Promise.all(Array.from({ length: Math.min(100, count - start) }, (_, i) =>
+      fs.writeFile(path.join(sections[(start + i) % sections.length], 'implementation-notes-'.repeat(7) + (start + i) + '.md'), '')));
+  }
+  for (let i = 0; i < 31; i++) {
+    const sub = path.join(project, String(i).padStart(2, '0'));
+    await fs.mkdir(sub);
+    await fs.writeFile(path.join(sub, 'README.md'), i === 0 || i === 30 ? 'exact' : 'different');
+  }
+  await rpc('ADD_WATCH_DIR', { path: project });
+  const boot = await rpc<{ workbench: { roots: unknown[]; watchId: string }; tree?: { pages?: unknown }; listing?: unknown }>(
+    'BOOT', { mode: 'aux_pane', watch: true },
+  );
+  assert.equal(boot.workbench.roots.length, 10);
+  assert.ok(!boot.tree?.pages && !boot.listing, 'BOOT must not embed file listings');
+
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    const page: { files: Array<{ uri: string }>; cursor?: string; total: number } =
+      await rpc('LIST_TREE', { root: project, limit: 5000, cursor, watchId: boot.workbench.watchId });
+    assert.equal(page.total, count + 31);
+    assert.ok(page.files.length > 0);
+    for (const file of page.files) {
+      assert.ok(!seen.has(file.uri));
+      seen.add(file.uri);
+    }
+    cursor = page.cursor;
+  } while (cursor);
+  assert.equal(seen.size, count + 31);
+  const result = await rpc<{ complete: boolean; matches: Array<{ uri: string }> }>('MATCH_OPAQUE_FILE', { name: 'README.md', content: 'exact' });
+  assert.equal(result.complete, true);
+  t.diagnostic(`BOOT ${bootBytes} bytes, largest tree page ${maxPageBytes} bytes`);
+  assert.deepEqual(result.matches.map(m => m.uri).sort(), ['00', '30'].map(dir => pathToFileURL(path.join(project, dir, 'README.md')).href));
 });

@@ -1,11 +1,15 @@
+import { execFile } from 'node:child_process';
 import { basename, dirname, join, relative } from 'node:path';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, rmSync, renameSync } from 'node:fs';
-import { lstat, readdir, realpath, stat } from 'node:fs/promises';
+import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
+import { promisify } from 'node:util';
 import { isWithinRoot } from '../../../src/utils/local-asset-path';
 import { createHash, randomUUID } from 'node:crypto';
 import { absolute, documentPath, findGitRoot, supported } from './path-guard';
 import { stateDir, readState, writeState } from './state-store';
+
+const execFileAsync = promisify(execFile);
 
 export type DocumentGroup = 'artifact' | 'workspace' | 'watched' | 'recent';
 export interface DiscoveredDocument {
@@ -24,6 +28,9 @@ const WORKSPACE_DEPTH = 3;
 const WATCH_DIR_DEPTH = 2;
 const WORKSPACE_MAX_FILES = 500;
 const WORKSPACE_MAX_ROOTS = 8;
+const TREE_SCAN_DEPTH = 6;
+export const VIRTUAL_ARTIFACTS_ROOT = 'virtual:artifacts';
+export const VIRTUAL_RECENT_ROOT = 'virtual:recent';
 
 const history = join(stateDir, 'mru');
 function recent() {
@@ -74,6 +81,10 @@ function artifactVisibility(options: DiscoverOptions) {
       || known.some(root => contains(root, file)) || own.some(root => contains(root, file));
   }
   return { isArtifact, visible: (file: string) => own.some(root => contains(root, file)) || !isArtifact(file) };
+}
+
+export function isVisibleDocument(file: string, context: DiscoverOptions) {
+  return artifactVisibility(context).visible(file);
 }
 
 export function isArtifactPath(file: string, context: DiscoverOptions = {}) {
@@ -131,11 +142,18 @@ export function boundaryRoots(): string[] {
 }
 
 type Candidate = { file: string; at: number; root: string };
-export type ObserveDirectory = (dir: string, changed: (name: string) => boolean) => void;
+export type ObserveDirectory = (
+  dir: string,
+  changed: (name: string, event: string) => boolean,
+  rootId?: string,
+  recursive?: boolean,
+  onModified?: (relName: string) => string | null,
+) => void;
 interface ScanBudget {
   observe?: ObserveDirectory;
   maxFiles: number;
   filesFound: number;
+  incomplete?: boolean;
   ignoreGenerated: boolean;
   visible: (file: string) => boolean;
 }
@@ -171,7 +189,7 @@ async function scan(dir: string, depth: number, root: string, budget: ScanBudget
       const isHidden = entry.name.startsWith('.');
       if (entry.isDirectory()) {
         if (depth > 0 && !shouldSkipDir(entry.name, budget.ignoreGenerated)) {
-          files.push(...await scan(join(dir, entry.name), depth - 1, root, budget));
+          for (const child of await scan(join(dir, entry.name), depth - 1, root, budget)) files.push(child);
         }
         continue;
       }
@@ -181,10 +199,10 @@ async function scan(dir: string, depth: number, root: string, budget: ScanBudget
         try {
           files.push({ file: await realpath(file), at: (await stat(file)).mtimeMs, root });
           budget.filesFound++;
-        } catch { /* ignore unreadable/transient files */ }
+        } catch { budget.incomplete = true; }
       }
     }
-  } catch { /* directory can disappear during listing */ }
+  } catch { budget.incomplete = true; }
   return files;
 }
 
@@ -353,4 +371,228 @@ export async function discover(options: DiscoverOptions = {}, observe?: ObserveD
 
   const items = orderedFiles.map(file => metaByFile.get(file)!).filter(Boolean);
   return { files: orderedFiles, items, workspaces, watchDirs: watchedDirs };
+}
+
+export interface TreeRootDescriptor {
+  id: string;
+  kind: DocumentGroup;
+  label: string;
+  path?: string;
+}
+
+export interface TreeFileEntry {
+  file: string;
+  rel: string;
+  mtime: number;
+  detail?: string;
+}
+
+export interface RootTreeIndex {
+  root: string;
+  kind: DocumentGroup;
+  label: string;
+  files: TreeFileEntry[];
+  incomplete: boolean;
+}
+
+async function canonicalExistingDirs(input: string[]): Promise<string[]> {
+  const resolved: string[] = [];
+  for (const item of input) {
+    try {
+      const r = await realpath(item);
+      if ((await lstat(r)).isDirectory()) resolved.push(r);
+    } catch { /* missing */ }
+  }
+  return [...new Set(resolved)];
+}
+
+export async function listTreeRoots(options: DiscoverOptions = {}, observe?: ObserveDirectory): Promise<{
+  roots: TreeRootDescriptor[];
+  workspaces: string[];
+  watchDirs: string[];
+  artifactDirs: string[];
+}> {
+  const { visible } = artifactVisibility(options);
+  const rawArtifactDirs = artifactDirectories(options);
+  const folders = readState<string[]>('watchDirs', []);
+  const rawWorkspaces = options.workspaceRoots?.length ? options.workspaceRoots : listWorkspaces();
+
+  observe?.(artifactHistory, name => /^[a-f0-9]{64}$/.test(name), VIRTUAL_ARTIFACTS_ROOT);
+  observe?.(stateDir, name => name === 'workspaces.json' || name === 'watchDirs.json', '__roots__');
+
+  const artifactDirs = await canonicalExistingDirs(rawArtifactDirs);
+  const workspaces = (await canonicalExistingDirs(rawWorkspaces)).filter(visible);
+  const workspaceSet = new Set(workspaces);
+  const watchedDirs = (await canonicalExistingDirs(folders)).filter(dir => visible(dir) && !workspaceSet.has(dir));
+
+  const wsLabels = buildRootLabels(workspaces);
+  const watchLabels = buildRootLabels(watchedDirs);
+
+  const roots: TreeRootDescriptor[] = [];
+  if (artifactDirs.length > 0) {
+    roots.push({ id: VIRTUAL_ARTIFACTS_ROOT, kind: 'artifact', label: 'Artifacts' });
+  }
+  for (const dir of workspaces) {
+    roots.push({ id: dir, kind: 'workspace', label: wsLabels.get(dir) || basename(dir), path: dir });
+  }
+  for (const dir of watchedDirs) {
+    roots.push({ id: dir, kind: 'watched', label: watchLabels.get(dir) || basename(dir), path: dir });
+  }
+  roots.push({ id: VIRTUAL_RECENT_ROOT, kind: 'recent', label: 'Recent' });
+
+  return { roots, workspaces, watchDirs: watchedDirs, artifactDirs };
+}
+
+async function listGitFiles(rootDir: string, visible: (file: string) => boolean): Promise<Pick<RootTreeIndex, 'files' | 'incomplete'> | null> {
+  if (!existsSync(join(rootDir, '.git'))) return null;
+  try {
+    const { stdout } = await execFileAsync(
+      'git',
+      ['-C', rootDir, 'ls-files', '--cached', '--others', '--exclude-standard', '-z'],
+      { maxBuffer: 16 * 1024 * 1024, timeout: 10_000 },
+    );
+    const rawEntries = stdout.split('\0').filter(Boolean);
+    const results: TreeFileEntry[] = [];
+    let incomplete = false;
+    for (const rawRel of rawEntries) {
+      if (!supported(rawRel)) continue;
+      const abs = join(rootDir, rawRel);
+      try {
+        const s = await stat(abs);
+        if (!s.isFile()) continue;
+        const real = await realpath(abs);
+        if (!visible(real)) continue;
+        results.push({ file: real, rel: toPosix(rawRel), mtime: s.mtimeMs });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') incomplete = true;
+      }
+    }
+    return { files: results, incomplete };
+  } catch {
+    return null;
+  }
+}
+
+function attachRootRecursiveWatch(
+  rootDir: string,
+  rootId: string,
+  entries: TreeFileEntry[],
+  observe?: ObserveDirectory,
+) {
+  if (!observe) return;
+  const known = new Set(entries.map(e => e.rel));
+  const checkChanged = (rawName: string, event: string) => {
+    const rel = toPosix(rawName).replace(/^\/+/, '');
+    if (!rel) return event === 'rename';
+    const parts = rel.split('/');
+    if (parts.some(seg => seg === '.git' || seg === 'node_modules')) return false;
+    const full = join(rootDir, rel);
+    if (known.has(rel)) {
+      // Membership changed only if the known file disappeared; in-place saves do not rebuild the tree.
+      return !existsSync(full);
+    }
+    if (!supported(rel)) {
+      // A newly created directory might contain supported files.
+      if (event === 'rename') {
+        try { return statSync(full).isDirectory(); } catch { return false; }
+      }
+      return false;
+    }
+    return existsSync(full);
+  };
+  const checkModified = (rawName: string): string | null => {
+    const rel = toPosix(rawName).replace(/^\/+/, '');
+    if (!rel || !known.has(rel)) return null;
+    const full = join(rootDir, rel);
+    try {
+      return statSync(full).isFile() ? full : null;
+    } catch {
+      return null;
+    }
+  };
+  observe(rootDir, checkChanged, rootId, true, checkModified);
+}
+
+export async function indexRootTree(
+  rootId: string,
+  options: DiscoverOptions,
+  observe?: ObserveDirectory,
+): Promise<RootTreeIndex> {
+  const { visible } = artifactVisibility(options);
+  if (rootId === VIRTUAL_ARTIFACTS_ROOT) {
+    const dirs = await canonicalExistingDirs(artifactDirectories(options));
+    const files: TreeFileEntry[] = [];
+    let incomplete = false;
+    for (const dir of dirs) {
+      const budget: ScanBudget = { maxFiles: Infinity, filesFound: 0, ignoreGenerated: false, visible };
+      const scanned = await scan(dir, 2, dir, budget);
+      const entries = scanned.map(item => ({
+        file: item.file, rel: toPosix(relative(dir, item.file)), mtime: item.at,
+      }));
+      attachRootRecursiveWatch(dir, rootId, entries, observe);
+      for (const entry of entries) files.push(entry);
+      if (budget.incomplete) incomplete = true;
+    }
+    files.sort((a, b) => b.mtime - a.mtime);
+    return { root: rootId, kind: 'artifact', label: 'Artifacts', files, incomplete };
+  }
+
+  if (rootId === VIRTUAL_RECENT_ROOT) {
+    const historyEntries = recent();
+    const historyKeys = new Set(historyEntries.map(entry => basename(entry.file)));
+    observe?.(history, name => /^[a-f0-9]{64}$/.test(name)
+      && (!historyKeys.has(name) || !existsSync(join(history, name))), rootId);
+    const files = historyEntries.flatMap(entry => {
+      try {
+        const file = documentPath(entry.value);
+        if (!visible(file)) return [];
+        return [{ file, rel: basename(file), detail: standaloneDetail(file), mtime: entry.at }];
+      } catch { return []; }
+    });
+    return { root: rootId, kind: 'recent', label: 'Recent', files, incomplete: false };
+  }
+
+  const rootDir = absolute(rootId);
+  const { roots } = await listTreeRoots(options);
+  const matchedRoot = roots.find(r => r.id === rootDir);
+  const kind = matchedRoot?.kind || 'watched';
+  const label = matchedRoot?.label || basename(rootDir);
+  let index = await listGitFiles(rootDir, visible);
+  if (!index) {
+    const budget: ScanBudget = { maxFiles: Infinity, filesFound: 0, ignoreGenerated: kind === 'workspace', visible };
+    const scanned = await scan(rootDir, TREE_SCAN_DEPTH, rootDir, budget);
+    index = {
+      files: scanned.map(item => ({ file: item.file, rel: toPosix(relative(rootDir, item.file)), mtime: item.at })),
+      incomplete: Boolean(budget.incomplete || existsSync(join(rootDir, '.git'))),
+    };
+  }
+  index.files.sort((a, b) => a.rel.localeCompare(b.rel, undefined, { sensitivity: 'base' }) || a.rel.localeCompare(b.rel));
+  attachRootRecursiveWatch(rootDir, rootDir, index.files, observe);
+  return { root: rootDir, kind, label, ...index };
+}
+
+export async function matchOpaqueFileInRoots(name: string, content: string, options: DiscoverOptions) {
+  const matches: Array<{ file: string; root: string; detail: string }> = [];
+  const target = basename(name.trim()).toLowerCase();
+  let complete = true;
+  if (!target) return { matches, complete };
+  const { roots } = await listTreeRoots(options);
+  const seen = new Set<string>();
+  for (const root of roots) {
+    try {
+      const index = await indexRootTree(root.id, options);
+      if (index.incomplete) complete = false;
+      for (const entry of index.files) {
+        if (basename(entry.file).toLowerCase() !== target || seen.has(entry.file)) continue;
+        seen.add(entry.file);
+        try {
+          if (await readFile(entry.file, 'utf8') === content) {
+            matches.push({ file: entry.file, root: root.label, detail: entry.detail || entry.rel });
+            if (matches.length >= 30) return { matches, complete: false };
+          }
+        } catch { complete = false; }
+      }
+    } catch { complete = false; }
+  }
+  return { matches, complete };
 }

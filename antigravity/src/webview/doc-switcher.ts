@@ -75,12 +75,7 @@ export class DocSwitcher {
 
     document.addEventListener('click', () => { if (this.isOpen) this.close(); });
     document.addEventListener('keydown', event => {
-      if ((event.metaKey || event.ctrlKey) && (event.key.toLowerCase() === 'k' || event.key.toLowerCase() === 'p')) {
-        event.preventDefault();
-        event.stopPropagation();
-        if (this.isOpen) this.close();
-        else this.open();
-      } else if (event.key === 'Escape' && this.isOpen) {
+      if (event.key === 'Escape' && this.isOpen) {
         event.preventDefault();
         this.close();
         opts.trigger.focus();

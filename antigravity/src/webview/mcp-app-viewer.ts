@@ -18,7 +18,14 @@ import type { RendererThemeConfig } from '../../../src/types/index';
 import { CacheService, RendererService, StorageService, SettingsService } from '../../../src/services';
 import { BaseDocumentService } from '../../../src/services/document-service';
 import { ServiceChannel } from '../../../src/messaging/channels/service-channel';
-import { DocSwitcher, type SwitcherDocument } from './doc-switcher';
+import { DocSwitcher, type SwitcherDocument, type SwitcherGroup } from './doc-switcher';
+import {
+  FileTree,
+  type DocumentBreadcrumb,
+  type TreeFileItem,
+  type TreeRootDescriptor,
+  type TreeRootPage,
+} from './file-tree';
 
 interface SavedExport { path: string; exportId: string }
 
@@ -51,6 +58,7 @@ const { app, applyDocumentTheme, applyHostStyleVariables } = bootstrap;
 
 let activeDoc: SwitcherDocument | null = null;
 let viewContextId = '';
+let activeDocContextId = '';
 let activeFilename = '';
 let activeContent = '';
 let activeRev = '';
@@ -66,8 +74,16 @@ let pendingInitPayload:
 let queue: Promise<void> = Promise.resolve();
 let pdfInFlight = false;
 let switcher: DocSwitcher | null = null;
+let fileTree: FileTree | null = null;
+let treeRoots: TreeRootDescriptor[] = [];
+let treePages: Record<string, TreeRootPage> = {};
+let monitorStarted = false;
+let canConverseGlobal = false;
 let pathFormMode: 'file' | 'folder' = 'file';
+let retryOpaqueMatchAfterFolder = false;
 let fileRevision = 0;
+let scrollPersistTimer: number | null = null;
+let treeWidthPersistTimer: number | null = null;
 const inputsAwaitingResult = new Set<string>();
 const fileReads = new Map<string, Promise<string>>();
 const assetCache = new Map<string, Promise<string>>();
@@ -111,13 +127,14 @@ docuGlobals.__DOCU_LOAD_CHUNK__ = (filename: string, key: string): Promise<unkno
   return pending;
 };
 
-// Antigravity permits four simultaneous tools/call requests per view.
+// Antigravity permits up to 24 simultaneous tools/call requests per app; cap at 16 to leave headroom.
+const MAX_CONCURRENT_RPCS = 16;
 const waitingCalls: Array<() => void> = [];
 let activeCalls = 0;
 
 async function appRpc<T = unknown>(type: string, payload: Record<string, unknown> = {}, overrideDocId?: string): Promise<T> {
   const docId = overrideDocId !== undefined ? overrideDocId : activeDoc?.id || '';
-  if (activeCalls === 4) {
+  if (activeCalls >= MAX_CONCURRENT_RPCS) {
     await new Promise<void>(resolve => waitingCalls.push(resolve));
   } else {
     activeCalls++;
@@ -188,7 +205,7 @@ class McpRenderHost implements RenderHost {
     if (renderType === 'mermaid' && !this.localMermaidDisabled && typeof p.input === 'string') {
       try {
         await this.loadMermaidLibrary();
-        if (!this.mermaidRenderer) this.mermaidRenderer = new MermaidRenderer();
+        if (!this.mermaidRenderer) this.mermaidRenderer = new MermaidRenderer('strict');
         const theme = (p.themeConfig as RendererThemeConfig | null | undefined) ?? this.latestThemeConfig;
         return (await this.mermaidRenderer.render(p.input, theme)) as T;
       } catch (error) {
@@ -481,6 +498,7 @@ function updateLabels() {
     }
   }
   switcher?.updateLabels();
+  fileTree?.render();
 }
 
 function enqueue(action: () => Promise<void>) {
@@ -492,8 +510,109 @@ function updateButtons() {
   const hasDoc = Boolean(activeDoc || activeFilename);
   element<HTMLButtonElement>('export').disabled = !hasDoc;
   element<HTMLButtonElement>('source').disabled = !activeDoc;
+  element<HTMLButtonElement>('copy-path').disabled = !activeDoc;
   element<HTMLButtonElement>('cite').disabled = !hasDoc;
   element<HTMLButtonElement>('ask').disabled = !hasDoc;
+}
+
+function uriToDisplayPath(uri: string): string {
+  if (!uri.startsWith('file://')) return uri;
+  try {
+    const u = new URL(uri);
+    const decoded = decodeURIComponent(u.pathname);
+    return /^\/[A-Za-z]:/.test(decoded) ? decoded.slice(1) : decoded;
+  } catch {
+    return uri;
+  }
+}
+
+async function copyTextToClipboard(text: string): Promise<void> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+  } catch { /* fallback below */ }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand('copy'); } finally { ta.remove(); }
+}
+
+function renderBreadcrumbs(crumb: DocumentBreadcrumb | null) {
+  const nav = element('breadcrumbs');
+  if (!crumb || !activeDoc) {
+    nav.hidden = true;
+    nav.replaceChildren();
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  const appendSep = () => {
+    const sep = document.createElement('span');
+    sep.className = 'crumb-sep';
+    sep.textContent = '/';
+    sep.setAttribute('aria-hidden', 'true');
+    frag.appendChild(sep);
+  };
+  const rootBtn = document.createElement('button');
+  rootBtn.type = 'button';
+  rootBtn.className = 'crumb-btn';
+  rootBtn.textContent = crumb.rootLabel;
+  rootBtn.title = crumb.rootLabel;
+  rootBtn.onclick = () => {
+    setWorkbenchDrawerOpen(true, false);
+    fileTree?.revealFolder(crumb.rootId, '');
+  };
+  frag.appendChild(rootBtn);
+  for (const seg of crumb.segments) {
+    appendSep();
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'crumb-btn';
+    btn.textContent = seg.label;
+    btn.title = seg.folderKey;
+    btn.onclick = () => {
+      setWorkbenchDrawerOpen(true, false);
+      fileTree?.revealFolder(seg.rootId, seg.folderKey);
+    };
+    frag.appendChild(btn);
+  }
+  appendSep();
+  const fileSpan = document.createElement('span');
+  fileSpan.className = 'crumb-file';
+  fileSpan.textContent = crumb.fileName;
+  fileSpan.title = uriToDisplayPath(crumb.uri);
+  frag.appendChild(fileSpan);
+  nav.replaceChildren(frag);
+  nav.hidden = false;
+}
+
+function setWorkbenchDrawerOpen(open: boolean, persist = true) {
+  const drawer = element('doc-drawer');
+  const resizer = element('drawer-resizer');
+  const toggle = element<HTMLButtonElement>('drawer-toggle');
+  drawer.hidden = !open;
+  resizer.hidden = !open;
+  toggle.setAttribute('aria-pressed', open ? 'true' : 'false');
+  if (persist) {
+    const key = canConverseGlobal ? 'docu_drawer_open_side' : 'docu_drawer_open_global';
+    void platform.storage.set({ [key]: open }).catch(() => {});
+  }
+}
+
+function persistScrollPositionsSoon() {
+  if (scrollPersistTimer !== null) clearTimeout(scrollPersistTimer);
+  scrollPersistTimer = window.setTimeout(() => {
+    scrollPersistTimer = null;
+    const entries = [...positions.entries()]
+      .filter(([, v]) => typeof v.scrollLine === 'number' && v.scrollLine > 0)
+      .slice(-100);
+    const map = Object.fromEntries(entries.map(([k, v]) => [k, v.scrollLine!]));
+    void platform.storage.set({ docu_scroll_positions: map }).catch(() => {});
+  }, 300);
 }
 
 function decodeBase64Utf8(base64: string) {
@@ -530,25 +649,40 @@ async function loadOpaqueFile(file: { name?: string; resourceUri?: string }) {
   }
 }
 
-function saveCurrentScrollPosition() {
+function saveCurrentScrollPosition(persist = true) {
   if (!activeDoc) return;
   const line = panelActions.getScrollLine();
   if (line > 0) {
     positions.set(activeDoc.uri, { ...positions.get(activeDoc.uri), scrollLine: line });
+    if (persist) persistScrollPositionsSoon();
   }
 }
 
 async function openAuxDoc(doc: SwitcherDocument, open: boolean, opts?: { forceRender?: boolean }) {
   if (open && activeDoc && activeDoc.uri !== doc.uri) {
-    saveCurrentScrollPosition();
+    saveCurrentScrollPosition(true);
   }
   const docId = doc.id;
-  const data = await appRpc<{ id: string; rev: string; content: string }>('READ_DOC', { open }, docId);
+  const skeleton = element('doc-loading-skeleton');
+  let skeletonTimer: number | null = null;
+  if (open) {
+    skeletonTimer = window.setTimeout(() => { skeleton.hidden = false; }, 150);
+  }
+  let data: { id: string; rev: string; content: string };
+  try {
+    data = await appRpc<{ id: string; rev: string; content: string }>('READ_DOC', { open }, docId);
+  } finally {
+    if (skeletonTimer !== null) clearTimeout(skeletonTimer);
+    skeleton.hidden = true;
+  }
   activeDoc = doc;
+  activeDocContextId = viewContextId;
   activeFilename = doc.name;
   activeContent = data.content;
   activeRev = data.rev;
   switcher?.setActive(docId);
+  const crumb = fileTree?.setActive(doc.uri, docId, true) ?? null;
+  renderBreadcrumbs(crumb);
   updateButtons();
   const savedLine = open ? positions.get(doc.uri)?.scrollLine : undefined;
   const args = {
@@ -563,14 +697,38 @@ async function openAuxDoc(doc: SwitcherDocument, open: boolean, opts?: { forceRe
   else await panelActions.update(args);
 }
 
+function flattenTreeToDocs(roots: TreeRootDescriptor[], pages: Record<string, TreeRootPage>): SwitcherDocument[] {
+  const seen = new Set<string>();
+  const flat: SwitcherDocument[] = [];
+  for (const r of roots) {
+    const page = pages[r.id];
+    if (!page) continue;
+    for (const f of page.files) {
+      if (seen.has(f.uri)) continue;
+      seen.add(f.uri);
+      const relDir = f.rel.includes('/') ? f.rel.slice(0, f.rel.lastIndexOf('/')) : '';
+      const detail = page.kind === 'recent'
+        ? (f.detail || '')
+        : page.kind === 'artifact'
+          ? relDir
+          : (relDir ? `${page.label}/${relDir}` : page.label);
+      flat.push({ id: f.id, name: f.name, uri: f.uri, detail, group: page.kind });
+    }
+  }
+  return flat;
+}
+
 async function selectAuxDoc(id: string) {
   if (id === activeDoc?.id) return;
-  const doc = docs.find(d => d.id === id);
+  const doc = docs.find(d => d.id === id)
+    || (() => {
+      const hit = fileTree?.findFile(id);
+      return hit ? { id: hit.id, name: hit.name, uri: hit.uri, detail: hit.detail } : undefined;
+    })();
   if (!doc) {
     await refreshAuxList(id);
     return;
   }
-  showStatusText(`Loading ${doc.name}…`, false);
   try {
     await openAuxDoc(doc, true);
     clearStatus();
@@ -586,13 +744,24 @@ interface AuxListingResult {
   watchId: string;
 }
 
+interface WorkbenchTreeResult {
+  roots: TreeRootDescriptor[];
+  pages: Record<string, TreeRootPage>;
+  watchId?: string;
+}
+
 async function applyAuxListing(
   result: AuxListingResult,
   preferDocId?: string,
   preferDocUri?: string,
   themeId?: string,
-  opts?: { checkActiveRev?: boolean; allowReopenFallback?: boolean },
+  opts?: { checkActiveRev?: boolean; tree?: WorkbenchTreeResult },
 ) {
+  if (opts?.tree) {
+    treeRoots = opts.tree.roots;
+    treePages = { ...opts.tree.pages };
+    fileTree?.setRootsAndPages(treeRoots, treePages);
+  }
   docs = result.docs;
   workspaces = result.workspaces;
   watchDirs = result.watchDirs;
@@ -602,21 +771,24 @@ async function applyAuxListing(
     || (preferDocUri ? docs.find(d => d.uri === preferDocUri) : undefined);
 
   // Cold-start / trajectory replay fallback: re-register the original document URI if its ephemeral ID rotated.
-  if (!target && preferDocUri && opts?.allowReopenFallback !== false) {
+  if (!target && preferDocUri) {
     try {
       const reopened = await appRpc<SwitcherDocument>('OPEN_PATH', { path: preferDocUri }, '');
-      const refreshed = await appRpc<AuxListingResult>('LIST_DOCS', { watch: true, watchId }, '');
-      docs = refreshed.docs;
-      workspaces = refreshed.workspaces;
-      watchDirs = refreshed.watchDirs;
-      watchId = refreshed.watchId;
-      target = docs.find(d => d.id === reopened.id) || reopened;
+      const reloaded = await fetchWorkbenchState();
+      treeRoots = reloaded.tree.roots;
+      treePages = reloaded.tree.pages;
+      fileTree?.setRootsAndPages(treeRoots, treePages);
+      docs = reloaded.listing.docs;
+      workspaces = reloaded.listing.workspaces;
+      watchDirs = reloaded.listing.watchDirs;
+      watchId = reloaded.listing.watchId;
+      target = docs.find(d => d.id === reopened.id) || docs.find(d => d.uri === reopened.uri) || reopened;
     } catch {
       // File may have been moved or deleted since the historical conversation.
     }
   }
 
-  target = target || docs.find(d => d.id === activeDoc?.id) || (activeDoc ? docs.find(d => d.uri === activeDoc?.uri) : undefined) || docs[0];
+  target = target || await findActiveDocument() || docs[0];
   switcher?.setState(docs, target?.id || '', watchDirs, workspaces);
   if (target) {
     const isSameDoc = Boolean(activeDoc && (target.id === activeDoc.id || target.uri === activeDoc.uri));
@@ -631,6 +803,8 @@ async function applyAuxListing(
       // Update in place without clearing the DOM or resetting scroll position.
       activeDoc = target;
       switcher?.setActive(target.id);
+      const crumb = fileTree?.setActive(target.uri, target.id, true) ?? null;
+      renderBreadcrumbs(crumb);
       if (preferDocId || preferDocUri || opts?.checkActiveRev) {
         const data = await appRpc<{ id: string; rev: string; content: string }>('READ_DOC', { open: false }, target.id);
         activeFilename = target.name;
@@ -665,8 +839,97 @@ async function applyAuxListing(
     activeFilename = '';
     activeContent = '';
     activeRev = '';
+    renderBreadcrumbs(null);
     updateButtons();
     showStatusText(translate('no_file_opened'), false);
+  }
+}
+
+interface WorkbenchRoots {
+  roots: TreeRootDescriptor[];
+  workspaces: string[];
+  watchDirs: string[];
+  watchId?: string;
+}
+
+async function readRootPages(root: string, listingId: string) {
+  // A membership refresh should retain the pages the user has already opened.
+  const count = Math.max(500, treePages[root]?.files.length ?? 0);
+  const request = (limit: number, cursor?: string) =>
+    appRpc<TreeRootPage>('LIST_TREE', { root, limit, cursor, watchId: listingId }, '');
+  let page = await request(Math.min(5000, count));
+  const files = [...page.files];
+  while (page.cursor && files.length < count) {
+    page = await request(Math.min(5000, count - files.length), page.cursor);
+    for (const file of page.files) files.push(file);
+  }
+  return { ...page, files };
+}
+
+async function findActiveDocument() {
+  if (!activeDoc) return undefined;
+  const current = activeDoc;
+  const found = docs.find(d => d.id === current.id || d.uri === current.uri);
+  if (found || activeDocContextId !== viewContextId || !Object.values(treePages).some(page => page.truncated)) return found;
+  const { rev } = await appRpc<{ rev: string | null }>('CHECK_REV', {}, current.id);
+  return rev ? current : undefined;
+}
+
+async function fetchWorkbenchState(initialRoots?: WorkbenchRoots): Promise<{ listing: AuxListingResult; tree: WorkbenchTreeResult }> {
+  const rootRes = initialRoots ?? await appRpc<WorkbenchRoots>('LIST_ROOTS', { watch: true, watchId }, '');
+  const nextWatchId = rootRes.watchId || watchId;
+  const pagesList = await Promise.all(
+    rootRes.roots.map(r => readRootPages(r.id, nextWatchId)),
+  );
+  const pages: Record<string, TreeRootPage> = {};
+  for (const p of pagesList) pages[p.root] = p;
+  const flatDocs = flattenTreeToDocs(rootRes.roots, pages);
+  return {
+    listing: { docs: flatDocs, workspaces: rootRes.workspaces, watchDirs: rootRes.watchDirs, watchId: nextWatchId },
+    tree: { roots: rootRes.roots, pages, watchId: nextWatchId },
+  };
+}
+
+async function refreshSingleRoots(rootIds: string[]) {
+  const known = rootIds.filter(id => treeRoots.some(r => r.id === id));
+  if (!known.length) {
+    await refreshAuxList();
+    return;
+  }
+  const updatedPages = await Promise.all(
+    known.map(root => readRootPages(root, watchId)),
+  );
+  for (const page of updatedPages) {
+    treePages[page.root] = page;
+    fileTree?.updateRootPage(page, false);
+  }
+  docs = flattenTreeToDocs(treeRoots, treePages);
+  const activeStillExists = await findActiveDocument();
+  switcher?.setState(docs, activeStillExists?.id || docs[0]?.id || '', watchDirs, workspaces);
+
+  if (activeDoc && !activeStillExists) {
+    // Active file was deleted or renamed away: switch to next doc or clear empty view.
+    const next = docs[0];
+    if (next) {
+      clearStatus();
+      await openAuxDoc(next, true);
+    } else {
+      await panelActions.open({ filename: '', content: '' });
+      activeDoc = null;
+      activeFilename = '';
+      activeContent = '';
+      activeRev = '';
+      renderBreadcrumbs(null);
+      updateButtons();
+      showStatusText(translate('no_file_opened'), false);
+    }
+  } else if (!activeDoc && docs[0]) {
+    clearStatus();
+    await openAuxDoc(docs[0], true);
+  } else if (activeStillExists) {
+    activeDoc = activeStillExists;
+    const crumb = fileTree?.setActive(activeStillExists.uri, activeStillExists.id, false) ?? null;
+    renderBreadcrumbs(crumb);
   }
 }
 
@@ -676,8 +939,8 @@ async function refreshAuxList(
   themeId?: string,
   opts?: { checkActiveRev?: boolean },
 ) {
-  const result = await appRpc<AuxListingResult>('LIST_DOCS', { watch: true, watchId }, '');
-  await applyAuxListing(result, preferDocId, preferDocUri, themeId, opts);
+  const { listing, tree } = await fetchWorkbenchState();
+  await applyAuxListing(listing, preferDocId, preferDocUri, themeId, { ...opts, tree });
 }
 
 async function renderOpaqueFile(name: string, resourceUri: string, content: string) {
@@ -791,16 +1054,17 @@ async function start() {
   applyHostContext(app.getHostContext());
   const caps = app.getHostCapabilities();
   const canConverse = Boolean(caps?.message || caps?.updateModelContext);
+  canConverseGlobal = canConverse;
 
-  // Merge startup settings, locales, theme bundle, and initial document listing into one BOOT RPC.
+  // BOOT carries settings and root descriptors. File pages are fetched after the initial preview.
   const bootInitSnapshot = pendingInitPayload;
-  let bootListing: AuxListingResult | undefined;
+  let bootWorkbench: (WorkbenchRoots & { doc: SwitcherDocument | null }) | undefined;
   try {
     const bootRes = await appRpc<{
       storage?: Record<string, unknown>;
       assets?: Record<string, string>;
       effectiveTheme?: string;
-      listing?: AuxListingResult;
+      workbench?: typeof bootWorkbench;
     }>('BOOT', {
       mode: MODE,
       watch: MODE === 'aux_pane',
@@ -812,8 +1076,18 @@ async function start() {
       } : {}),
     }, '');
     bootStorage = { ...(bootRes.storage || {}) };
-    for (const k of ['markdownViewerSettings', 'selectedTheme', 'docu_viewer_zoom', 'docu_drawer_open']) {
+    for (const k of [
+      'markdownViewerSettings', 'selectedTheme', 'docu_viewer_zoom',
+      'docu_drawer_open', 'docu_drawer_open_global', 'docu_drawer_open_side',
+      'docu_tree_width', 'docu_tree_expanded', 'docu_scroll_positions',
+    ]) {
       bootStorageKeys.add(k);
+    }
+    const savedScrolls = bootStorage.docu_scroll_positions;
+    if (savedScrolls && typeof savedScrolls === 'object' && !Array.isArray(savedScrolls)) {
+      for (const [uri, line] of Object.entries(savedScrolls as Record<string, unknown>)) {
+        if (typeof line === 'number' && line > 0) positions.set(uri, { scrollLine: line });
+      }
     }
     if (bootRes.assets) {
       for (const [assetPath, text] of Object.entries(bootRes.assets)) {
@@ -831,7 +1105,7 @@ async function start() {
         }
       } catch { /* fallback to normal theme fetch */ }
     }
-    bootListing = bootRes.listing;
+    bootWorkbench = bootRes.workbench;
   } catch {
     // Older server without BOOT support: fall back gracefully to individual RPCs.
   }
@@ -892,36 +1166,59 @@ async function start() {
     initialThemeId: pendingInitPayload?.mode === 'aux_pane' ? pendingInitPayload.theme : undefined,
   });
 
-  if (MODE === 'aux_pane') {
+  // Persist scroll position incrementally so sudden iframe teardown never loses reading progress.
+  const scrollWrapper = document.getElementById('markdown-wrapper');
+  scrollWrapper?.addEventListener('scroll', () => {
+    if (activeDoc) saveCurrentScrollPosition(true);
+  }, { passive: true });
+
+  const form = element<HTMLFormElement>('path-form');
+  const input = element<HTMLInputElement>('path');
+  const openPathForm = (mode: 'file' | 'folder') => {
+    pathFormMode = mode;
+    form.hidden = false;
+    const label = translate(mode === 'file' ? 'open_file' : 'local_file_access_pick');
+    input.ariaLabel = label;
+    input.placeholder = mode === 'file' ? '~/path/to/document.md' : '~/path/to/folder';
+    element('submit-path').textContent = label;
+    input.focus();
+  };
+  const closeForm = () => { form.hidden = true; input.value = ''; };
+  element('cancel-path').onclick = closeForm;
+  input.addEventListener('keydown', event => { if (event.key === 'Escape') { event.preventDefault(); closeForm(); } });
+
+  const openSourceForUri = (uri: string) => {
+    void app.request(
+      { method: 'com.google.antigravity/toggle-aux-pane', params: { tabType: 'fileView', uri } },
+      passthroughToggleSchema,
+    ).then(res => {
+      if (res?.isError) showStatusText('Source file view is unavailable on this surface.', true);
+    }).catch(() => {
+      showStatusText('Source file view is unavailable on this host.', true);
+    });
+  };
+
+  let workbenchInitialized = false;
+  const setupWorkbenchShell = (openDrawerIfWide = true) => {
+    if (workbenchInitialized) return;
+    workbenchInitialized = true;
+
+    element('file-title').hidden = true;
+    element('upgrade-workbench').hidden = true;
+    element('upgrade-picker').hidden = true;
     element('drawer-toggle').hidden = false;
     element('doc-switcher-btn').hidden = false;
     element('open').hidden = false;
     element('folder').hidden = false;
-    // Global views have no side pane (and no conversation capabilities), so hide source toggle there.
+    // Global views have no side pane (and no conversation capabilities), so show Copy Path instead of Source toggle.
     element('source').hidden = !canConverse;
-
-    const form = element<HTMLFormElement>('path-form');
-    const input = element<HTMLInputElement>('path');
-    const openPathForm = (mode: 'file' | 'folder') => {
-      pathFormMode = mode;
-      form.hidden = false;
-      const label = translate(mode === 'file' ? 'open_file' : 'local_file_access_pick');
-      input.ariaLabel = label;
-      input.placeholder = mode === 'file' ? '~/path/to/document.md' : '~/path/to/folder';
-      element('submit-path').textContent = label;
-      input.focus();
-    };
-    const closeForm = () => { form.hidden = true; input.value = ''; };
+    element('copy-path').hidden = canConverse;
 
     switcher = new DocSwitcher({
       trigger: element<HTMLButtonElement>('doc-switcher-btn'),
       popover: element('doc-popover'),
       filter: element<HTMLInputElement>('doc-filter'),
       list: element('doc-list'),
-      drawer: element('doc-drawer'),
-      drawerFilter: element<HTMLInputElement>('drawer-filter'),
-      drawerList: element('drawer-list'),
-      drawerToggle: element<HTMLButtonElement>('drawer-toggle'),
       translate,
       onOpen: () => { if (initialized) void enqueue(() => refreshAuxList()); },
       onSelect: id => enqueue(() => selectAuxDoc(id)),
@@ -940,79 +1237,274 @@ async function start() {
       }),
     });
 
-    // Open side drawer automatically on wide desktop viewports unless user saved a preference.
-    const savedDrawer = bootStorage?.docu_drawer_open;
-    const shouldOpenDrawer = typeof savedDrawer === 'boolean' ? savedDrawer : window.innerWidth >= 960;
-    if (shouldOpenDrawer) {
-      switcher.setDrawerOpen(true);
-    }
-    element('drawer-toggle').addEventListener('click', () => {
-      const open = element('drawer-toggle').getAttribute('aria-pressed') === 'true';
-      void platform.storage.set({ docu_drawer_open: open }).catch(() => {});
+    const initialExpanded = (bootStorage?.docu_tree_expanded && typeof bootStorage.docu_tree_expanded === 'object'
+      ? bootStorage.docu_tree_expanded as Record<string, string[]>
+      : undefined);
+
+    fileTree = new FileTree({
+      container: element('drawer-list'),
+      filterInput: element<HTMLInputElement>('drawer-filter'),
+      translate,
+      canConverse,
+      initialExpanded,
+      onSelect: (file: TreeFileItem) => {
+        if (window.innerWidth < 720) setWorkbenchDrawerOpen(false, false);
+        void enqueue(() => selectAuxDoc(file.id));
+      },
+      onOpenDirectPath: path => enqueue(async () => {
+        const doc = await appRpc<SwitcherDocument>('OPEN_PATH', { path }, '');
+        await refreshAuxList(doc.id, doc.uri);
+      }),
+      onAddFolder: () => openPathForm('folder'),
+      onRefreshRoot: rootId => enqueue(() => refreshSingleRoots([rootId])),
+      onRemoveRoot: (rootId: string, kind: SwitcherGroup) => enqueue(async () => {
+        if (kind === 'workspace') await appRpc('REMOVE_WORKSPACE', { path: rootId }, '');
+        else await appRpc('REMOVE_WATCH_DIR', { path: rootId }, '');
+        await refreshAuxList();
+      }),
+      onLoadMore: (rootId, cursor) => enqueue(async () => {
+        const page = await appRpc<TreeRootPage>('LIST_TREE', { root: rootId, cursor, limit: 1000, watchId }, '');
+        treePages[rootId] = {
+          ...page,
+          files: [...(treePages[rootId]?.files || []), ...page.files],
+        };
+        fileTree?.updateRootPage(page, true);
+        docs = flattenTreeToDocs(treeRoots, treePages);
+        switcher?.setState(docs, activeDoc?.id || '', watchDirs, workspaces);
+      }),
+      onExpandedChange: expanded => {
+        void platform.storage.set({ docu_tree_expanded: expanded }).catch(() => {});
+      },
+      onCopyPath: file => {
+        const display = uriToDisplayPath(file.uri);
+        void copyTextToClipboard(display).then(() => {
+          showStatusText(`Copied path: ${display}`, true, 3000);
+        }).catch(report);
+      },
+      onOpenSource: canConverse ? (file => openSourceForUri(file.uri)) : undefined,
+      onSendToAgent: caps?.updateModelContext ? (file => {
+        const ref = file.uri;
+        void app.updateModelContext({
+          content: [{ type: 'text', text: `User referenced ${ref} in docu.md.` }],
+        }).then(() => {
+          showStatusText(`Attached to next message: ${file.name}`, true, 5000);
+        }).catch(report);
+      }) : undefined,
+      onExportFile: (file, format) => enqueue(async () => {
+        if (activeDoc?.id !== file.id) await selectAuxDoc(file.id);
+        if (format === 'pdf') handlePdfExportAsync();
+        else if (format === 'docx') await panelActions.docx();
+        else if (format === 'html') await panelActions.html();
+        else if (format === 'epub') await panelActions.epub();
+      }),
     });
+
+    // Restore saved tree width (clamped 180..480px) and wire drag resizer.
+    const drawerEl = element('doc-drawer');
+    const savedWidth = bootStorage?.docu_tree_width;
+    if (typeof savedWidth === 'number' && Number.isFinite(savedWidth)) {
+      drawerEl.style.width = `${Math.min(480, Math.max(180, Math.round(savedWidth)))}px`;
+    }
+    const resizer = element('drawer-resizer');
+    resizer.addEventListener('pointerdown', startEvent => {
+      if (window.innerWidth < 720) return;
+      startEvent.preventDefault();
+      resizer.classList.add('is-dragging');
+      const startX = startEvent.clientX;
+      const startWidth = drawerEl.getBoundingClientRect().width;
+      const onMove = (moveEvent: PointerEvent) => {
+        const nextWidth = Math.min(480, Math.max(180, Math.round(startWidth + (moveEvent.clientX - startX))));
+        drawerEl.style.width = `${nextWidth}px`;
+        if (treeWidthPersistTimer !== null) clearTimeout(treeWidthPersistTimer);
+        treeWidthPersistTimer = window.setTimeout(() => {
+          treeWidthPersistTimer = null;
+          void platform.storage.set({ docu_tree_width: nextWidth }).catch(() => {});
+        }, 300);
+      };
+      const onUp = () => {
+        resizer.classList.remove('is-dragging');
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+    });
+
+    // Per-surface drawer open default: Global view open on >=720px; side pane open on >=960px, collapsed overlay on narrow.
+    const surfaceKey = canConverse ? 'docu_drawer_open_side' : 'docu_drawer_open_global';
+    const savedDrawer = bootStorage?.[surfaceKey] ?? bootStorage?.docu_drawer_open;
+    const defaultOpen = openDrawerIfWide && (canConverse ? window.innerWidth >= 960 : window.innerWidth >= 720);
+    const shouldOpenDrawer = typeof savedDrawer === 'boolean' ? savedDrawer : defaultOpen;
+    setWorkbenchDrawerOpen(shouldOpenDrawer, false);
+
+    element('drawer-toggle').onclick = () => {
+      const nextOpen = drawerEl.hidden;
+      setWorkbenchDrawerOpen(nextOpen, true);
+    };
 
     element('open').onclick = () => openPathForm('file');
     element('folder').onclick = () => openPathForm('folder');
     element('drawer-add-folder').onclick = () => openPathForm('folder');
-    element('cancel-path').onclick = closeForm;
-    input.addEventListener('keydown', event => { if (event.key === 'Escape') { event.preventDefault(); closeForm(); } });
-    form.onsubmit = event => {
-      event.preventDefault();
-      const targetPath = input.value.trim();
-      if (!targetPath) return;
-      enqueue(async () => {
-        if (pathFormMode === 'folder') {
-          await appRpc('ADD_WATCH_DIR', { path: targetPath }, '');
-          await refreshAuxList();
-        } else {
-          const doc = await appRpc<SwitcherDocument>('OPEN_PATH', { path: targetPath }, '');
-          await refreshAuxList(doc.id, doc.uri);
-        }
-        closeForm();
-      });
-    };
-
     element('source').onclick = () => {
-      const doc = activeDoc;
-      if (!doc) return;
-      void app.request(
-        { method: 'com.google.antigravity/toggle-aux-pane', params: { tabType: 'fileView', uri: doc.uri } },
-        passthroughToggleSchema,
-      ).then(res => {
-        if (res?.isError) showStatusText('Source file view is unavailable on this surface.', true);
-      }).catch(() => {
-        showStatusText('Source file view is unavailable on this host.', true);
-      });
+      if (activeDoc) openSourceForUri(activeDoc.uri);
+    };
+    element('copy-path').onclick = () => {
+      if (!activeDoc) return;
+      const display = uriToDisplayPath(activeDoc.uri);
+      void copyTextToClipboard(display).then(() => {
+        showStatusText(`Copied path: ${display}`, true, 3000);
+      }).catch(report);
     };
 
-    async function monitor() {
-      let delay = 0;
-      const doc = activeDoc;
-      const listing = watchId;
-      try {
-        if (document.hidden || !listing) { delay = 100; return; }
-        const change = await appRpc<{ rev: string | null; listChanged: boolean; expired?: boolean }>(
-          'WAIT_FOR_CHANGE', { rev: doc ? activeRev : null, watchId: listing }, doc?.id || '',
-        );
-        if (listing !== watchId || doc !== activeDoc || document.hidden) return;
-        if (!change.listChanged && !change.expired && (!doc || change.rev === activeRev)) return;
-        await enqueue(async () => {
-          if (listing !== watchId || doc !== activeDoc) return;
-          if (doc && change.rev === null) {
-            // Either server restarted (docId rotated) or file was deleted: reconcile in place without reopening.
-            await refreshAuxList(undefined, doc.uri, undefined, { checkActiveRev: true });
-          } else {
-            if (doc && change.rev !== activeRev) await openAuxDoc(doc, false);
-            if (change.listChanged || change.expired) await refreshAuxList();
+    if (!monitorStarted) {
+      monitorStarted = true;
+      async function monitor() {
+        let delay = 0;
+        const doc = activeDoc;
+        const listing = watchId;
+        try {
+          if (document.hidden || !listing) { delay = 100; return; }
+          const change = await appRpc<{
+            rev: string | null;
+            listChanged: boolean;
+            expired?: boolean;
+            changedRoots?: string[];
+            modifiedUris?: string[];
+          }>(
+            'WAIT_FOR_CHANGE', { rev: doc ? activeRev : null, watchId: listing }, doc?.id || '',
+          );
+          if (listing !== watchId || doc !== activeDoc || document.hidden) return;
+          if (change.modifiedUris?.length) {
+            fileTree?.markModifiedUris(change.modifiedUris);
           }
-        });
-      } catch {
-        delay = 500;
-      } finally { setTimeout(monitor, delay); }
+          if (!change.listChanged && !change.expired && (!doc || change.rev === activeRev)) return;
+          await enqueue(async () => {
+            if (listing !== watchId || doc !== activeDoc) return;
+            if (doc && change.rev === null) {
+              // Either server restarted (docId rotated) or file was deleted: reconcile in place without reopening.
+              await refreshAuxList(undefined, doc.uri, undefined, { checkActiveRev: true });
+            } else {
+              if (doc && change.rev !== activeRev) await openAuxDoc(doc, false);
+              if (change.expired) {
+                await refreshAuxList();
+              } else if (change.listChanged) {
+                const rootsChanged = change.changedRoots || [];
+                const isRootMetaChange = rootsChanged.length === 0
+                  || rootsChanged.includes('__all__')
+                  || rootsChanged.includes('__roots__');
+                if (isRootMetaChange) await refreshAuxList();
+                else await refreshSingleRoots(rootsChanged);
+              }
+            }
+          });
+        } catch {
+          delay = 500;
+        } finally { setTimeout(monitor, delay); }
+      }
+      void monitor();
     }
-    void monitor();
+  };
+
+  const upgradeOpaqueToWorkbench = async (match: { id: string; name: string; uri: string; detail?: string }) => {
+    setupWorkbenchShell(window.innerWidth >= 720);
+    await refreshAuxList(match.id, match.uri);
+    showStatusText(`Opened in Workbench: ${match.detail || match.name}`, true, 5000);
+  };
+
+  const runOpaqueMatch = async () => {
+    const picker = element('upgrade-picker');
+    picker.hidden = true;
+    picker.replaceChildren();
+    showStatusText('Matching file in indexed folders…', false);
+    const res = await appRpc<{
+      complete?: boolean;
+      matches: Array<{ id: string; name: string; uri: string; root: string; detail: string }>;
+    }>('MATCH_OPAQUE_FILE', { name: activeFilename, content: activeContent }, '');
+    clearStatus();
+    if (res.complete && res.matches.length === 1) {
+      await upgradeOpaqueToWorkbench(res.matches[0]);
+      return;
+    }
+    if (!res.complete || res.matches.length > 1) {
+      const heading = document.createElement('div');
+      heading.className = 'doc-group-label';
+      heading.textContent = res.complete
+        ? 'Multiple files match. Choose the file to open.'
+        : 'The search was incomplete. Choose a matching file or enter its path.';
+      picker.appendChild(heading);
+      for (const m of res.matches) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'doc-option';
+        btn.dataset.matchUri = m.uri;
+        btn.textContent = `${m.root} / ${m.detail}`;
+        btn.onclick = () => enqueue(() => upgradeOpaqueToWorkbench(m));
+        picker.appendChild(btn);
+      }
+      if (!res.complete) {
+        const open = document.createElement('button');
+        open.type = 'button';
+        open.textContent = translate('open_file');
+        open.onclick = () => openPathForm('file');
+        picker.appendChild(open);
+      }
+      const cancel = document.createElement('button');
+      cancel.type = 'button';
+      cancel.className = 'tree-more';
+      cancel.textContent = translate('close') || 'Close';
+      cancel.onclick = () => { picker.hidden = true; picker.replaceChildren(); };
+      picker.appendChild(cancel);
+      picker.hidden = false;
+      return;
+    }
+    // 0 matches: prompt user to add containing folder and retry automatically.
+    const span = document.createElement('span');
+    span.textContent = `"${activeFilename}" was not found in indexed folders.`;
+    const addBtn = document.createElement('button');
+    addBtn.type = 'button';
+    addBtn.textContent = translate('local_file_access_pick') || 'Add Folder';
+    addBtn.onclick = () => {
+      retryOpaqueMatchAfterFolder = true;
+      openPathForm('folder');
+    };
+    const dismiss = document.createElement('button');
+    dismiss.type = 'button';
+    dismiss.className = 'status-dismiss';
+    dismiss.textContent = '×';
+    dismiss.onclick = clearStatus;
+    statusEl.replaceChildren(span, addBtn, dismiss);
+  };
+
+  form.onsubmit = event => {
+    event.preventDefault();
+    const targetPath = input.value.trim();
+    if (!targetPath) return;
+    enqueue(async () => {
+      if (pathFormMode === 'folder') {
+        await appRpc('ADD_WATCH_DIR', { path: targetPath }, '');
+        closeForm();
+        if (retryOpaqueMatchAfterFolder && !workbenchInitialized) {
+          retryOpaqueMatchAfterFolder = false;
+          await runOpaqueMatch();
+        } else {
+          await refreshAuxList();
+        }
+      } else {
+        const doc = await appRpc<SwitcherDocument>('OPEN_PATH', { path: targetPath }, '');
+        closeForm();
+        if (!workbenchInitialized) setupWorkbenchShell(window.innerWidth >= 720);
+        await refreshAuxList(doc.id, doc.uri);
+      }
+    });
+  };
+
+  if (MODE === 'aux_pane') {
+    setupWorkbenchShell(true);
   } else {
     element('file-title').hidden = false;
+    const upgradeBtn = element<HTMLButtonElement>('upgrade-workbench');
+    upgradeBtn.hidden = false;
+    upgradeBtn.onclick = () => enqueue(runOpaqueMatch);
   }
 
   // AI collaboration actions gated on hostCapabilities (hidden in global views).
@@ -1089,17 +1581,25 @@ async function start() {
     const p = pendingInitPayload;
     pendingInitPayload = null;
     enqueue(() => renderOpaqueFile(p.name, p.resourceUri, p.content));
-  } else if (pendingInitPayload?.mode === 'aux_pane') {
-    const p = pendingInitPayload;
-    pendingInitPayload = null;
-    const canUseBootListing = Boolean(bootListing && p === bootInitSnapshot);
-    enqueue(() => canUseBootListing
-      ? applyAuxListing(bootListing!, p.docId, p.docUri, p.theme, { allowReopenFallback: false })
-      : refreshAuxList(p.docId, p.docUri, p.theme));
   } else if (MODE === 'aux_pane') {
-    enqueue(() => bootListing
-      ? applyAuxListing(bootListing, undefined, undefined, undefined, { allowReopenFallback: false })
-      : refreshAuxList());
+    const pending = pendingInitPayload;
+    pendingInitPayload = null;
+    enqueue(async () => {
+      if (!bootWorkbench || pending !== bootInitSnapshot) {
+        await refreshAuxList(pending?.docId, pending?.docUri, pending?.theme);
+        return;
+      }
+      const first = bootWorkbench.doc;
+      if (first) {
+        if (pending?.theme && panelActions.getThemeId() !== pending.theme) {
+          await panelActions.theme(pending.theme, false, false);
+        }
+        await openAuxDoc(first, true);
+      }
+      const { listing, tree } = await fetchWorkbenchState(bootWorkbench);
+      if (first && !listing.docs.some(d => d.id === first.id)) listing.docs.push(first);
+      await applyAuxListing(listing, undefined, undefined, pending?.theme, { tree });
+    });
   }
 }
 

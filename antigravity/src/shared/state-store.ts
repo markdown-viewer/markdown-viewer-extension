@@ -21,7 +21,7 @@ function stateDirectory() {
 }
 
 export const stateDir = stateDirectory();
-type StateName = 'settings' | 'watchDirs' | 'workspaces' | 'contexts';
+type StateName = 'settings' | 'watchDirs' | 'workspaces' | 'contexts' | 'lastActiveDoc';
 export function readState<T>(name: StateName, fallback: T): T {
   try { return JSON.parse(readFileSync(path.join(stateDir, name + '.json'), 'utf8')); }
   catch (error) {

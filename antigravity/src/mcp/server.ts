@@ -5,7 +5,9 @@ import { statSync } from 'node:fs';
 import { ALL_SUPPORTED_EXTENSIONS } from '../../../src/types/formats';
 import { absolute, confined, documentPath, exportFormats, checkFormat, InputError } from '../shared/path-guard';
 import {
-  boundaryRoots, discover, isArtifactPath, recordArtifactDirectory, remember, rememberWorkspaceForFile, removeWorkspace,
+  boundaryRoots, discover, indexRootTree, isArtifactPath, isVisibleDocument, listTreeRoots, matchOpaqueFileInRoots,
+  type RootTreeIndex,
+  recordArtifactDirectory, remember, rememberWorkspaceForFile, removeWorkspace,
 } from '../shared/context-discovery';
 import { readOrCreateSecret, readState, writeState } from '../shared/state-store';
 import { reveal } from '../shared/reveal-file';
@@ -135,17 +137,65 @@ const emptyContext: SessionContext = { contextId: '', conversation: '', artifact
 function recordActiveDoc(ctx: SessionContext, file: string) {
   const key = ctx.contextId || '__default__';
   activeDocByContext.set(key, file);
-  lastActiveDocPath = file;
+  if (!isArtifactPath(file, ctx)) {
+    lastActiveDocPath = file;
+    try { writeState('lastActiveDoc', file); } catch { /* ignore */ }
+  }
 }
 
-function resolveActiveDoc(ctx: SessionContext): string | null {
-  const candidate = activeDocByContext.get(ctx.contextId || '__default__') || lastActiveDocPath;
+function visibleDocument(candidate: string | undefined | null, ctx: SessionContext) {
   if (!candidate) return null;
   try {
-    return documentPath(candidate);
-  } catch {
-    return null;
+    const file = documentPath(candidate);
+    return isVisibleDocument(file, ctx) ? file : null;
+  } catch { return null; }
+}
+
+function activeDocument(ctx: SessionContext) {
+  return visibleDocument(activeDocByContext.get(ctx.contextId || '__default__'), ctx);
+}
+
+function resumeDocument(ctx: SessionContext) {
+  if (ctx.contextId) return activeDocument(ctx);
+  return visibleDocument(lastActiveDocPath || readState<string>('lastActiveDoc', ''), ctx);
+}
+
+// Later pages share the listing's snapshot until the root refreshes or its watch expires.
+const treeIndexes = new WeakMap<ViewWatch, Map<string, RootTreeIndex>>();
+const TREE_PAGE_BYTES = 768 * 1024;
+async function listRootTreeRpc(
+  rootId: string,
+  ctx: SessionContext,
+  opts: { cursor?: string; limit?: number; watch?: ViewWatch } = {},
+) {
+  const offset = Number(opts.cursor ?? 0);
+  if (!Number.isSafeInteger(offset) || offset < 0) throw new InputError('Invalid tree cursor');
+  const limit = Math.max(1, Math.min(5000, opts.limit ?? 1000));
+  const key = JSON.stringify([ctx.contextId, rootId]);
+  const snapshots = opts.watch && (treeIndexes.get(opts.watch) ?? new Map<string, RootTreeIndex>());
+  if (opts.watch && snapshots) treeIndexes.set(opts.watch, snapshots);
+  if (!offset) {
+    opts.watch?.clearRoot(rootId);
+    snapshots?.delete(key);
   }
+  const index = snapshots?.get(key) ?? await indexRootTree(rootId, ctx, offset ? undefined : opts.watch?.observe);
+  const files = [];
+  let bytes = 0;
+  for (const entry of index.files.slice(offset, offset + limit)) {
+    const file = { ...register(entry.file), rel: entry.rel, mtime: entry.mtime, ...(entry.detail ? { detail: entry.detail } : {}) };
+    const size = Buffer.byteLength(JSON.stringify(file)) + 1;
+    if (bytes + size > TREE_PAGE_BYTES && files.length) break;
+    files.push(file);
+    bytes += size;
+  }
+  const next = offset + files.length;
+  const truncated = next < index.files.length;
+  if (truncated) snapshots?.set(key, index);
+  else snapshots?.delete(key);
+  return {
+    root: index.root, kind: index.kind, label: index.label, total: index.files.length,
+    files, truncated, cursor: truncated ? String(next) : undefined,
+  };
 }
 
 function hydrateContexts() {
@@ -223,7 +273,17 @@ async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext):
   switch (type) {
     case 'BOOT': {
       const mode = p.mode === 'file' ? 'file' : 'aux_pane';
-      const storageData = storageGet(['markdownViewerSettings', 'selectedTheme', 'docu_viewer_zoom', 'docu_drawer_open']);
+      const storageData = storageGet([
+        'markdownViewerSettings',
+        'selectedTheme',
+        'docu_viewer_zoom',
+        'docu_drawer_open',
+        'docu_drawer_open_global',
+        'docu_drawer_open_side',
+        'docu_tree_width',
+        'docu_tree_expanded',
+        'docu_scroll_positions',
+      ]);
       const savedSettings = (storageData.markdownViewerSettings && typeof storageData.markdownViewerSettings === 'object'
         ? storageData.markdownViewerSettings
         : {}) as Record<string, unknown>;
@@ -257,33 +317,49 @@ async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext):
       packAsset('themes/registry.json');
       packAsset(`themes/bundles/${effectiveTheme}.json`);
 
-      let listing: { docs: Array<{ id: string; name: string; uri: string; detail?: string; group?: string }>; workspaces: string[]; watchDirs: string[]; watchId?: string } | undefined;
+      let workbench;
       if (mode === 'aux_pane') {
         ViewWatch.get(p.watchId)?.close();
         const watch = p.watch === true ? new ViewWatch() : undefined;
         try {
-          const preferDocId = typeof p.preferDocId === 'string' ? p.preferDocId : '';
-          const preferDocUri = typeof p.preferDocUri === 'string' ? p.preferDocUri : '';
-          let listed = await listAppDocs(ctx, watch);
-          const hasTarget = (preferDocId && listed.docs.some(d => d.id === preferDocId))
-            || (preferDocUri && listed.docs.some(d => d.uri === preferDocUri));
-          if (!hasTarget && preferDocUri) {
-            try {
-              const file = documentPath(preferDocUri);
-              remember(file, ctx);
-              recordActiveDoc(ctx, file);
-              if (!isArtifactPath(file, ctx)) rememberWorkspaceForFile(file);
-              listed = await listAppDocs(ctx, watch);
-            } catch { /* file moved or deleted */ }
-          }
-          listing = { ...listed, watchId: watch?.id };
+          const preferred = typeof p.preferDocUri === 'string' ? visibleDocument(p.preferDocUri, ctx) : null;
+          const target = preferred || resumeDocument(ctx);
+          const { roots, workspaces, watchDirs } = await listTreeRoots(ctx, watch?.observe);
+          workbench = { roots, workspaces, watchDirs, watchId: watch?.id, doc: target ? register(target) : null };
         } catch (error) {
           watch?.close();
           throw error;
         }
       }
-
-      data = { storage: storageData, assets, effectiveTheme, listing };
+      data = { storage: storageData, assets, effectiveTheme, workbench };
+      break;
+    }
+    case 'LIST_ROOTS': {
+      const watch = p.watch === true
+        ? (ViewWatch.get(p.watchId) || new ViewWatch())
+        : undefined;
+      const rootInfo = await listTreeRoots(ctx, watch?.observe);
+      data = { ...rootInfo, watchId: watch?.id };
+      break;
+    }
+    case 'LIST_TREE': {
+      const rootId = typeof p.root === 'string' ? p.root : '';
+      if (!rootId) throw new InputError('Missing root parameter');
+      const watch = p.watchId ? ViewWatch.get(p.watchId) : undefined;
+      const cursor = typeof p.cursor === 'string' ? p.cursor : undefined;
+      const limit = typeof p.limit === 'number' && Number.isFinite(p.limit) ? Math.floor(p.limit) : undefined;
+      const page = await listRootTreeRpc(rootId, ctx, { cursor, limit, watch });
+      data = { ...page, watchId: watch?.id };
+      break;
+    }
+    case 'MATCH_OPAQUE_FILE': {
+      const name = typeof p.name === 'string' ? p.name : '';
+      const content = typeof p.content === 'string' ? p.content : '';
+      const { matches, complete } = await matchOpaqueFileInRoots(name, content, ctx);
+      data = {
+        complete,
+        matches: matches.map(m => ({ ...register(m.file), root: m.root, detail: m.detail })),
+      };
       break;
     }
     case 'LIST_DOCS': {
@@ -455,9 +531,14 @@ async function callTool(name: string, raw: unknown, meta?: RequestMeta): Promise
       if (typeof args.workspace_root === 'string' && args.workspace_root.trim()) {
         rememberWorkspaceForFile(args.workspace_root, args.workspace_root);
       }
-      const listed = await listAppDocs(ctx);
-      docCount = listed.docs.length;
-      doc = listed.docs[0] || null;
+      const previous = args.workspace_root ? null : resumeDocument(ctx);
+      if (previous) {
+        doc = register(previous);
+      } else {
+        const listed = await listAppDocs(ctx);
+        docCount = listed.docs.length;
+        doc = listed.docs[0] || null;
+      }
       if (doc) recordActiveDoc(ctx, lookup(doc.id));
     }
     const text = doc
@@ -481,7 +562,7 @@ async function callTool(name: string, raw: unknown, meta?: RequestMeta): Promise
     if (typeof args.file_path !== 'string') throw new Error('Invalid tool arguments');
     file = documentPath(args.file_path);
   } else {
-    const active = resolveActiveDoc(ctx);
+    const active = activeDocument(ctx);
     if (!active) throw new InputError('No document is currently open in docu.md; pass file_path explicitly.');
     file = active;
   }
@@ -503,7 +584,6 @@ async function callTool(name: string, raw: unknown, meta?: RequestMeta): Promise
     results = await exportHeadlessBatch(file, out, requested, selected, undefined, overwrite);
     paths = results.map(r => r.path);
     remember(file, ctx);
-    recordActiveDoc(ctx, file);
     if (args.reveal && paths[0]) await reveal(paths[0]);
   } catch (error) { throw new Error([...paths, String(error)].join('\n')); }
   return {

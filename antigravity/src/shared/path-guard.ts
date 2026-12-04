@@ -108,15 +108,14 @@ export async function publish(temp: string, source: string, dir: string, format:
   const stem = path.parse(source).name;
   if (overwrite) {
     const target = path.join(dir, stem + '.' + format);
-    const staging = path.join(dir, `.${stem}.${randomUUID().slice(0, 8)}.tmp`);
+    const staging = path.join(dir, `.${stem}.${randomUUID()}.tmp`);
     try {
       await copyFile(temp, staging);
       await rename(staging, target);
       return target;
-    } catch {
+    } catch (error) {
       await rm(staging, { force: true }).catch(() => {});
-      await copyFile(temp, target);
-      return target;
+      throw error;
     }
   }
   for (let index = 0; ; index++) {
