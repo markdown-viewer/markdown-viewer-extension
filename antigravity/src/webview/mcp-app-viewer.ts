@@ -626,7 +626,7 @@ async function start() {
       drawerList: element('drawer-list'),
       drawerToggle: element<HTMLButtonElement>('drawer-toggle'),
       translate,
-      onOpen: () => enqueue(() => refreshAuxList()),
+      onOpen: () => { if (initialized) void enqueue(() => refreshAuxList()); },
       onSelect: id => enqueue(() => refreshAuxList(id)),
       onOpenDirectPath: path => enqueue(async () => {
         const doc = await appRpc<SwitcherDocument>('OPEN_PATH', { path }, '');

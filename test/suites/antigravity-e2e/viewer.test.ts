@@ -405,6 +405,7 @@ test('Single-file MCP App renders diagrams, relative assets, Artifacts, drawer, 
   const page = await browserPage(t, { width: 1100, height: 800 });
   let inFlight = 0;
   let peakCalls = 0;
+  const openedDocuments: string[] = [];
   let rejectNextMessage = true;
   const hostEvents: Array<{ method: string; params: unknown }> = [];
 
@@ -417,6 +418,8 @@ test('Single-file MCP App renders diagrams, relative assets, Artifacts, drawer, 
     try {
       if (inFlight > 4) return { isError: true, content: [{ type: 'text', text: 'Host concurrency limit' }] };
       const result = (await server.send('tools/call', { name, arguments: args })).result;
+      const call = args as { type: string; docId: string };
+      if (call.type === 'READ_DOC') openedDocuments.push(call.docId);
       const bytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
       maxRpcResponseBytes = Math.max(maxRpcResponseBytes, bytes);
       if (bytes >= MOBILE_PROXY_LIMIT) {
@@ -483,6 +486,7 @@ test('Single-file MCP App renders diagrams, relative assets, Artifacts, drawer, 
   }`, 15000);
   const largeSrc = await frame.locator('img[alt="Large"]').getAttribute('src');
   assert.ok(Buffer.from(largeSrc!.split(',')[1], 'base64').equals(bmp), 'all image chunks reassemble in order');
+  assert.deepEqual(openedDocuments, [previewResult.structuredContent.doc.id]);
   assert.ok(peakCalls <= 4, `peak simultaneous tools/call was ${peakCalls}`);
   assert.ok(maxRpcResponseBytes < MOBILE_PROXY_LIMIT, `max RPC response was ${maxRpcResponseBytes} bytes`);
 
