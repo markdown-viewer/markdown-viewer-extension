@@ -1,0 +1,180 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>docu.md</title>
+<style>
+html,body { height:100%; margin:0; }
+[hidden] { display:none !important; }
+body.mv-panel {
+  display:flex; flex-direction:column; overflow:hidden;
+  --color-bg-surface:var(--color-background-primary,Canvas);
+  --color-text-primary:var(--color-text-primary-host,CanvasText);
+  --color-border:var(--color-border-primary,GrayText);
+  --vscode-dropdown-background:var(--color-bg-surface);
+  --vscode-editorWidget-background:var(--color-bg-surface);
+  --vscode-input-background:var(--color-bg-surface);
+  --vscode-foreground:var(--color-text-primary);
+  --vscode-input-foreground:var(--color-text-primary);
+  --vscode-dropdown-foreground:var(--color-text-primary);
+  --vscode-editorWidget-foreground:var(--color-text-primary);
+  --vscode-panel-border:var(--color-border);
+  --vscode-dropdown-border:var(--color-border);
+  --vscode-input-border:var(--color-border);
+  --vscode-editorWidget-border:var(--color-border);
+}
+#context {
+  position:relative; display:flex; align-items:center; gap:4px; min-height:36px; padding:0 8px; flex:none;
+  background:var(--color-bg-surface); color:var(--color-text-primary);
+  border-bottom:1px solid var(--color-border); font:13px var(--font-sans, system-ui, sans-serif);
+}
+#context button,#path-form input,#path-form button,#ask-form input,#ask-form button,#doc-filter,#drawer-filter {
+  font:inherit; color:inherit; background:transparent;
+  border:1px solid var(--color-border); border-radius:5px;
+}
+#doc-switcher-btn {
+  display:flex; align-items:center; gap:6px; flex:1; min-width:0; max-width:100%;
+  padding:4px 8px; text-align:left; cursor:pointer;
+}
+.doc-trigger-name { font-weight:500; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.doc-trigger-detail { opacity:.68; font-size:11.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.doc-trigger-chevron { margin-left:auto; opacity:.7; flex:none; }
+#file-title {
+  flex:1; min-width:0; font-weight:500; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+  opacity:.85; font-size:12.5px;
+}
+.icon-btn {
+  display:inline-flex; align-items:center; justify-content:center; width:28px; height:28px; padding:0;
+  cursor:pointer; flex:none;
+}
+.icon-btn[aria-pressed="true"] { background:color-mix(in srgb, currentColor 14%, transparent); }
+.icon-btn:disabled { opacity:.4; cursor:default; }
+.icon-btn:hover:not(:disabled),#doc-switcher-btn:hover,.zoom-btn:hover:not(:disabled) {
+  background:color-mix(in srgb, currentColor 8%, transparent);
+}
+.icon-btn svg { width:15px; height:15px; stroke:currentColor; fill:none; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; }
+.zoom-group { display:inline-flex; align-items:center; gap:2px; flex:none; }
+.zoom-btn {
+  display:inline-flex; align-items:center; justify-content:center; height:28px; min-width:24px; padding:0 5px;
+  cursor:pointer; flex:none; font-size:11.5px;
+}
+#zoom-reset { min-width:40px; font-variant-numeric:tabular-nums; }
+#workspace-shell { display:flex; flex:1; min-height:0; position:relative; }
+#doc-drawer {
+  width:240px; max-width:42vw; flex:none; display:flex; flex-direction:column; gap:6px; padding:8px;
+  border-right:1px solid var(--color-border); background:var(--color-bg-surface); color:var(--color-text-primary);
+  font:13px var(--font-sans, system-ui, sans-serif); box-sizing:border-box;
+}
+#doc-drawer[hidden] { display:none; }
+#drawer-header { display:flex; align-items:center; gap:6px; }
+#drawer-filter { flex:1; min-width:0; padding:5px 8px; }
+#drawer-list { flex:1; min-height:0; overflow:auto; display:flex; flex-direction:column; gap:2px; }
+#viewer-column { flex:1; min-width:0; display:flex; flex-direction:column; position:relative; }
+#doc-popover {
+  position:fixed; top:40px; left:8px; right:8px; max-width:460px; max-height:70vh;
+  display:flex; flex-direction:column; gap:6px; padding:8px; z-index:900;
+  background:var(--color-bg-surface); color:var(--color-text-primary);
+  border:1px solid var(--color-border); border-radius:8px;
+  box-shadow:0 8px 24px rgba(0,0,0,.22); font:13px var(--font-sans, system-ui, sans-serif);
+}
+#doc-popover[hidden],#context[hidden],#path-form[hidden],#ask-form[hidden],#status:empty { display:none; }
+#doc-filter { width:100%; box-sizing:border-box; padding:6px 8px; }
+#doc-list { overflow:auto; max-height:54vh; display:flex; flex-direction:column; gap:2px; }
+.doc-group-label { font-size:11px; font-weight:600; opacity:.65; padding:6px 6px 2px; text-transform:uppercase; letter-spacing:.03em; }
+.doc-option {
+  display:flex; align-items:baseline; justify-content:space-between; gap:10px; width:100%;
+  text-align:left; padding:6px 8px; border:0; border-radius:5px; cursor:pointer;
+  background:transparent; color:inherit; font:inherit;
+}
+.doc-option.is-active,.doc-option:hover { background:color-mix(in srgb, currentColor 10%, transparent); }
+.doc-option[aria-selected="true"] .doc-opt-name { font-weight:600; }
+.doc-opt-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.doc-opt-detail { font-size:11.5px; opacity:.68; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex-shrink:1; }
+.doc-empty { padding:10px 8px; opacity:.7; font-size:12.5px; }
+.doc-watch-section { border-top:1px solid var(--color-border); margin-top:4px; padding-top:4px; }
+.doc-watch-row { display:flex; align-items:center; gap:6px; padding:2px 6px; font-size:12px; }
+.doc-watch-path { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; opacity:.78; }
+.doc-watch-remove { border:0; background:transparent; color:inherit; cursor:pointer; opacity:.7; padding:0 4px; }
+.doc-watch-remove:hover { opacity:1; }
+#path-form,#ask-form {
+  display:flex; align-items:center; gap:6px; padding:6px 8px; flex:none;
+  background:var(--color-bg-surface); border-bottom:1px solid var(--color-border);
+  font:13px var(--font-sans, system-ui, sans-serif);
+}
+#path-form input,#ask-form input { flex:1; min-width:0; padding:4px 8px; }
+#path-form button,#ask-form button { padding:4px 8px; cursor:pointer; flex:none; }
+#status {
+  display:flex; align-items:center; gap:8px; padding:4px 10px; flex:none;
+  font:12.5px var(--font-sans, system-ui, sans-serif); overflow-wrap:anywhere;
+  background:var(--color-background-secondary, color-mix(in srgb, CanvasText 6%, Canvas));
+  border-bottom:1px solid var(--color-border);
+}
+#status button { font:inherit; color:inherit; background:transparent; border:1px solid var(--color-border); border-radius:4px; padding:2px 6px; cursor:pointer; }
+#status .status-dismiss { margin-left:auto; border:0; opacity:.7; }
+#vscode-root { flex:1; min-height:0; position:relative; }
+#vscode-content,body.mv-panel #markdown-wrapper { height:100%; }
+body.mv-panel #markdown-wrapper { overflow:auto; margin:0; }
+body.mv-panel .vscode-toc-overlay,body.mv-panel .vscode-toc-drawer { top:37px; height:calc(100vh - 37px); }
+body.mv-panel .vscode-settings-panel { top:40px !important; }
+body.mv-panel .vscode-search-panel { top:37px !important; }
+@media (max-width: 720px) {
+  .zoom-group { display:none; }
+  .doc-trigger-detail { display:none; }
+  #doc-drawer {
+    position:absolute; inset:0 auto 0 0; width:min(280px, 84vw); max-width:none; z-index:850;
+    box-shadow:0 8px 24px rgba(0,0,0,.3);
+  }
+}
+</style>
+</head>
+<body class="mv-embed mv-panel" data-mode="__DOCU_APP_MODE__">
+<header id="context" hidden>
+  <button id="drawer-toggle" class="icon-btn" type="button" hidden aria-pressed="false" title="Toggle Documents" aria-label="Toggle Documents"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg></button>
+  <button id="doc-switcher-btn" type="button" hidden></button>
+  <span id="file-title" hidden></span>
+  <button id="toc" class="icon-btn" type="button" data-i18n-attr="title:toolbar_toggle_toc_title,aria-label:toolbar_toggle_toc_title"><svg viewBox="0 0 24 24"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg></button>
+  <button id="open" class="icon-btn" type="button" data-i18n-attr="title:open_file,aria-label:open_file" hidden><svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></button>
+  <button id="folder" class="icon-btn" type="button" data-i18n-attr="title:local_file_access_pick,aria-label:local_file_access_pick" hidden><svg viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg></button>
+  <button id="cite" class="icon-btn" type="button" hidden title="Attach section to Agent context" aria-label="Attach section to Agent context"><svg viewBox="0 0 24 24"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button>
+  <button id="ask" class="icon-btn" type="button" hidden title="Ask Agent about this document" aria-label="Ask Agent about this document"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></button>
+  <button id="source" class="icon-btn" type="button" data-i18n-attr="title:contextMenu_viewAsRaw,aria-label:contextMenu_viewAsRaw" hidden><svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></button>
+  <div class="zoom-group" role="group" aria-label="Zoom">
+    <button id="zoom-out" class="zoom-btn" type="button" title="Zoom Out" aria-label="Zoom Out">−</button>
+    <button id="zoom-reset" class="zoom-btn" type="button" title="Reset Zoom" aria-label="Reset Zoom">100%</button>
+    <button id="zoom-in" class="zoom-btn" type="button" title="Zoom In" aria-label="Zoom In">+</button>
+  </div>
+  <button id="search" class="icon-btn" type="button" data-i18n-attr="title:search_placeholder,aria-label:search_placeholder"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg></button>
+  <button id="export" class="icon-btn" type="button" data-i18n-attr="title:toolbar_download_title,aria-label:toolbar_download_title"><svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></button>
+  <button id="settings" class="icon-btn" type="button" data-i18n-attr="title:settings_general_title,aria-label:settings_general_title"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
+</header>
+<div id="doc-popover" hidden>
+  <input id="doc-filter" type="search" autocomplete="off">
+  <div id="doc-list" role="listbox"></div>
+</div>
+<div id="workspace-shell">
+  <aside id="doc-drawer" hidden>
+    <div id="drawer-header">
+      <input id="drawer-filter" type="search" autocomplete="off">
+      <button id="drawer-add-folder" class="icon-btn" type="button" data-i18n-attr="title:local_file_access_pick,aria-label:local_file_access_pick"><svg viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg></button>
+    </div>
+    <div id="drawer-list" role="listbox"></div>
+  </aside>
+  <div id="viewer-column">
+    <form id="path-form" hidden>
+      <input id="path" required placeholder="~/… or /…">
+      <button id="submit-path" type="submit"></button>
+      <button id="cancel-path" type="button" data-i18n="close"></button>
+    </form>
+    <form id="ask-form" hidden>
+      <input id="ask-input" required placeholder="Ask Agent about this section…">
+      <button id="ask-submit" type="submit">Send</button>
+      <button id="ask-cancel" type="button" data-i18n="close"></button>
+    </form>
+    <div id="status" role="status"></div>
+    <main id="vscode-root"><div id="vscode-content"><div id="markdown-wrapper"><div id="markdown-page"><article id="markdown-content"></article></div></div></div></main>
+  </div>
+</div>
+<script>/*__DOCU_SCRIPT__*/</script>
+</body>
+</html>

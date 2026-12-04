@@ -1,12 +1,30 @@
-import { basename, dirname, join } from 'node:path';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, rmSync, renameSync } from 'node:fs';
+import { basename, dirname, join, relative } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, rmSync, renameSync } from 'node:fs';
 import { lstat, readdir, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
+import { isWithinRoot } from '../../../src/utils/local-asset-path';
 import { createHash, randomUUID } from 'node:crypto';
-import { documentPath, supported } from './path-guard';
-import { stateDir, readState } from './state-store';
+import { absolute, documentPath, findGitRoot, supported } from './path-guard';
+import { stateDir, readState, writeState } from './state-store';
 
-interface Pin { file: string; conversation?: string; theme?: string; at: number }
+export type DocumentGroup = 'artifact' | 'workspace' | 'watched' | 'recent';
+export interface DiscoveredDocument {
+  file: string;
+  detail: string;
+  group: DocumentGroup;
+}
+
+const IGNORED_DIRS = new Set([
+  'node_modules', 'dist', 'build', 'out', 'coverage', 'target', 'vendor',
+  '__pycache__', '.venv', 'venv', 'Pods', 'DerivedData', 'test-results',
+  '.git', '.hg', '.svn', '.next', '.nuxt', '.cache', '.turbo', '.idea',
+]);
+const ALLOWED_DOT_DIRS = new Set(['.github', '.agents', '.gemini']);
+const WORKSPACE_DEPTH = 3;
+const WATCH_DIR_DEPTH = 2;
+const WORKSPACE_MAX_FILES = 500;
+const WORKSPACE_MAX_ROOTS = 8;
+
 const history = join(stateDir, 'mru');
 function recent() {
   mkdirSync(history, { recursive: true, mode: 0o700 });
@@ -14,10 +32,44 @@ function recent() {
     const file = join(history, name);
     try { return [{ file, at: statSync(file).mtimeMs, value: readFileSync(file, 'utf8') }]; }
     catch { return []; }
-  }).sort((a,b) => b.at - a.at);
+  }).sort((a, b) => b.at - a.at);
 }
 
-export function remember(file: string) {
+function isGeminiBrainPath(file: string): boolean {
+  const geminiRoot = join(homedir(), '.gemini');
+  let resolvedRoot: string;
+  try { resolvedRoot = absolute(geminiRoot); } catch { return false; }
+  let resolvedFile: string;
+  try { resolvedFile = absolute(file); } catch { return false; }
+  if (!isWithinRoot(resolvedRoot, resolvedFile)) return false;
+  const parts = toPosix(relative(resolvedRoot, resolvedFile)).split('/').filter(Boolean);
+  return parts.length >= 3 && parts[1] === 'brain';
+}
+
+function knownArtifactDirectories(): string[] {
+  const stored = readState<Array<{ artifactDirs?: unknown }>>('contexts', []);
+  if (!Array.isArray(stored)) return [];
+  const dirs: string[] = [];
+  for (const entry of stored) {
+    if (!entry || !Array.isArray(entry.artifactDirs)) continue;
+    for (const dir of entry.artifactDirs) {
+      if (typeof dir === 'string' && dir.trim()) dirs.push(dir);
+    }
+  }
+  return dirs;
+}
+
+export function isArtifactPath(file: string, context: DiscoverOptions = {}): boolean {
+  if (isGeminiBrainPath(file)) return true;
+  for (const dir of [...artifactDirectories(context), ...knownArtifactDirectories()]) {
+    try { if (isWithinRoot(absolute(dir), file)) return true; } catch { /* stale artifact directory */ }
+  }
+  return false;
+}
+
+export function remember(file: string, context: DiscoverOptions = {}) {
+  // Conversation artifacts are already listed by their directory. Keep them out of the shared MRU.
+  if (isArtifactPath(file, context)) return;
   mkdirSync(history, { recursive: true, mode: 0o700 });
   const temp = join(history, '.' + randomUUID());
   try {
@@ -27,79 +79,242 @@ export function remember(file: string) {
   for (const old of recent().slice(20)) rmSync(old.file, { force: true });
 }
 
-type Observe = (directory: string, match?: (name: string | null) => boolean) => void;
-type Candidate = { file: string; at: number };
+export function listWorkspaces(): string[] {
+  return readState<string[]>('workspaces', []).filter(dir => {
+    try { return statSync(dir).isDirectory(); } catch { return false; }
+  });
+}
 
-async function scan(dir: string, depth: number, observe: Observe): Promise<Candidate[]> {
-  const files: Candidate[] = [];
-  const knownDocs = new Set<string>();
-  const knownSubdirs = new Set<string>();
-  let ready = false;
+export function rememberWorkspace(dirInput: string): string | null {
   try {
-    // Subscribe before listing so creations during discovery are delivered,
-    // while ignoring temp files and in-place atomic saves of known documents.
-    observe(dir, name => {
-      if (!ready || !name) return true;
-      if (name.startsWith('.')) return false;
-      if (supported(name)) return !(knownDocs.has(name) && existsSync(join(dir, name)));
-      if (depth <= 1 || name === 'node_modules') return false;
-      if (knownSubdirs.has(name)) return true;
-      try { return lstatSync(join(dir, name)).isDirectory(); } catch { return false; }
-    });
+    const dir = absolute(dirInput);
+    if (!statSync(dir).isDirectory()) return null;
+    const next = [dir, ...listWorkspaces().filter(item => item !== dir)].slice(0, WORKSPACE_MAX_ROOTS);
+    writeState('workspaces', next);
+    return dir;
+  } catch {
+    return null;
+  }
+}
+
+export function rememberWorkspaceForFile(file: string, explicitRoot?: string): string | null {
+  if (explicitRoot) return rememberWorkspace(explicitRoot);
+  const gitRoot = findGitRoot(dirname(file));
+  if (gitRoot) return rememberWorkspace(gitRoot);
+  return null;
+}
+
+export function removeWorkspace(dirInput: string): string[] {
+  let resolved = dirInput;
+  try { resolved = absolute(dirInput); } catch { /* keep raw */ }
+  const next = listWorkspaces().filter(dir => dir !== dirInput && dir !== resolved);
+  writeState('workspaces', next);
+  return next;
+}
+
+export function boundaryRoots(): string[] {
+  const watched = readState<string[]>('watchDirs', []);
+  return [...new Set([...listWorkspaces(), ...watched])];
+}
+
+type Candidate = { file: string; at: number; root: string };
+interface ScanBudget {
+  maxFiles: number;
+  filesFound: number;
+  ignoreGenerated: boolean;
+}
+
+function shouldSkipDir(name: string, ignoreGenerated: boolean) {
+  if (name === 'node_modules') return true;
+  if (name.startsWith('.') && !ALLOWED_DOT_DIRS.has(name)) return true;
+  return ignoreGenerated && IGNORED_DIRS.has(name);
+}
+
+async function scan(dir: string, depth: number, root: string, budget: ScanBudget): Promise<Candidate[]> {
+  if (budget.filesFound >= budget.maxFiles) return [];
+  const files: Candidate[] = [];
+  try {
     if (!(await lstat(dir)).isDirectory()) return files;
     for (const entry of await readdir(dir, { withFileTypes: true })) {
-      if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
-      const file = join(dir, entry.name);
-      if (entry.isDirectory() && depth > 1) {
-        knownSubdirs.add(entry.name);
-        files.push(...await scan(file, depth - 1, observe));
+      if (budget.filesFound >= budget.maxFiles) break;
+      const isHidden = entry.name.startsWith('.');
+      if (entry.isDirectory()) {
+        if (depth > 0 && !shouldSkipDir(entry.name, budget.ignoreGenerated)) {
+          files.push(...await scan(join(dir, entry.name), depth - 1, root, budget));
+        }
+        continue;
       }
+      if (isHidden) continue;
       if (entry.isFile() && supported(entry.name)) {
+        const file = join(dir, entry.name);
         try {
-          files.push({ file: await realpath(file), at: (await stat(file)).mtimeMs });
-          knownDocs.add(entry.name);
-        } catch {}
+          files.push({ file: await realpath(file), at: (await stat(file)).mtimeMs, root });
+          budget.filesFound++;
+        } catch { /* ignore unreadable/transient files */ }
       }
     }
-  } catch { /* A directory can disappear while the listing is in progress. */ }
-  finally { ready = true; }
+  } catch { /* directory can disappear during listing */ }
   return files;
 }
 
-function appDirs() {
-  const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-  if (dir) {
-    for (let d = dir; d !== dirname(d); d = dirname(d)) if (basename(d) === 'sidecar_data') return [dirname(d)];
+function fallbackArtifactDirs(conversation: string): string[] {
+  if (!/^[\da-f-]{8,}$/i.test(conversation)) return [];
+  const root = join(homedir(), '.gemini');
+  try {
+    return readdirSync(root, { withFileTypes: true })
+      .filter(d => d.isDirectory())
+      .map(d => join(root, d.name, 'brain', conversation))
+      .filter(dir => existsSync(dir));
+  } catch {
     return [];
   }
-  const root = join(homedir(), '.gemini');
-  try { return readdirSync(root, { withFileTypes: true }).filter(d => d.isDirectory()).map(d => join(root, d.name)); }
-  catch { return []; }
 }
 
-export async function discover(conversation: string, observe: Observe) {
-  const pin = readState<Pin | null>('pinned-target', null);
-  const active = pin && Date.now() - pin.at < 600000 && (!pin.conversation || pin.conversation === conversation) ? pin : null;
-  const dirs = /^[\da-f-]{8,}$/i.test(conversation) ? appDirs().map(dir => join(dir, 'brain', conversation)) : [];
+function toPosix(value: string) {
+  return value.replace(/\\/g, '/');
+}
+
+function buildRootLabels(roots: string[]): Map<string, string> {
+  const unique = [...new Set(roots)];
+  const labels = new Map<string, string>();
+  const depths = new Map<string, number>();
+  const labelFor = (root: string, depth: number) => {
+    const parts = toPosix(root).split('/').filter(Boolean);
+    if (!parts.length) return root;
+    return parts.slice(-depth).join('/');
+  };
+  for (const root of unique) {
+    depths.set(root, 1);
+    labels.set(root, labelFor(root, 1));
+  }
+  for (let pass = 0; pass < 5; pass++) {
+    const counts = new Map<string, string[]>();
+    for (const root of unique) {
+      const label = labels.get(root)!;
+      const bucket = counts.get(label) || [];
+      bucket.push(root);
+      counts.set(label, bucket);
+    }
+    let changed = false;
+    for (const colliding of counts.values()) {
+      if (colliding.length < 2) continue;
+      for (const root of colliding) {
+        const nextDepth = (depths.get(root) || 1) + 1;
+        const nextLabel = labelFor(root, nextDepth);
+        if (nextLabel !== labels.get(root)) {
+          depths.set(root, nextDepth);
+          labels.set(root, nextLabel);
+          changed = true;
+        }
+      }
+    }
+    if (!changed) break;
+  }
+  return labels;
+}
+
+function relativeDetail(root: string, rootLabel: string, file: string) {
+  const relDir = toPosix(dirname(relative(root, file)));
+  if (!relDir || relDir === '.') return rootLabel;
+  return rootLabel ? `${rootLabel}/${relDir}` : relDir;
+}
+
+function standaloneDetail(file: string, includeGrandparent = false) {
+  const dir = dirname(file);
+  const parent = basename(dir);
+  if (!includeGrandparent) return parent;
+  const grand = basename(dirname(dir));
+  return grand && grand !== parent ? `${grand}/${parent}` : parent;
+}
+
+export interface DiscoverOptions {
+  conversation?: string;
+  artifactDirs?: string[];
+  workspaceRoots?: string[];
+}
+
+function artifactDirectories(options: DiscoverOptions) {
+  return options.artifactDirs?.length ? options.artifactDirs : fallbackArtifactDirs(options.conversation || '');
+}
+
+export async function discover(options: DiscoverOptions = {}) {
+  const rawArtifactDirs = artifactDirectories(options);
   const folders = readState<string[]>('watchDirs', []);
-  const artifacts = (await Promise.all(dirs.map(dir => scan(dir, 1, observe)))).flat();
-  const watched = (await Promise.all(folders.map(dir => scan(dir, 2, observe)))).flat();
+  const rawWorkspaces = options.workspaceRoots?.length ? options.workspaceRoots : listWorkspaces();
+
+  const canonicalRoots = async (input: string[]) => {
+    const resolved: string[] = [];
+    for (const item of input) {
+      try {
+        const r = await realpath(item);
+        if ((await lstat(r)).isDirectory()) resolved.push(r);
+      } catch { /* ignore stale dirs */ }
+    }
+    return [...new Set(resolved)];
+  };
+
+  const artifactDirs = await canonicalRoots(rawArtifactDirs);
+  const workspaces = await canonicalRoots(rawWorkspaces);
+  const watchedDirs = await canonicalRoots(folders);
+
+  async function scanRoots(roots: string[], depth: number, maxFiles: number, ignoreGenerated: boolean) {
+    return (await Promise.all(roots.map(async root => {
+      const budget: ScanBudget = { maxFiles, filesFound: 0, ignoreGenerated };
+      return scan(root, depth, root, budget);
+    }))).flat();
+  }
+
+  const artifacts = await scanRoots(artifactDirs, 1, 200, false);
+  const workspaceFiles = await scanRoots(workspaces, WORKSPACE_DEPTH, WORKSPACE_MAX_FILES, true);
+  const watched = await scanRoots(watchedDirs, WATCH_DIR_DEPTH, 300, false);
+
   mkdirSync(history, { recursive: true, mode: 0o700 });
-  const knownMru = new Set<string>();
-  let mruReady = false;
-  observe(history, name => {
-    if (!mruReady || !name) return true;
-    if (!/^[a-f0-9]{64}$/.test(name)) return false;
-    return !(knownMru.has(name) && existsSync(join(history, name)));
-  });
-  // Only the pin and bounded MRU come from persisted, potentially stale paths.
   const validated = (file: string) => {
     try { return [documentPath(file)]; } catch { return []; }
   };
   const recentFiles = recent().flatMap(x => validated(x.value).map(file => ({ file, at: x.at })));
-  const files = [...new Set([...(active ? validated(active.file) : []), ...artifacts.sort((a,b) => b.at-a.at).map(x => x.file),
-    ...[...watched, ...recentFiles].sort((a,b) => b.at-a.at).map(x => x.file)])];
-  for (const file of files) knownMru.add(createHash('sha256').update(file).digest('hex'));
-  mruReady = true;
-  return { pin: active, files };
+
+  const wsLabels = buildRootLabels(workspaces);
+  const watchLabels = buildRootLabels(watchedDirs);
+
+  const metaByFile = new Map<string, DiscoveredDocument>();
+  const addItem = (file: string, detail: string, group: DocumentGroup) => {
+    if (!metaByFile.has(file)) metaByFile.set(file, { file, detail, group });
+  };
+  for (const item of [...artifacts].sort((a, b) => b.at - a.at)) {
+    addItem(item.file, relativeDetail(item.root, '', item.file), 'artifact');
+  }
+  for (const item of [...workspaceFiles].sort((a, b) => b.at - a.at)) {
+    const label = wsLabels.get(item.root) || basename(item.root);
+    addItem(item.file, relativeDetail(item.root, label, item.file), 'workspace');
+  }
+  for (const item of [...watched].sort((a, b) => b.at - a.at)) {
+    const label = watchLabels.get(item.root) || basename(item.root);
+    addItem(item.file, relativeDetail(item.root, label, item.file), 'watched');
+  }
+  for (const item of recentFiles) {
+    addItem(item.file, standaloneDetail(item.file), 'recent');
+  }
+
+  // Disambiguate standalone/recent files that share both basename and immediate parent name.
+  const recentKeyCounts = new Map<string, number>();
+  for (const doc of metaByFile.values()) {
+    if (doc.group !== 'recent') continue;
+    const key = `${basename(doc.file)}\0${doc.detail}`;
+    recentKeyCounts.set(key, (recentKeyCounts.get(key) || 0) + 1);
+  }
+  for (const doc of metaByFile.values()) {
+    if (doc.group !== 'recent') continue;
+    const key = `${basename(doc.file)}\0${doc.detail}`;
+    if ((recentKeyCounts.get(key) || 0) > 1) doc.detail = standaloneDetail(doc.file, true);
+  }
+
+  const orderedFiles = [...new Set([
+    ...[...artifacts].sort((a, b) => b.at - a.at).map(x => x.file),
+    ...[...workspaceFiles].sort((a, b) => b.at - a.at).map(x => x.file),
+    ...[...watched, ...recentFiles].sort((a, b) => b.at - a.at).map(x => x.file),
+  ])];
+
+  const items = orderedFiles.map(file => metaByFile.get(file)!).filter(Boolean);
+  return { files: orderedFiles, items, workspaces, watchDirs: watchedDirs };
 }

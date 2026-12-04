@@ -3,10 +3,11 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stateDir, readState } from './state-store';
-import { InputError, publish, type ExportFormat, type OutputExtension } from './path-guard';
+import { InputError, publish, resolveBoundaryRoot, type ExportFormat, type OutputExtension } from './path-guard';
 import { DEFAULT_SETTINGS, normalizeSetting, type SettingTypes } from '../../../src/config/settings.generated';
 import { EXTENSION_TO_FILE_TYPE } from '../../../src/types/formats';
 import { toFencedCode } from '../../../src/utils/code-preview';
+import { boundaryRoots } from './context-discovery';
 import registry from '../../../src/themes/registry.json';
 
 export const themes = registry.themes.map(entry => entry.id);
@@ -17,12 +18,12 @@ export function themeFor(value?: unknown) {
   return theme;
 }
 
-async function runCli(args: string[], documentDir: string) {
+async function runCli(args: string[], documentDir: string, documentRoot: string) {
   const entry = fileURLToPath(import.meta.url);
   const cli = resolve(dirname(entry), entry.endsWith('server.mjs') ? 'cli/documd.js' : '../../mcp/cli/documd.js');
   await new Promise<void>((done, fail) => {
     const child = spawn(process.execPath, [cli, ...args], { detached: process.platform !== 'win32',
-      env: { ...process.env, DOCUMD_DOCUMENT_ROOT: documentDir }, stdio: ['ignore', 'ignore', 'pipe'] });
+      env: { ...process.env, DOCUMD_DOCUMENT_DIR: documentDir, DOCUMD_DOCUMENT_ROOT: documentRoot }, stdio: ['ignore', 'ignore', 'pipe'] });
     let stderr = '';
     child.stderr.on('data', data => { stderr = (stderr + data).slice(-4096); });
     const stop = () => {
@@ -61,7 +62,10 @@ export async function saveExport(source: string, dir: string, format: OutputExte
   } finally { await rm(temp, { recursive: true, force: true }); }
 }
 
-export function exportHeadless(source: string, dir: string, format: ExportFormat, theme: string) {
+export function exportHeadless(
+  source: string, dir: string, format: ExportFormat, theme: string,
+  documentRoot = resolveBoundaryRoot(dirname(source), boundaryRoots()),
+) {
   return saveExport(source, dir, format, async output => {
     let input = source;
     const diagram = EXTENSION_TO_FILE_TYPE[extname(source).slice(1).toLowerCase()];
@@ -70,6 +74,7 @@ export function exportHeadless(source: string, dir: string, format: ExportFormat
       await writeFile(input, toFencedCode(await readFile(source, 'utf8'), diagram));
     }
     const saved = readState<{ markdownViewerSettings?: Partial<SettingTypes> }>('settings', {}).markdownViewerSettings || {};
+    const locale = normalizeSetting('preferredLocale', saved.preferredLocale);
     const args = [input, output, '--theme', theme, '--format', format,
       '--frontmatter', normalizeSetting('frontmatterDisplay', saved.frontmatterDisplay),
       '--table-layout', normalizeSetting('tableLayout', saved.tableLayout),
@@ -77,7 +82,8 @@ export function exportHeadless(source: string, dir: string, format: ExportFormat
       '--diagram-layout', normalizeSetting('diagramLayout', saved.diagramLayout),
       '--first-line-indent', String(normalizeSetting('firstLineIndent', saved.firstLineIndent)),
       normalizeSetting('tableMergeEmpty', saved.tableMergeEmpty) ? '--merge-empty-cells' : '--no-merge-empty-cells',
+      ...(locale && locale !== 'auto' ? ['--language', locale] : []),
     ];
-    await runCli(args, dirname(source));
+    await runCli(args, dirname(source), documentRoot);
   });
 }

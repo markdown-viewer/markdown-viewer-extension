@@ -1,35 +1,356 @@
+import { createHmac } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { dirname } from 'node:path';
 import { statSync } from 'node:fs';
-import { absolute, documentPath, exportFormats, checkFormat } from '../shared/path-guard';
-import { remember } from '../shared/context-discovery';
-import { writeState } from '../shared/state-store';
+import { ALL_SUPPORTED_EXTENSIONS } from '../../../src/types/formats';
+import { absolute, confined, documentPath, exportFormats, checkFormat, InputError } from '../shared/path-guard';
+import {
+  boundaryRoots, discover, isArtifactPath, remember, rememberWorkspaceForFile, removeWorkspace,
+} from '../shared/context-discovery';
+import { readOrCreateSecret, readState, writeState } from '../shared/state-store';
 import { reveal } from '../shared/reveal-file';
 import { exportHeadless, themeFor, themes } from '../shared/cli-runner';
+import {
+  addWatchDir, cacheOperation, exportFromContent, exportFromSource,
+  readConfinedLocalFile, removeWatchDir, revealExport, saveViewerSetting,
+  storageGet, storageRemove, storageSet,
+} from '../shared/viewer-ops';
+import { documentRevision, lookup, register, snapshot } from '../shared/doc-registry';
+import { readAppHtml, readStaticAsset, readStaticAssetChunk } from './asset-store';
+import { closeDiagramWorker, renderDiagramOnServer } from './diagram-worker';
 import pkg from '../../../package.json';
 
-const file_path = { type: 'string', description: 'Absolute local path or file URI of the source document.' };
+const AUX_URI = 'ui://docu-md/aux.html';
+const FILE_URI = 'ui://docu-md/file.html';
+
+// Single-dot extensions supported by Antigravity custom file viewers (.md covers .slides.md).
+const FILE_VIEWER_EXTENSIONS = [...new Set(
+  ALL_SUPPORTED_EXTENSIONS.filter(ext => ext.indexOf('.', 1) === -1),
+)].sort();
+
+const file_path = { type: 'string', description: 'Absolute local path, ~/ path, or file URI of the source document.' };
+const workspace_root = { type: 'string', description: 'Optional workspace root directory to index alongside the document.' };
 const theme = { type: 'string', enum: themes };
+
 const tools = [
-  { name: 'docu_pin_preview', description: 'Open a document in the docu.md auxiliary pane.',
-    inputSchema: { type: 'object', properties: { file_path, theme, conversation_id: { type: 'string' } }, required: ['file_path'], additionalProperties: false } },
-  { name: 'docu_export', description: 'Export a local document and return the resulting file paths.',
-    inputSchema: { type: 'object', properties: { file_path, theme, formats: { type: 'array', minItems: 1, uniqueItems: true, items: { enum: exportFormats } },
-      output_dir: { type: 'string' }, reveal: { type: 'boolean' } }, required: ['file_path'], additionalProperties: false } },
+  {
+    name: 'docu_preview',
+    description: 'Open or update a Markdown or diagram document in the interactive docu.md auxiliary pane (auto-opens side pane). Works on both desktop and mobile remote.',
+    inputSchema: {
+      type: 'object',
+      properties: { file_path, theme, workspace_root },
+      additionalProperties: false,
+    },
+    _meta: {
+      ui: { resourceUri: AUX_URI },
+      'com.google.antigravity/ui': {
+        entrypoints: [
+          { type: 'aux_pane', title: 'docu.md' },
+          { type: 'global', title: 'docu.md' },
+        ],
+      },
+    },
+  },
+  {
+    name: 'docu_file_viewer',
+    description: 'Custom file viewer for Markdown and diagram files.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        file: {
+          type: 'object',
+          properties: {
+            name: { type: 'string' },
+            resourceUri: { type: 'string' },
+          },
+        },
+      },
+      additionalProperties: true,
+    },
+    _meta: {
+      ui: { resourceUri: FILE_URI, visibility: ['app'] },
+      'com.google.antigravity/ui': {
+        entrypoints: [
+          { type: 'file', title: 'docu.md', extensions: FILE_VIEWER_EXTENSIONS },
+        ],
+      },
+    },
+  },
+  {
+    name: 'docu_app_rpc',
+    description: 'Internal app-only RPC bridge for the docu.md MCP App UI.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        type: { type: 'string' },
+        docId: { type: 'string' },
+        contextId: { type: 'string' },
+        payload: { type: 'object' },
+      },
+      required: ['type'],
+      additionalProperties: false,
+    },
+    _meta: {
+      ui: { visibility: ['app'] },
+    },
+  },
+  {
+    name: 'docu_export',
+    description: 'Export a local Markdown or diagram document to DOCX (default), PDF, EPUB, or HTML. Saves beside the source file unless output_dir is given. Requires Chrome/Chromium/Edge on host.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        file_path,
+        theme,
+        formats: { type: 'array', minItems: 1, uniqueItems: true, items: { enum: exportFormats } },
+        output_dir: { type: 'string', description: 'Optional existing directory for exported files (defaults to source directory).' },
+        reveal: { type: 'boolean', description: 'Reveal the exported file in the host file manager (only enable when requested).' },
+      },
+      required: ['file_path'],
+      additionalProperties: false,
+    },
+  },
 ];
 
-async function callTool(name: string, args: Record<string, unknown>) {
-  const tool = tools.find(tool => tool.name === name)!;
-  if (!args || typeof args !== 'object' || Array.isArray(args) || typeof args.file_path !== 'string'
-    || Object.keys(args).some(key => !Object.prototype.hasOwnProperty.call(tool.inputSchema.properties, key))) throw new Error('Invalid tool arguments');
-  if (args.theme !== undefined && typeof args.theme !== 'string') throw new Error('Invalid theme');
-  const file = documentPath(args.file_path);
-  if (name === 'docu_pin_preview') {
-    if (args.theme !== undefined) themeFor(args.theme);
-    if (args.conversation_id !== undefined && typeof args.conversation_id !== 'string') throw new Error('Invalid conversation ID');
-    writeState('pinned-target', { file, theme: args.theme, conversation: args.conversation_id, at: Date.now() });
-    return '[docu.md Preview](sidecar://docu-md/viewer/)';
+type ToolResult = { content: Array<{ type: 'text'; text: string }>; structuredContent?: unknown; _meta?: Record<string, unknown> };
+type RequestMeta = Record<string, unknown> | undefined;
+
+type SessionContext = { contextId: string; conversation: string; artifactDirs: string[] };
+type PersistedContext = SessionContext & { updatedAt: number };
+const MAX_PERSISTED_CONTEXTS = 64;
+const contexts = new Map<string, SessionContext>();
+const contextSecret = readOrCreateSecret('context-secret');
+const emptyContext: SessionContext = { contextId: '', conversation: '', artifactDirs: [] };
+
+function hydrateContexts() {
+  const stored = readState<PersistedContext[]>('contexts', []);
+  if (!Array.isArray(stored)) return;
+  for (const entry of stored) {
+    if (
+      entry
+      && typeof entry.contextId === 'string'
+      && typeof entry.conversation === 'string'
+      && Array.isArray(entry.artifactDirs)
+    ) {
+      contexts.set(entry.contextId, {
+        contextId: entry.contextId,
+        conversation: entry.conversation,
+        artifactDirs: entry.artifactDirs.filter((d): d is string => typeof d === 'string'),
+      });
+    }
   }
+}
+
+function persistContext(context: SessionContext) {
+  const stored = readState<PersistedContext[]>('contexts', []);
+  const list = Array.isArray(stored) ? stored.filter(item => item && item.contextId !== context.contextId) : [];
+  list.unshift({ ...context, updatedAt: Date.now() });
+  writeState('contexts', list.slice(0, MAX_PERSISTED_CONTEXTS));
+}
+
+hydrateContexts();
+
+function sessionContext(meta: RequestMeta, viewContextId?: unknown): SessionContext {
+  const id = meta?.['antigravity.google/conversation_id'];
+  const dir = meta?.['antigravity.google/artifacts_dir'];
+  const conversation = typeof id === 'string' ? id.trim() : '';
+  const explicitDir = typeof dir === 'string' ? dir.trim() : '';
+  if (!conversation && !explicitDir) {
+    const lookupId = String(viewContextId ?? '');
+    if (!lookupId) return emptyContext;
+    const cached = contexts.get(lookupId);
+    if (cached) return cached;
+    hydrateContexts();
+    return contexts.get(lookupId) ?? emptyContext;
+  }
+  // Only host metadata can create a binding. A view with no metadata can replay its own handle.
+  const key = conversation ? 'conversation:' + conversation : 'directory:' + explicitDir;
+  const contextId = createHmac('sha256', contextSecret).update(key).digest('hex');
+  const previous = contexts.get(contextId);
+  if (previous && (!explicitDir || previous.artifactDirs[0] === explicitDir)) return previous;
+  const context = { contextId, conversation, artifactDirs: explicitDir ? [explicitDir] : [] };
+  contexts.set(contextId, context);
+  persistContext(context);
+  return context;
+}
+
+async function listAppDocs(ctx: SessionContext) {
+  const context = await discover(ctx);
+  const docs = context.items.map(item => ({
+    ...register(item.file),
+    detail: item.detail,
+    group: item.group,
+  }));
+  return { docs, workspaces: context.workspaces, watchDirs: context.watchDirs };
+}
+
+async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext): Promise<ToolResult> {
+  const type = String(args.type || '');
+  const id = typeof args.docId === 'string' ? args.docId : '';
+  const p = (args.payload && typeof args.payload === 'object' && !Array.isArray(args.payload)
+    ? args.payload
+    : {}) as Record<string, unknown>;
+
+  let data: unknown;
+  switch (type) {
+    case 'LIST_DOCS':
+      data = await listAppDocs(ctx);
+      break;
+    case 'READ_DOC': {
+      if (!id) throw new InputError('Missing document ID');
+      const snap = snapshot(id);
+      if (p.open) remember(lookup(id), ctx);
+      data = { id, ...snap };
+      break;
+    }
+    case 'CHECK_REV': {
+      if (!id) throw new InputError('Missing document ID');
+      data = { rev: documentRevision(id) };
+      break;
+    }
+    case 'READ_ASSET': {
+      data = readStaticAsset(String(p.path || ''));
+      break;
+    }
+    case 'READ_ASSET_CHUNK': {
+      data = readStaticAssetChunk(String(p.path || ''), p.offset, p.maxBytes, p.gzip);
+      break;
+    }
+    case 'SET_THEME_CONFIG': {
+      data = await renderDiagramOnServer('SET_THEME_CONFIG', p);
+      break;
+    }
+    case 'RENDER_DIAGRAM': {
+      data = await renderDiagramOnServer('RENDER_DIAGRAM', p, 60_000);
+      break;
+    }
+    case 'OPEN_PATH': {
+      const file = documentPath(String(p.path || ''));
+      remember(file, ctx);
+      if (!isArtifactPath(file, ctx)) rememberWorkspaceForFile(file);
+      data = register(file);
+      break;
+    }
+    case 'OPEN_RELATIVE': {
+      if (!id) throw new InputError('Missing document ID');
+      const target = documentPath(confined(dirname(lookup(id)), String(p.path || ''), boundaryRoots()));
+      remember(target, ctx);
+      data = register(target);
+      break;
+    }
+    case 'ADD_WATCH_DIR':
+      data = { watchDirs: addWatchDir(p.path) };
+      break;
+    case 'REMOVE_WATCH_DIR':
+      data = { watchDirs: removeWatchDir(p.path) };
+      break;
+    case 'REMOVE_WORKSPACE':
+      data = { workspaces: removeWorkspace(String(p.path || '')) };
+      break;
+    case 'SAVE_SETTING':
+      saveViewerSetting(p.key, p.value);
+      data = { ok: true };
+      break;
+    case 'STORAGE_GET':
+      data = storageGet(p.keys);
+      break;
+    case 'STORAGE_SET':
+      storageSet(p.items);
+      data = { success: true };
+      break;
+    case 'STORAGE_REMOVE':
+      storageRemove(p.keys);
+      data = { success: true };
+      break;
+    case 'CACHE_OPERATION':
+      data = cacheOperation(p);
+      break;
+    case 'READ_LOCAL_FILE': {
+      if (!id) throw new InputError('No backing file path for relative resource', 400);
+      data = readConfinedLocalFile(lookup(id), p.path, p.binary);
+      break;
+    }
+    case 'DOWNLOAD_FILE':
+    case 'SAVE_EXPORT':
+    case 'EXPORT_PDF':
+      data = id
+        ? await exportFromSource(type, lookup(id), p)
+        : await exportFromContent(type, p);
+      break;
+    case 'REVEAL':
+      await revealExport(p.exportId);
+      data = { ok: true };
+      break;
+    default:
+      throw new InputError(`Unknown app RPC type: ${type}`);
+  }
+
+  return {
+    content: [{ type: 'text', text: 'ok' }],
+    structuredContent: { data },
+  };
+}
+
+async function callTool(name: string, raw: unknown, meta?: RequestMeta): Promise<ToolResult> {
+  const tool = tools.find(item => item.name === name);
+  if (!tool) throw new Error('Unknown tool');
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid tool arguments');
+  const args = raw as Record<string, unknown>;
+
+  if (name === 'docu_app_rpc') {
+    return handleAppRpc(args, sessionContext(meta, args.contextId));
+  }
+
+  const ctx = sessionContext(meta);
+  if (name === 'docu_file_viewer') {
+    const file = args.file && typeof args.file === 'object' ? args.file : null;
+    const label = file && typeof (file as { name?: unknown }).name === 'string'
+      ? (file as { name: string }).name
+      : 'document';
+    return {
+      content: [{ type: 'text', text: `Opened ${label} in docu.md` }],
+      structuredContent: { mode: 'file', file },
+    };
+  }
+
+  if (Object.keys(args).some(key => !Object.prototype.hasOwnProperty.call(tool.inputSchema.properties, key))) {
+    throw new Error('Invalid tool arguments');
+  }
+  if (args.theme !== undefined && typeof args.theme !== 'string') throw new Error('Invalid theme');
+
+  if (name === 'docu_preview') {
+    if (args.theme !== undefined) themeFor(args.theme);
+    if (args.workspace_root !== undefined && typeof args.workspace_root !== 'string') {
+      throw new Error('Invalid workspace_root');
+    }
+    let doc: { id: string; name: string; uri: string } | null = null;
+    if (args.file_path !== undefined) {
+      if (typeof args.file_path !== 'string') throw new Error('Invalid file path');
+      const file = documentPath(args.file_path);
+      remember(file, ctx);
+      if (args.workspace_root || !isArtifactPath(file, ctx)) {
+        rememberWorkspaceForFile(file, args.workspace_root as string | undefined);
+      }
+      doc = register(file);
+    } else {
+      if (typeof args.workspace_root === 'string' && args.workspace_root.trim()) {
+        rememberWorkspaceForFile(args.workspace_root, args.workspace_root);
+      }
+      const listed = await listAppDocs(ctx);
+      doc = listed.docs[0] || null;
+    }
+    const text = doc
+      ? `Opened ${doc.name} in docu.md.`
+      : 'Opened docu.md (no recent documents yet).';
+    return {
+      content: [{ type: 'text', text }],
+      structuredContent: { mode: 'aux_pane', doc, theme: args.theme },
+      _meta: { 'docu-md/contextId': ctx.contextId },
+    };
+  }
+
+  if (typeof args.file_path !== 'string') throw new Error('Invalid tool arguments');
+  const file = documentPath(args.file_path);
   const selected = themeFor(args.theme);
   const formats = args.formats === undefined ? ['docx'] : args.formats;
   if (!Array.isArray(formats) || !formats.length || formats.length > 4) throw new Error('Expected one to four export formats');
@@ -42,15 +363,33 @@ async function callTool(name: string, args: Record<string, unknown>) {
   const paths: string[] = [];
   try {
     for (const format of requested) paths.push(await exportHeadless(file, out, format, selected));
-    remember(file);
+    remember(file, ctx);
     if (args.reveal) await reveal(paths[0]);
   } catch (error) { throw new Error([...paths, String(error)].join('\n')); }
-  return paths.join('\n');
+  return { content: [{ type: 'text', text: paths.join('\n') }] };
+}
+
+function resourceMeta() {
+  return {
+    ui: {
+      prefersBorder: false,
+    },
+  };
 }
 
 function reply(message: unknown) { process.stdout.write(JSON.stringify(message) + '\n'); }
+
 async function main() {
-  let exports = Promise.resolve();
+  const nonUiTools = tools.filter(tool => tool.name !== 'docu_app_rpc' && tool.name !== 'docu_file_viewer');
+  let availableTools = nonUiTools;
+  let exportsQueue = Promise.resolve();
+  const inFlight = new Set<Promise<void>>();
+
+  const track = (promise: Promise<void>) => {
+    inFlight.add(promise);
+    void promise.finally(() => inFlight.delete(promise));
+  };
+
   for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
     if (!line.trim()) continue;
     let msg;
@@ -65,31 +404,99 @@ async function main() {
     if (msg.id === undefined) continue;
     const base = { jsonrpc: '2.0', id: msg.id };
     switch (msg.method) {
-      case 'initialize':
-        reply({ ...base, result: { protocolVersion: ['2024-11-05','2025-03-26','2025-06-18','2025-11-25'].includes(msg.params?.protocolVersion) ? msg.params.protocolVersion : '2025-11-25',
-          capabilities: { tools: {} }, serverInfo: { name: 'docu-md', version: pkg.version } } });
+      case 'initialize': {
+        const ui = msg.params?.capabilities?.extensions?.['io.modelcontextprotocol/ui'];
+        availableTools = ui && typeof ui === 'object' && !Array.isArray(ui) ? tools : nonUiTools;
+        reply({
+          ...base,
+          result: {
+            protocolVersion: ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'].includes(msg.params?.protocolVersion)
+              ? msg.params.protocolVersion
+              : '2025-11-25',
+            capabilities: { tools: {}, resources: {} },
+            serverInfo: { name: 'docu-md', version: pkg.version },
+          },
+        });
         break;
-      case 'ping': reply({ ...base, result: {} }); break;
-      case 'tools/list': reply({ ...base, result: { tools } }); break;
+      }
+      case 'ping':
+        reply({ ...base, result: {} });
+        break;
+      case 'tools/list':
+        reply({ ...base, result: { tools: availableTools } });
+        break;
+      case 'resources/list': {
+        const meta = resourceMeta();
+        reply({
+          ...base,
+          result: {
+            resources: [
+              { uri: AUX_URI, name: 'docu.md', mimeType: 'text/html;profile=mcp-app', _meta: meta },
+              { uri: FILE_URI, name: 'docu.md File Viewer', mimeType: 'text/html;profile=mcp-app', _meta: meta },
+            ],
+          },
+        });
+        break;
+      }
+      case 'resources/read': {
+        const uri = msg.params?.uri;
+        if (uri !== AUX_URI && uri !== FILE_URI) {
+          reply({ ...base, error: { code: -32602, message: 'Unknown resource URI' } });
+          break;
+        }
+        try {
+          const mode = uri === AUX_URI ? 'aux_pane' : 'file';
+          reply({
+            ...base,
+            result: {
+              contents: [
+                {
+                  uri,
+                  mimeType: 'text/html;profile=mcp-app',
+                  text: readAppHtml(mode),
+                  _meta: resourceMeta(),
+                },
+              ],
+            },
+          });
+        } catch (error) {
+          reply({ ...base, error: { code: -32603, message: String(error) } });
+        }
+        break;
+      }
       case 'tools/call': {
-        if (!tools.some(tool => tool.name === msg.params?.name)) {
+        if (!availableTools.some(tool => tool.name === msg.params?.name)) {
           reply({ ...base, error: { code: -32602, message: 'Unknown tool' } });
           break;
         }
+        const toolName = msg.params.name;
+        const toolArgs = msg.params.arguments ?? {};
+        const toolMeta = msg.params._meta as RequestMeta;
         const invoke = async () => {
           try {
-            const text = await callTool(msg.params.name, msg.params.arguments);
-            reply({ ...base, result: { content: [{ type: 'text', text }] } });
-          } catch (error) { reply({ ...base, result: { isError: true, content: [{ type: 'text', text: String(error) }] } }); }
+            const result = await callTool(toolName, toolArgs, toolMeta);
+            reply({ ...base, result });
+          } catch (error) {
+            reply({ ...base, result: { isError: true, content: [{ type: 'text', text: String(error) }] } });
+          }
         };
-        // Keep expensive CLI jobs serial while still accepting pins and pings.
-        if (msg.params.name === 'docu_export') exports = exports.then(invoke);
-        else await invoke();
+        const isHeavyExport = toolName === 'docu_export'
+          || (toolName === 'docu_app_rpc' && toolArgs?.type === 'EXPORT_PDF');
+        if (isHeavyExport) {
+          const queued = exportsQueue.then(invoke, invoke);
+          exportsQueue = queued;
+          track(queued);
+        } else {
+          track(invoke());
+        }
         break;
       }
-      default: reply({ ...base, error: { code: -32601, message: 'Method not found' } });
+      default:
+        reply({ ...base, error: { code: -32601, message: 'Method not found' } });
     }
   }
-  await exports;
+  await Promise.allSettled([...inFlight, exportsQueue]);
+  await closeDiagramWorker();
 }
+
 void main().catch(error => { console.error(error); process.exitCode = 1; });

@@ -2,10 +2,9 @@
   "$schema": "https://unpkg.com/knip@5/schema.json",
   "entry": [
     "antigravity/build.js",
-    "antigravity/src/sidecar/main.ts",
     "antigravity/src/mcp/server.ts",
-    "antigravity/src/webview/bootstrap.ts",
-    "antigravity/src/webview/main.ts",
+    "antigravity/src/webview/mcp-app-bootstrap.ts",
+    "antigravity/src/webview/mcp-app-viewer.ts",
     "chrome/src/webview/content-detector.ts",
     "chrome/src/webview/main.ts",
     "chrome/src/webview/viewer-main.ts",
@@ -28,7 +27,6 @@
     "mobile/build/**"
   ],
   "ignoreDependencies": [
-    "sidecar_sdk",
     "@anthropic-ai/tokenizer"
   ]
 }

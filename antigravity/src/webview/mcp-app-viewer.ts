@@ -1,0 +1,763 @@
+import type {
+  McpUiHostContext,
+  StandardSchemaV1,
+} from '@modelcontextprotocol/ext-apps/app-with-deps';
+import type { AssetChunkResponse } from './mcp-app-bootstrap';
+import { initializePanel, panelActions } from '../../../vscode/src/webview/main';
+import Localization from '../../../src/utils/localization';
+import { createExportMenu } from '../../../src/ui/export-menu';
+import { DEFAULT_SETTINGS, type SettingKey } from '../../../src/config/settings.generated';
+import type { PlatformAPI, ReadFileOptions } from '../../../src/types/platform';
+import type { SettingTypes } from '../../../src/types/settings';
+import type { FileState } from '../../../src/types/core';
+import type { MessageTransport } from '../../../src/messaging/transports/transport';
+import type { RenderHost } from '../../../src/renderers/host/render-host';
+import { CacheService, RendererService, StorageService, SettingsService } from '../../../src/services';
+import { BaseDocumentService } from '../../../src/services/document-service';
+import { ServiceChannel } from '../../../src/messaging/channels/service-channel';
+import { DocSwitcher, type SwitcherDocument } from './doc-switcher';
+
+interface SavedExport { path: string; exportId: string }
+
+function relativeFilePath(href: string) {
+  const path = href.split(/[?#]/, 1)[0];
+  try { return decodeURIComponent(path); } catch { return path; }
+}
+
+const MODE: 'aux_pane' | 'file' = document.body.dataset.mode === 'file' ? 'file' : 'aux_pane';
+const BLANK_IMG = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+const IMAGE_MIME: Record<string, string> = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
+  webp: 'image/webp', svg: 'image/svg+xml', avif: 'image/avif', bmp: 'image/bmp', ico: 'image/x-icon',
+};
+
+const passthroughToggleSchema: StandardSchemaV1<unknown, { isError?: boolean }> = {
+  '~standard': {
+    version: 1,
+    vendor: 'docu-md',
+    validate: value => ({ value: (value && typeof value === 'object' ? value : {}) as { isError?: boolean } }),
+  },
+};
+
+const element = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+const statusEl = element('status');
+
+const bootstrap = window.__DOCU_BOOTSTRAP__;
+if (!bootstrap) throw new Error('docu.md bootstrap context missing');
+const { app, applyDocumentTheme, applyHostStyleVariables } = bootstrap;
+
+let activeDoc: SwitcherDocument | null = null;
+let viewContextId = '';
+let activeFilename = '';
+let activeContent = '';
+let activeRev = '';
+let docs: SwitcherDocument[] = [];
+let workspaces: string[] = [];
+let watchDirs: string[] = [];
+let initialized = false;
+let pendingInitPayload:
+  | { mode: 'file'; name: string; resourceUri: string; content: string }
+  | { mode: 'aux_pane'; docId?: string; docUri?: string; theme?: string }
+  | null = null;
+let queue: Promise<void> = Promise.resolve();
+let pdfInFlight = false;
+let switcher: DocSwitcher | null = null;
+let pathFormMode: 'file' | 'folder' = 'file';
+let fileRevision = 0;
+const inputsAwaitingResult = new Set<string>();
+const fileReads = new Map<string, Promise<string>>();
+const assetCache = new Map<string, Promise<string>>();
+
+// Antigravity permits four simultaneous tools/call requests per view.
+const waitingCalls: Array<() => void> = [];
+let activeCalls = 0;
+
+async function appRpc<T = unknown>(type: string, payload: Record<string, unknown> = {}, overrideDocId?: string): Promise<T> {
+  const docId = overrideDocId !== undefined ? overrideDocId : activeDoc?.id || '';
+  if (activeCalls === 4) {
+    await new Promise<void>(resolve => waitingCalls.push(resolve));
+  } else {
+    activeCalls++;
+  }
+  try {
+    const res = await app.callServerTool(
+      { name: 'docu_app_rpc', arguments: { type, docId, payload, contextId: viewContextId } },
+      { timeout: 120_000 },
+    );
+    if (res.isError) {
+      const first = res.content?.[0];
+      const text = first && 'text' in first && typeof first.text === 'string' ? first.text : 'App RPC failed';
+      throw new Error(text);
+    }
+    const sc = res.structuredContent as { data?: T } | undefined;
+    return (sc?.data as T);
+  } finally {
+    const next = waitingCalls.shift();
+    if (next) next();
+    else activeCalls--;
+  }
+}
+
+class McpRenderHost implements RenderHost {
+  async ensureReady(): Promise<void> {
+    // Lazy server-side Playwright worker boots on first render call.
+  }
+
+  async send<T = unknown>(type: string, payload: unknown): Promise<T> {
+    if (type !== 'SET_THEME_CONFIG' && type !== 'RENDER_DIAGRAM') {
+      throw new Error(`Unsupported render request: ${type}`);
+    }
+    return appRpc<T>(type, (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>, '');
+  }
+}
+
+const transport: MessageTransport = {
+  async send(raw) {
+    const { id, type, payload } = raw as { id: string; type: string; payload: unknown };
+    try {
+      const data = await appRpc(type, (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>);
+      return { type: 'RESPONSE', requestId: id, ok: true, data };
+    } catch (error) {
+      return { type: 'RESPONSE', requestId: id, ok: false, error: { message: String(error) } };
+    }
+  },
+  onMessage: () => () => {},
+};
+
+const channel = new ServiceChannel(transport, { source: 'antigravity-mcp' });
+const storage = new StorageService(channel);
+const cache = new CacheService(channel);
+
+class McpSettings extends SettingsService {
+  protected override writeSetting<K extends SettingKey>(key: K, value: SettingTypes[K]) {
+    return appRpc<void>('SAVE_SETTING', { key, value });
+  }
+}
+
+const positions = new Map<string, FileState>();
+
+const resource = {
+  getURL: (assetPath: string) => assetPath.replace(/^\/?(?:webview\/)?/, ''),
+  fetch(assetPath: string): Promise<string> {
+    const key = resource.getURL(assetPath);
+    const cached = assetCache.get(key);
+    if (cached) return cached;
+    const req = bootstrap.fetchAsset(
+      key,
+      payload => appRpc<AssetChunkResponse>('READ_ASSET_CHUNK', payload, ''),
+    ).catch(error => {
+      assetCache.delete(key);
+      throw error;
+    });
+    assetCache.set(key, req);
+    return req;
+  },
+};
+
+function parseDocuRel(url: string): { rel: string; hash: string } | null {
+  const marker = '#docu-rel=';
+  const idx = url.indexOf(marker);
+  if (idx < 0) return null;
+  const raw = url.slice(idx + marker.length);
+  const hashIdx = raw.indexOf('::hash::');
+  const encodedRel = hashIdx >= 0 ? raw.slice(0, hashIdx) : raw;
+  const hash = hashIdx >= 0 ? decodeURIComponent(raw.slice(hashIdx + 8)) : '';
+  try { return { rel: decodeURIComponent(encodedRel), hash }; }
+  catch { return { rel: encodedRel, hash }; }
+}
+
+class McpDocumentService extends BaseDocumentService {
+  protected override _needsUriRewrite = true;
+  relativeResourceUrl(path: string) {
+    if (!activeDoc) return path;
+    const hashIdx = path.indexOf('#');
+    const rel = relativeFilePath(path);
+    const hash = hashIdx >= 0 ? `::hash::${encodeURIComponent(path.slice(hashIdx))}` : '';
+    return `${BLANK_IMG}#docu-rel=${encodeURIComponent(rel)}${hash}`;
+  }
+  readRelativeFile(path: string, options?: ReadFileOptions) {
+    if (!activeDoc) return Promise.reject(new Error('No backing file path for relative resource'));
+    return appRpc<string>('READ_LOCAL_FILE', { path: relativeFilePath(path), binary: options?.binary });
+  }
+  readFile(path: string, options?: ReadFileOptions) {
+    const parsed = parseDocuRel(path);
+    if (parsed) return this.readRelativeFile(parsed.rel, options);
+    return this.readRelativeFile(path, options);
+  }
+}
+
+const translate = (key: string) => Localization.translate(key);
+
+function clearStatus() {
+  statusEl.replaceChildren();
+}
+
+function showStatusText(text: string, dismissible = true) {
+  const span = document.createElement('span');
+  span.textContent = text;
+  if (!dismissible) {
+    statusEl.replaceChildren(span);
+    return;
+  }
+  const dismiss = document.createElement('button');
+  dismiss.type = 'button';
+  dismiss.className = 'status-dismiss';
+  dismiss.textContent = '×';
+  dismiss.ariaLabel = translate('close');
+  dismiss.onclick = clearStatus;
+  statusEl.replaceChildren(span, dismiss);
+}
+
+function showSaved(result: SavedExport) {
+  const link = document.createElement('button');
+  link.type = 'button';
+  link.textContent = result.path;
+  link.onclick = () => { void appRpc('REVEAL', { exportId: result.exportId }).catch(report); };
+  const dismiss = document.createElement('button');
+  dismiss.type = 'button';
+  dismiss.className = 'status-dismiss';
+  dismiss.textContent = '×';
+  dismiss.ariaLabel = translate('close');
+  dismiss.onclick = clearStatus;
+  statusEl.replaceChildren(link, dismiss);
+}
+
+function report(error: unknown) {
+  showStatusText(error instanceof Error ? error.message : String(error), true);
+}
+
+function applyHostContext(ctx: McpUiHostContext | undefined) {
+  if (!ctx) return;
+  if (ctx.theme) applyDocumentTheme(ctx.theme);
+  if (ctx.styles?.variables) {
+    applyHostStyleVariables(ctx.styles.variables);
+    const primaryText = ctx.styles.variables['--color-text-primary'];
+    if (typeof primaryText === 'string') {
+      document.documentElement.style.setProperty('--color-text-primary-host', primaryText);
+    }
+  }
+}
+
+function isRelativeUrl(src: string) {
+  return Boolean(src) && !/^(?:https?:|data:|blob:|mailto:|#)/i.test(src);
+}
+
+async function resolveRelativeImages(expectedDocId: string) {
+  const container = document.getElementById('markdown-content');
+  if (!container) return;
+  if (!expectedDocId) {
+    const unresolved = Array.from(container.querySelectorAll<HTMLImageElement>('img')).filter(img =>
+      isRelativeUrl((img.getAttribute('src') || '').trim()),
+    );
+    if (unresolved.length > 0) {
+      showStatusText(
+        `Relative images (${unresolved.length}) cannot be loaded in opaque file view. Ask the agent to run docu_preview for full local asset support.`,
+        true,
+      );
+    }
+    return;
+  }
+  const imgs = Array.from(container.querySelectorAll<HTMLImageElement>('img[src*="#docu-rel="]'));
+  await Promise.all(imgs.map(async img => {
+    const parsed = parseDocuRel(img.getAttribute('src') || '');
+    if (!parsed) return;
+    try {
+      const b64 = await appRpc<string>('READ_LOCAL_FILE', { path: parsed.rel, binary: true }, expectedDocId);
+      if (activeDoc?.id !== expectedDocId) return;
+      const ext = parsed.rel.split('.').pop()?.toLowerCase() || '';
+      const mime = IMAGE_MIME[ext] || 'application/octet-stream';
+      img.src = `data:${mime};base64,${b64}${parsed.hash}`;
+    } catch {
+      // Missing/outside image remains broken without failing document render.
+    }
+  }));
+}
+
+const platform = {
+  platform: 'antigravity' as const,
+  storage,
+  cache,
+  resource,
+  settings: new McpSettings({ storage }),
+  document: new McpDocumentService(),
+  renderer: new RendererService({
+    cache,
+    createHost: () => new McpRenderHost(),
+  }),
+  i18n: { getUILanguage: () => navigator.language, translate: () => '' },
+  fileState: {
+    async get(key: string) { return positions.get(key) || {}; },
+    set(key: string, value: FileState) { positions.set(key, { ...positions.get(key), ...value }); },
+    async clear(key: string) { positions.delete(key); },
+  },
+  file: {
+    async download(blob: Blob | string, filename: string) {
+      const data = typeof blob === 'string' ? blob : await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result).split(',')[1]);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(blob);
+      });
+      showSaved(await appRpc<SavedExport>('SAVE_EXPORT', {
+        format: filename.split('.').pop(),
+        filename: activeFilename || filename,
+        data,
+      }));
+    },
+  },
+  message: {
+    async send(msg) { return appRpc(String(msg.type), (msg.payload || {}) as Record<string, unknown>); },
+    addListener() {},
+  },
+} satisfies PlatformAPI;
+
+function updateLabels() {
+  for (const item of document.querySelectorAll<HTMLElement>('[data-i18n]')) {
+    item.textContent = translate(item.dataset.i18n!);
+  }
+  for (const item of document.querySelectorAll<HTMLElement>('[data-i18n-attr]')) {
+    for (const pair of (item.dataset.i18nAttr || '').split(',')) {
+      const idx = pair.indexOf(':');
+      if (idx > 0) item.setAttribute(pair.slice(0, idx).trim(), translate(pair.slice(idx + 1).trim()));
+    }
+  }
+  switcher?.updateLabels();
+}
+
+function enqueue(action: () => Promise<void>) {
+  queue = queue.then(action).catch(report);
+  return queue;
+}
+
+function updateButtons() {
+  const hasDoc = Boolean(activeDoc || activeFilename);
+  element<HTMLButtonElement>('export').disabled = !hasDoc;
+  element<HTMLButtonElement>('source').disabled = !activeDoc;
+  element<HTMLButtonElement>('cite').disabled = !hasDoc;
+  element<HTMLButtonElement>('ask').disabled = !hasDoc;
+}
+
+function decodeBase64Utf8(base64: string) {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return new TextDecoder('utf-8').decode(bytes);
+}
+
+async function loadOpaqueFile(file: { name?: string; resourceUri?: string }) {
+  const uri = file?.resourceUri;
+  if (!uri) return;
+  const revision = ++fileRevision;
+  let read = fileReads.get(uri);
+  if (!read) {
+    read = app.readServerResource({ uri }).then(res => {
+      const item = res?.contents?.[0];
+      if (!item) return '';
+      if ('text' in item && typeof item.text === 'string') return item.text;
+      if ('blob' in item && typeof item.blob === 'string') return decodeBase64Utf8(item.blob);
+      return '';
+    }).finally(() => fileReads.delete(uri));
+    fileReads.set(uri, read);
+  }
+  try {
+    const content = await read;
+    if (fileRevision !== revision) return;
+    const name = file.name || 'document.md';
+    if (!initialized) pendingInitPayload = { mode: 'file', name, resourceUri: uri, content };
+    else enqueue(() => renderOpaqueFile(name, uri, content));
+  } catch (error) {
+    if (fileRevision !== revision) return;
+    report(error);
+  }
+}
+
+async function openAuxDoc(doc: SwitcherDocument, open: boolean) {
+  const docId = doc.id;
+  const data = await appRpc<{ id: string; rev: string; content: string }>('READ_DOC', { open }, docId);
+  activeDoc = doc;
+  activeFilename = doc.name;
+  activeContent = data.content;
+  activeRev = data.rev;
+  switcher?.setActive(docId);
+  updateButtons();
+  const args = { content: data.content, documentKey: docId, filename: activeFilename, documentBaseUri: '.' };
+  if (open) await panelActions.open(args);
+  else await panelActions.update(args);
+}
+
+async function refreshAuxList(preferDocId?: string, preferDocUri?: string, themeId?: string) {
+  let res = await appRpc<{ docs: SwitcherDocument[]; workspaces?: string[]; watchDirs: string[] }>('LIST_DOCS', {}, '');
+  docs = res?.docs || [];
+  workspaces = res?.workspaces || [];
+  watchDirs = res?.watchDirs || [];
+
+  let target = (preferDocId ? docs.find(d => d.id === preferDocId) : undefined)
+    || (preferDocUri ? docs.find(d => d.uri === preferDocUri) : undefined);
+
+  // Cold-start / trajectory replay fallback: re-register the original document URI if its ephemeral ID rotated.
+  if (!target && preferDocUri) {
+    try {
+      const reopened = await appRpc<SwitcherDocument>('OPEN_PATH', { path: preferDocUri }, '');
+      res = await appRpc<{ docs: SwitcherDocument[]; workspaces?: string[]; watchDirs: string[] }>('LIST_DOCS', {}, '');
+      docs = res?.docs || [];
+      workspaces = res?.workspaces || [];
+      watchDirs = res?.watchDirs || [];
+      target = docs.find(d => d.id === reopened.id) || reopened;
+    } catch {
+      // File may have been moved or deleted since the historical conversation.
+    }
+  }
+
+  target = target || docs.find(d => d.id === activeDoc?.id) || docs[0];
+  switcher?.setState(docs, target?.id || '', watchDirs, workspaces);
+  if (target) {
+    if (target.id !== activeDoc?.id || preferDocId || preferDocUri) {
+      clearStatus();
+      await openAuxDoc(target, true);
+    }
+    // Apply per-preview theme without overwriting the user's saved default theme.
+    if (themeId) await panelActions.theme(themeId, false);
+  } else {
+    activeDoc = null;
+    activeFilename = '';
+    activeContent = '';
+    activeRev = '';
+    updateButtons();
+    showStatusText(translate('no_file_opened'), false);
+  }
+}
+
+async function renderOpaqueFile(name: string, resourceUri: string, content: string) {
+  activeDoc = null;
+  activeFilename = name || 'document.md';
+  activeContent = content;
+  activeRev = '';
+  element('file-title').textContent = activeFilename;
+  element('file-title').title = activeFilename;
+  clearStatus();
+  updateButtons();
+  await panelActions.open({ content, documentKey: resourceUri || activeFilename, filename: activeFilename });
+}
+
+function handlePdfExportAsync() {
+  if (pdfInFlight) return;
+  const targetDocId = activeDoc?.id || '';
+  const targetFilename = activeFilename || 'document.md';
+  const targetContent = activeContent;
+  pdfInFlight = true;
+  showStatusText(`${translate('export_menu_print_pdf')}…`, false);
+  const payload = targetDocId ? {} : { filename: targetFilename, content: targetContent };
+  void appRpc<SavedExport>('EXPORT_PDF', payload, targetDocId)
+    .then(showSaved)
+    .catch(report)
+    .finally(() => { pdfInFlight = false; });
+}
+
+function activeDocumentReference(): string {
+  const doc = activeDoc;
+  const heading = panelActions.getActiveHeading();
+  const locationLabel = doc?.uri || activeFilename || 'current document';
+  return heading?.text ? `${locationLabel} (§ ${heading.text})` : locationLabel;
+}
+
+function setupZoomControls() {
+  let currentZoom = 100;
+  const resetBtn = element<HTMLButtonElement>('zoom-reset');
+  const applyZoom = (next: number) => {
+    currentZoom = Math.min(180, Math.max(70, next));
+    panelActions.zoom(currentZoom);
+    resetBtn.textContent = `${currentZoom}%`;
+  };
+  element('zoom-out').onclick = () => applyZoom(currentZoom - 10);
+  element('zoom-in').onclick = () => applyZoom(currentZoom + 10);
+  resetBtn.onclick = () => applyZoom(100);
+}
+
+// Attach live handlers to the bootstrap bridge and replay any buffered notifications.
+bootstrap.attachHandlers({
+  onHostContextChanged: ctx => applyHostContext(ctx),
+  onToolInput: params => {
+    const file = (params?.arguments as { file?: { name?: string; resourceUri?: string } } | undefined)?.file;
+    if (MODE === 'file' && file?.resourceUri) {
+      inputsAwaitingResult.add(file.resourceUri);
+      void loadOpaqueFile(file);
+    }
+  },
+  onToolResult: result => {
+    const sc = result?.structuredContent as {
+      mode?: string;
+      doc?: { id: string; name: string; uri: string } | null;
+      file?: { name?: string; resourceUri?: string } | null;
+      theme?: string;
+    } | undefined;
+    if (!sc) return;
+    if (MODE === 'file' && sc.file?.resourceUri) {
+      if (!inputsAwaitingResult.delete(sc.file.resourceUri)) {
+        void loadOpaqueFile(sc.file);
+      }
+      return;
+    }
+    if (MODE === 'aux_pane') {
+      const contextId = result._meta?.['docu-md/contextId'];
+      const nextContext = typeof contextId === 'string' ? contextId : '';
+      const nextDocId = sc.doc?.id;
+      const nextDocUri = sc.doc?.uri;
+      if (!initialized) {
+        viewContextId = nextContext;
+        pendingInitPayload = { mode: 'aux_pane', docId: nextDocId, docUri: nextDocUri, theme: sc.theme };
+      } else {
+        enqueue(async () => {
+          viewContextId = nextContext;
+          await refreshAuxList(nextDocId, nextDocUri, sc.theme);
+        });
+      }
+    }
+  },
+  onToolCancelled: params => {
+    if (params?.reason) showStatusText(params.reason, true);
+  },
+});
+
+async function start() {
+  applyHostContext(app.getHostContext());
+  const caps = app.getHostCapabilities();
+  const canConverse = Boolean(caps?.message || caps?.updateModelContext);
+
+  const settings = await platform.settings.getAll();
+  window.VSCODE_CONFIG = { ...settings, locale: settings.preferredLocale };
+  window.VSCODE_WEBVIEW_BASE_URI = '';
+  window.VSCODE_NONCE = '';
+
+  await initializePanel(platform, {
+    sendRequest: (type, payload) => appRpc(type, (payload || {}) as Record<string, unknown>),
+    addListener: () => () => {},
+    async postMessage(type, payload) {
+      const p = payload as {
+        key: SettingKey | 'locale';
+        value: never;
+        success: boolean;
+        error: string;
+        path: string;
+        fragment?: string;
+        completed?: number;
+        total?: number;
+        phase?: string;
+        format?: string;
+      };
+      if (type === 'OPEN_URL') {
+        const url = new URL((payload as { url: string }).url, 'https://docu.md');
+        if (['http:', 'https:'].includes(url.protocol)) {
+          if (caps?.openLinks) {
+            void app.openLink({ url: url.href }).catch(report);
+          } else {
+            window.open(url.href, '_blank', 'noopener,noreferrer');
+          }
+        }
+      } else if (type === 'SAVE_SETTING') {
+        const key = p.key === 'locale' ? 'preferredLocale' : p.key;
+        if (key in DEFAULT_SETTINGS) await platform.settings.set(key, p.value).then(updateLabels).catch(report);
+      } else if (type === 'EXPORT_PROGRESS' && p.total && (p.completed ?? 0) < p.total && p.phase !== 'complete') {
+        const fmt = (p.format || '').toUpperCase();
+        showStatusText(`${fmt} ${p.completed ?? 0}/${p.total}…`, false);
+      } else if (type.endsWith('_RESULT') && !p.success) {
+        report(p.error);
+      } else if (type === 'OPEN_RELATIVE_FILE' && activeDoc) {
+        enqueue(async () => {
+          const doc = await appRpc<SwitcherDocument>('OPEN_RELATIVE', { path: relativeFilePath(p.path) });
+          await refreshAuxList(doc.id, doc.uri);
+          if (p.fragment) document.getElementById(p.fragment)?.scrollIntoView();
+        });
+      }
+    },
+  }, {
+    init: () => platform.cache.init(),
+    afterDocumentRender: () => resolveRelativeImages(activeDoc?.id || ''),
+    onDownload: file => {
+      void appRpc<SavedExport>('DOWNLOAD_FILE', file as unknown as Record<string, unknown>).then(showSaved).catch(report);
+    },
+  });
+
+  if (MODE === 'aux_pane') {
+    element('drawer-toggle').hidden = false;
+    element('doc-switcher-btn').hidden = false;
+    element('open').hidden = false;
+    element('folder').hidden = false;
+    // Global views have no side pane (and no conversation capabilities), so hide source toggle there.
+    element('source').hidden = !canConverse;
+
+    const form = element<HTMLFormElement>('path-form');
+    const input = element<HTMLInputElement>('path');
+    const openPathForm = (mode: 'file' | 'folder') => {
+      pathFormMode = mode;
+      form.hidden = false;
+      const label = translate(mode === 'file' ? 'open_file' : 'local_file_access_pick');
+      input.ariaLabel = label;
+      input.placeholder = mode === 'file' ? '~/path/to/document.md' : '~/path/to/folder';
+      element('submit-path').textContent = label;
+      input.focus();
+    };
+    const closeForm = () => { form.hidden = true; input.value = ''; };
+
+    switcher = new DocSwitcher({
+      trigger: element<HTMLButtonElement>('doc-switcher-btn'),
+      popover: element('doc-popover'),
+      filter: element<HTMLInputElement>('doc-filter'),
+      list: element('doc-list'),
+      drawer: element('doc-drawer'),
+      drawerFilter: element<HTMLInputElement>('drawer-filter'),
+      drawerList: element('drawer-list'),
+      drawerToggle: element<HTMLButtonElement>('drawer-toggle'),
+      translate,
+      onOpen: () => enqueue(() => refreshAuxList()),
+      onSelect: id => enqueue(() => refreshAuxList(id)),
+      onOpenDirectPath: path => enqueue(async () => {
+        const doc = await appRpc<SwitcherDocument>('OPEN_PATH', { path }, '');
+        await refreshAuxList(doc.id, doc.uri);
+      }),
+      onAddFolder: () => openPathForm('folder'),
+      onRemoveWatchDir: dir => enqueue(async () => {
+        await appRpc('REMOVE_WATCH_DIR', { path: dir }, '');
+        await refreshAuxList();
+      }),
+      onRemoveWorkspace: dir => enqueue(async () => {
+        await appRpc('REMOVE_WORKSPACE', { path: dir }, '');
+        await refreshAuxList();
+      }),
+    });
+
+    // Open side drawer automatically on wide desktop viewports (e.g. Global view or wide aux pane).
+    if (window.innerWidth >= 960) {
+      switcher.setDrawerOpen(true);
+    }
+
+    element('open').onclick = () => openPathForm('file');
+    element('folder').onclick = () => openPathForm('folder');
+    element('drawer-add-folder').onclick = () => openPathForm('folder');
+    element('cancel-path').onclick = closeForm;
+    input.addEventListener('keydown', event => { if (event.key === 'Escape') { event.preventDefault(); closeForm(); } });
+    form.onsubmit = event => {
+      event.preventDefault();
+      const targetPath = input.value.trim();
+      if (!targetPath) return;
+      enqueue(async () => {
+        if (pathFormMode === 'folder') {
+          await appRpc('ADD_WATCH_DIR', { path: targetPath }, '');
+          await refreshAuxList();
+        } else {
+          const doc = await appRpc<SwitcherDocument>('OPEN_PATH', { path: targetPath }, '');
+          await refreshAuxList(doc.id, doc.uri);
+        }
+        closeForm();
+      });
+    };
+
+    element('source').onclick = () => {
+      const doc = activeDoc;
+      if (!doc) return;
+      void app.request(
+        { method: 'com.google.antigravity/toggle-aux-pane', params: { tabType: 'fileView', uri: doc.uri } },
+        passthroughToggleSchema,
+      ).then(res => {
+        if (res?.isError) showStatusText('Source file view is unavailable on this surface.', true);
+      }).catch(() => {
+        showStatusText('Source file view is unavailable on this host.', true);
+      });
+    };
+
+    // Lightweight live-reload polling while aux_pane is visible.
+    let polling = false;
+    setInterval(() => {
+      if (polling || document.hidden || !activeDoc) return;
+      polling = true;
+      const doc = activeDoc;
+      void appRpc<{ rev: string | null }>('CHECK_REV', {}, doc.id).then(({ rev }) => {
+        if (doc !== activeDoc || rev === activeRev) return;
+        return enqueue(async () => {
+          if (doc !== activeDoc) return;
+          if (rev === null) await refreshAuxList(undefined, doc.uri);
+          else if (rev) await openAuxDoc(doc, false);
+        });
+      }).catch(() => { /* Retry transport failures at the next visible poll. */ })
+        .finally(() => { polling = false; });
+    }, 1500);
+  } else {
+    element('file-title').hidden = false;
+  }
+
+  // AI collaboration actions gated on hostCapabilities (hidden in global views).
+  if (caps?.updateModelContext) {
+    const citeBtn = element<HTMLButtonElement>('cite');
+    citeBtn.hidden = false;
+    citeBtn.onclick = () => {
+      const ref = activeDocumentReference();
+      void app.updateModelContext({
+        content: [{ type: 'text', text: `User is reviewing ${ref} in docu.md.` }],
+      }).then(() => {
+        showStatusText(`Attached to next message: ${ref}`, true);
+      }).catch(report);
+    };
+  }
+
+  if (caps?.message) {
+    const askBtn = element<HTMLButtonElement>('ask');
+    const askForm = element<HTMLFormElement>('ask-form');
+    const askInput = element<HTMLInputElement>('ask-input');
+    const submit = element<HTMLButtonElement>('ask-submit');
+    askBtn.hidden = false;
+    const closeAsk = () => { askForm.hidden = true; askInput.value = ''; };
+    askBtn.onclick = () => {
+      askForm.hidden = false;
+      askInput.placeholder = `Ask Agent about ${activeDocumentReference()}…`;
+      askInput.focus();
+    };
+    element('ask-cancel').onclick = closeAsk;
+    askInput.addEventListener('keydown', event => { if (event.key === 'Escape') { event.preventDefault(); closeAsk(); } });
+    askForm.onsubmit = event => {
+      event.preventDefault();
+      const prompt = askInput.value.trim();
+      if (!prompt || submit.disabled) return;
+      const ref = activeDocumentReference();
+      submit.disabled = true;
+      void app.sendMessage({
+        role: 'user',
+        content: [{ type: 'text', text: `[docu.md: ${ref}]\n${prompt}` }],
+      }).then(result => {
+        if (result.isError) throw new Error('The host declined the message.');
+        if (askInput.value.trim() === prompt) closeAsk();
+        showStatusText('Sent to Agent conversation.', true);
+      }).catch(report).finally(() => { submit.disabled = false; });
+    };
+  }
+
+  setupZoomControls();
+  element('toc').onclick = () => panelActions.toc();
+  element('search').onclick = panelActions.search;
+  element('settings').onclick = panelActions.settings;
+  const menu = createExportMenu({
+    translate,
+    onExportDocx: () => enqueue(panelActions.docx),
+    onExportHtml: () => enqueue(panelActions.html),
+    onExportEpub: () => enqueue(panelActions.epub),
+    onPrint: handlePdfExportAsync,
+  });
+  element('export').onclick = () => menu.showAtAnchor(element('export'));
+
+  updateLabels();
+  updateButtons();
+  element('context').hidden = false;
+  initialized = true;
+
+  if (pendingInitPayload?.mode === 'file') {
+    const p = pendingInitPayload;
+    pendingInitPayload = null;
+    enqueue(() => renderOpaqueFile(p.name, p.resourceUri, p.content));
+  } else if (pendingInitPayload?.mode === 'aux_pane') {
+    const p = pendingInitPayload;
+    pendingInitPayload = null;
+    enqueue(() => refreshAuxList(p.docId, p.docUri, p.theme));
+  } else if (MODE === 'aux_pane') {
+    enqueue(() => refreshAuxList());
+  }
+}
+
+void start().catch(report);

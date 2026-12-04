@@ -1,7 +1,7 @@
 import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { homedir } from 'node:os';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 
 function stateDirectory() {
   const env = process.env;
@@ -21,7 +21,7 @@ function stateDirectory() {
 }
 
 export const stateDir = stateDirectory();
-type StateName = 'settings' | 'watchDirs' | 'pinned-target';
+type StateName = 'settings' | 'watchDirs' | 'workspaces' | 'contexts';
 export function readState<T>(name: StateName, fallback: T): T {
   try { return JSON.parse(readFileSync(path.join(stateDir, name + '.json'), 'utf8')); }
   catch (error) {
@@ -39,4 +39,23 @@ export function writeState(name: StateName, value: unknown) {
     writeFileSync(temp, JSON.stringify(value), { mode: 0o600, flag: 'wx' });
     renameSync(temp, path.join(stateDir, name + '.json'));
   } finally { rmSync(temp, { force: true }); }
+}
+export function readOrCreateSecret(name: string): Buffer {
+  const secretPath = path.join(stateDir, name);
+  try {
+    writeFileSync(secretPath, randomBytes(32).toString('hex'), { mode: 0o600, flag: 'wx' });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+  }
+  try {
+    const raw = readFileSync(secretPath, 'utf8').trim();
+    if (/^[a-f0-9]{64}$/i.test(raw)) return Buffer.from(raw, 'hex');
+  } catch { /* fall through to recreate */ }
+  const fresh = randomBytes(32);
+  const temp = path.join(stateDir, randomUUID() + '.tmp');
+  try {
+    writeFileSync(temp, fresh.toString('hex'), { mode: 0o600, flag: 'wx' });
+    renameSync(temp, secretPath);
+  } finally { rmSync(temp, { force: true }); }
+  return fresh;
 }
