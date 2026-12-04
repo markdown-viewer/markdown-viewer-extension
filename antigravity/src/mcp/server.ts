@@ -12,7 +12,7 @@ import { reveal } from '../shared/reveal-file';
 import { exportHeadless, themeFor, themes } from '../shared/cli-runner';
 import {
   addWatchDir, cacheOperation, exportFromContent, exportFromSource,
-  readConfinedLocalFile, removeWatchDir, revealExport, saveViewerSetting,
+  readConfinedLocalFile, readLocalImageChunk, removeWatchDir, revealExport, saveViewerSetting,
   storageGet, storageRemove, storageSet,
 } from '../shared/viewer-ops';
 import { documentRevision, lookup, register, snapshot } from '../shared/doc-registry';
@@ -266,6 +266,9 @@ async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext):
       break;
     case 'CACHE_OPERATION':
       data = cacheOperation(p);
+      break;
+    case 'READ_LOCAL_IMAGE_CHUNK':
+      data = await readLocalImageChunk(lookup(id), p);
       break;
     case 'READ_LOCAL_FILE': {
       if (!id) throw new InputError('No backing file path for relative resource', 400);

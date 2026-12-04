@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, open, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { absolute, assetExtensions, checkFormat, confinedAsset, InputError } from './path-guard';
@@ -107,6 +107,33 @@ export function removeWatchDir(pathInput: unknown) {
 export function readConfinedLocalFile(sourceFile: string, relPath: unknown, binary?: unknown) {
   const file = confinedAsset(dirname(sourceFile), String(relPath), boundaryRoots());
   return readFileSync(file, binary ? 'base64' : 'utf8');
+}
+
+// All non-final pieces contain complete Base64 triples and can be joined directly.
+const IMAGE_CHUNK_BYTES = 360 * 1024;
+
+export async function readLocalImageChunk(source: string, p: Params) {
+  const offset = p.offset ?? 0;
+  if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) {
+    throw new InputError('Invalid image offset');
+  }
+  const file = await open(confinedAsset(dirname(source), String(p.path), boundaryRoots()), 'r');
+  try {
+    const stat = await file.stat({ bigint: true });
+    const revision = [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+    if (offset > stat.size || (offset && p.revision !== revision)) throw new InputError('Image changed while loading');
+    const size = Number(stat.size);
+    const buffer = Buffer.allocUnsafe(Math.min(IMAGE_CHUNK_BYTES, size - offset));
+    let received = 0;
+    while (received < buffer.length) {
+      const { bytesRead } = await file.read(buffer, received, buffer.length - received, offset + received);
+      if (!bytesRead) throw new InputError('Image changed while loading');
+      received += bytesRead;
+    }
+    const after = await file.stat({ bigint: true });
+    if (stat.ctimeNs !== after.ctimeNs || stat.size !== after.size) throw new InputError('Image changed while loading');
+    return { data: buffer.toString('base64'), nextOffset: offset + received, size, revision };
+  } finally { await file.close(); }
 }
 
 function recordExport(target: string) {

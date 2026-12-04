@@ -342,12 +342,25 @@ test('Single-file MCP App renders diagrams, relative assets, Artifacts, drawer, 
   await fs.mkdir(extraFolder, { recursive: true });
 
   await fs.copyFile('demo/icon48.png', path.join(repo, 'docs', 'assets', 'pic.png'));
+  // A valid 24-bit BMP whose single Base64 response would exceed 2 MiB.
+  const bmp = Buffer.alloc(54 + 1024 * 512 * 3);
+  for (let i = 54; i < bmp.length; i++) bmp[i] = i % 251;
+  bmp.write('BM');
+  bmp.writeUInt32LE(bmp.length, 2);
+  bmp.writeUInt32LE(54, 10);
+  bmp.writeUInt32LE(40, 14);
+  bmp.writeInt32LE(1024, 18);
+  bmp.writeInt32LE(512, 22);
+  bmp.writeUInt16LE(1, 26);
+  bmp.writeUInt16LE(24, 28);
+  await fs.writeFile(path.join(repo, 'docs', 'assets', 'large.bmp'), bmp);
   const reportFile = path.join(repo, 'docs', 'guides', 'Report.md');
   const pictures = Array.from({ length: 6 }, (_, i) => `![Pic${i}](../assets/pic.png)`).join('\n\n');
   await fs.writeFile(reportFile, [
     '# MCP App Report',
     '## Architecture',
     pictures,
+    '![Large](../assets/large.bmp)',
     '$a^2 + b^2 = c^2$',
     '```mermaid\ngraph LR\n  Phone-->Mac\n```',
   ].join('\n\n'));
@@ -464,6 +477,12 @@ test('Single-file MCP App renders diagrams, relative assets, Artifacts, drawer, 
     const pictures = [...document.querySelectorAll('img[alt^=Pic]')];
     return pictures.length === 6 && pictures.every(img => img.naturalWidth === 48 && img.naturalHeight === 48);
   }`, 15000);
+  await waitFor(appFrame, `() => {
+    const image = document.querySelector('img[alt="Large"]');
+    return image?.naturalWidth === 1024 && image.naturalHeight === 512;
+  }`, 15000);
+  const largeSrc = await frame.locator('img[alt="Large"]').getAttribute('src');
+  assert.ok(Buffer.from(largeSrc!.split(',')[1], 'base64').equals(bmp), 'all image chunks reassemble in order');
   assert.ok(peakCalls <= 4, `peak simultaneous tools/call was ${peakCalls}`);
   assert.ok(maxRpcResponseBytes < MOBILE_PROXY_LIMIT, `max RPC response was ${maxRpcResponseBytes} bytes`);
 

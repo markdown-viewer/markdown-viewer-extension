@@ -166,6 +166,22 @@ function parseDocuRel(url: string): { rel: string; hash: string } | null {
   catch { return { rel: encodedRel, hash }; }
 }
 
+async function readLocalImage(path: string, docId: string) {
+  const parts: string[] = [];
+  let offset = 0;
+  let revision: string | undefined;
+  for (;;) {
+    const chunk = await appRpc<{ data: string; nextOffset: number; size: number; revision: string }>(
+      'READ_LOCAL_IMAGE_CHUNK', { path, offset, revision }, docId,
+    );
+    parts.push(chunk.data);
+    if (chunk.nextOffset === chunk.size) return parts.join('');
+    if (chunk.nextOffset <= offset) throw new Error('Invalid image chunk');
+    offset = chunk.nextOffset;
+    revision = chunk.revision;
+  }
+}
+
 class McpDocumentService extends BaseDocumentService {
   protected override _needsUriRewrite = true;
   relativeResourceUrl(path: string) {
@@ -176,13 +192,13 @@ class McpDocumentService extends BaseDocumentService {
     return `${BLANK_IMG}#docu-rel=${encodeURIComponent(rel)}${hash}`;
   }
   readRelativeFile(path: string, options?: ReadFileOptions) {
-    if (!activeDoc) return Promise.reject(new Error('No backing file path for relative resource'));
-    return appRpc<string>('READ_LOCAL_FILE', { path: relativeFilePath(path), binary: options?.binary });
+    return this.readFile(path, options);
   }
   readFile(path: string, options?: ReadFileOptions) {
-    const parsed = parseDocuRel(path);
-    if (parsed) return this.readRelativeFile(parsed.rel, options);
-    return this.readRelativeFile(path, options);
+    if (!activeDoc) return Promise.reject(new Error('No backing file path for relative resource'));
+    const rel = parseDocuRel(path)?.rel ?? relativeFilePath(path);
+    if (options?.binary) return readLocalImage(rel, activeDoc.id);
+    return appRpc<string>('READ_LOCAL_FILE', { path: rel });
   }
 }
 
@@ -262,13 +278,15 @@ async function resolveRelativeImages(expectedDocId: string) {
     const parsed = parseDocuRel(img.getAttribute('src') || '');
     if (!parsed) return;
     try {
-      const b64 = await appRpc<string>('READ_LOCAL_FILE', { path: parsed.rel, binary: true }, expectedDocId);
+      const b64 = await readLocalImage(parsed.rel, expectedDocId);
       if (activeDoc?.id !== expectedDocId) return;
       const ext = parsed.rel.split('.').pop()?.toLowerCase() || '';
       const mime = IMAGE_MIME[ext] || 'application/octet-stream';
       img.src = `data:${mime};base64,${b64}${parsed.hash}`;
-    } catch {
-      // Missing/outside image remains broken without failing document render.
+    } catch (error) {
+      if (activeDoc?.id !== expectedDocId) return;
+      img.removeAttribute('src');
+      report(error);
     }
   }));
 }
