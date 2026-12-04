@@ -179,6 +179,9 @@ test('artifact discovery follows the requesting conversation or the originating 
     });
     return (reply.result as { structuredContent: { data: { docs: Array<{ name: string }> } } }).structuredContent.data.docs.map(doc => doc.name);
   };
+  // Pre-MCP installations stored artifacts in the shared history.
+  const legacyHistory = path.join(root, 'state', 'mru', 'a'.repeat(64));
+  await fs.writeFile(legacyHistory, brainArtifact);
   // Original session still sees its own artifact after restart.
   assert.deepEqual(await listAfterRestart(contextId), ['first.md']);
   // Opening an artifact with an empty/stale context must not leak it into global MRU.
@@ -198,6 +201,15 @@ test('artifact discovery follows the requesting conversation or the originating 
     arguments: { type: 'OPEN_PATH', payload: { path: regularDoc } },
   });
   assert.deepEqual(await listAfterRestart(), ['regular.md']);
+  await restarted.send('tools/call', {
+    name: 'docu_preview', arguments: { workspace_root: root },
+  });
+  await restarted.send('tools/call', {
+    name: 'docu_app_rpc', arguments: { type: 'ADD_WATCH_DIR', payload: { path: b } },
+  });
+  // Only shared and owned files remain when workspace, watched roots and MRU overlap.
+  assert.deepEqual(await listAfterRestart(), ['regular.md']);
+  assert.deepEqual((await listAfterRestart(contextId)).sort(), ['first.md', 'regular.md']);
 });
 
 test('packaging, tool negotiation, security confinement, and headless exports', { timeout: 120000 }, async t => {

@@ -5,7 +5,7 @@ import { statSync } from 'node:fs';
 import { ALL_SUPPORTED_EXTENSIONS } from '../../../src/types/formats';
 import { absolute, confined, documentPath, exportFormats, checkFormat, InputError } from '../shared/path-guard';
 import {
-  boundaryRoots, discover, isArtifactPath, remember, rememberWorkspaceForFile, removeWorkspace,
+  boundaryRoots, discover, isArtifactPath, recordArtifactDirectory, remember, rememberWorkspaceForFile, removeWorkspace,
 } from '../shared/context-discovery';
 import { readOrCreateSecret, readState, writeState } from '../shared/state-store';
 import { reveal } from '../shared/reveal-file';
@@ -132,6 +132,7 @@ function hydrateContexts() {
       && typeof entry.conversation === 'string'
       && Array.isArray(entry.artifactDirs)
     ) {
+      for (const dir of entry.artifactDirs) if (typeof dir === 'string') recordArtifactDirectory(dir);
       contexts.set(entry.contextId, {
         contextId: entry.contextId,
         conversation: entry.conversation,
@@ -170,6 +171,7 @@ function sessionContext(meta: RequestMeta, viewContextId?: unknown): SessionCont
   if (previous && (!explicitDir || previous.artifactDirs[0] === explicitDir)) return previous;
   const context = { contextId, conversation, artifactDirs: explicitDir ? [explicitDir] : [] };
   contexts.set(contextId, context);
+  if (explicitDir) recordArtifactDirectory(explicitDir);
   persistContext(context);
   return context;
 }

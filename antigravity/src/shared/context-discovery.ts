@@ -35,36 +35,49 @@ function recent() {
   }).sort((a, b) => b.at - a.at);
 }
 
-function isGeminiBrainPath(file: string): boolean {
-  const geminiRoot = join(homedir(), '.gemini');
-  let resolvedRoot: string;
-  try { resolvedRoot = absolute(geminiRoot); } catch { return false; }
-  let resolvedFile: string;
-  try { resolvedFile = absolute(file); } catch { return false; }
-  if (!isWithinRoot(resolvedRoot, resolvedFile)) return false;
-  const parts = toPosix(relative(resolvedRoot, resolvedFile)).split('/').filter(Boolean);
-  return parts.length >= 3 && parts[1] === 'brain';
+// Context handles can expire or rotate. Keep the classification of their directories
+// independently so subsequent workspace scans cannot reclassify them as shared files.
+const artifactHistory = join(stateDir, 'artifact-roots');
+
+export function recordArtifactDirectory(dir: string) {
+  if (!dir) return;
+  mkdirSync(artifactHistory, { recursive: true, mode: 0o700 });
+  const key = createHash('sha256').update(dir).digest('hex');
+  const file = join(artifactHistory, key);
+  if (existsSync(file)) return;
+  const temp = join(artifactHistory, '.' + randomUUID());
+  try {
+    writeFileSync(temp, dir, { mode: 0o600 });
+    renameSync(temp, file);
+  } finally { rmSync(temp, { force: true }); }
 }
 
-function knownArtifactDirectories(): string[] {
-  const stored = readState<Array<{ artifactDirs?: unknown }>>('contexts', []);
-  if (!Array.isArray(stored)) return [];
-  const dirs: string[] = [];
-  for (const entry of stored) {
-    if (!entry || !Array.isArray(entry.artifactDirs)) continue;
-    for (const dir of entry.artifactDirs) {
-      if (typeof dir === 'string' && dir.trim()) dirs.push(dir);
-    }
+function canonicalDirectories(dirs: string[]) {
+  const roots = new Set<string>();
+  for (const dir of dirs) {
+    try { roots.add(absolute(dir)); } catch { /* directory no longer exists */ }
   }
-  return dirs;
+  return [...roots];
 }
 
-export function isArtifactPath(file: string, context: DiscoverOptions = {}): boolean {
-  if (isGeminiBrainPath(file)) return true;
-  for (const dir of [...artifactDirectories(context), ...knownArtifactDirectories()]) {
-    try { if (isWithinRoot(absolute(dir), file)) return true; } catch { /* stale artifact directory */ }
+function artifactVisibility(options: DiscoverOptions) {
+  const own = canonicalDirectories(artifactDirectories(options));
+  const recorded = existsSync(artifactHistory)
+    ? readdirSync(artifactHistory).filter(key => /^[a-f0-9]{64}$/.test(key))
+      .map(key => readFileSync(join(artifactHistory, key), 'utf8'))
+    : [];
+  const known = canonicalDirectories(recorded);
+  const [gemini] = canonicalDirectories([join(homedir(), '.gemini')]);
+  const contains = (root: string, file: string) => root === file || isWithinRoot(root, file);
+  function isArtifact(file: string) {
+    return (gemini && isWithinRoot(gemini, file) && toPosix(relative(gemini, file)).split('/')[1] === 'brain')
+      || known.some(root => contains(root, file)) || own.some(root => contains(root, file));
   }
-  return false;
+  return { isArtifact, visible: (file: string) => own.some(root => contains(root, file)) || !isArtifact(file) };
+}
+
+export function isArtifactPath(file: string, context: DiscoverOptions = {}) {
+  return Boolean(artifactVisibility(context).isArtifact(file));
 }
 
 export function remember(file: string, context: DiscoverOptions = {}) {
@@ -122,6 +135,7 @@ interface ScanBudget {
   maxFiles: number;
   filesFound: number;
   ignoreGenerated: boolean;
+  visible: (file: string) => boolean;
 }
 
 function shouldSkipDir(name: string, ignoreGenerated: boolean) {
@@ -131,7 +145,7 @@ function shouldSkipDir(name: string, ignoreGenerated: boolean) {
 }
 
 async function scan(dir: string, depth: number, root: string, budget: ScanBudget): Promise<Candidate[]> {
-  if (budget.filesFound >= budget.maxFiles) return [];
+  if (budget.filesFound >= budget.maxFiles || !budget.visible(dir)) return [];
   const files: Candidate[] = [];
   try {
     if (!(await lstat(dir)).isDirectory()) return files;
@@ -238,6 +252,7 @@ function artifactDirectories(options: DiscoverOptions) {
 }
 
 export async function discover(options: DiscoverOptions = {}) {
+  const { visible } = artifactVisibility(options);
   const rawArtifactDirs = artifactDirectories(options);
   const folders = readState<string[]>('watchDirs', []);
   const rawWorkspaces = options.workspaceRoots?.length ? options.workspaceRoots : listWorkspaces();
@@ -254,12 +269,12 @@ export async function discover(options: DiscoverOptions = {}) {
   };
 
   const artifactDirs = await canonicalRoots(rawArtifactDirs);
-  const workspaces = await canonicalRoots(rawWorkspaces);
-  const watchedDirs = await canonicalRoots(folders);
+  const workspaces = (await canonicalRoots(rawWorkspaces)).filter(visible);
+  const watchedDirs = (await canonicalRoots(folders)).filter(visible);
 
   async function scanRoots(roots: string[], depth: number, maxFiles: number, ignoreGenerated: boolean) {
     return (await Promise.all(roots.map(async root => {
-      const budget: ScanBudget = { maxFiles, filesFound: 0, ignoreGenerated };
+      const budget: ScanBudget = { maxFiles, filesFound: 0, ignoreGenerated, visible };
       return scan(root, depth, root, budget);
     }))).flat();
   }
@@ -272,7 +287,7 @@ export async function discover(options: DiscoverOptions = {}) {
   const validated = (file: string) => {
     try { return [documentPath(file)]; } catch { return []; }
   };
-  const recentFiles = recent().flatMap(x => validated(x.value).map(file => ({ file, at: x.at })));
+  const recentFiles = recent().flatMap(x => validated(x.value).filter(visible).map(file => ({ file, at: x.at })));
 
   const wsLabels = buildRootLabels(workspaces);
   const watchLabels = buildRootLabels(watchedDirs);
