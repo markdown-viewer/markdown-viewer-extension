@@ -2,43 +2,67 @@ import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
+import { pathToFileURL } from 'node:url';
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { documentRevision, register, snapshot } from '../../../antigravity/src/shared/doc-registry';
 import path from 'node:path';
 import os from 'node:os';
 import { createInterface } from 'node:readline';
-import { pathToFileURL } from 'node:url';
 import { evalJs, installPageDiagnostics, waitFor } from '../../helpers/page-driver';
+import { isWithinRoot } from '../../../src/utils/local-asset-path';
+import { routeDiagramAssets } from '../../../antigravity/src/mcp/diagram-worker';
 import { chromium } from 'playwright-core';
 
 const plugin = path.resolve('dist/antigravity');
-const viewer = path.join(plugin, 'sidecars/viewer/main.mjs');
 const mcp = path.join(plugin, 'mcp/server.mjs');
+const uiInit = {
+  protocolVersion: '2025-11-25',
+  capabilities: { extensions: { 'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] } } },
+};
 
-function mcpRequest(env: NodeJS.ProcessEnv, name: string, args: object, checkPing = false) {
-  const batch = [{ id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
-    { id: 2, method: 'tools/list' }, { id: 3, method: 'tools/call', params: { name, arguments: args } }];
-  if (checkPing) batch.push({ id: 4, method: 'ping' });
-  const input = batch.map(req => JSON.stringify({ ...req, jsonrpc: '2.0' })).join('\n') + '\n';
-  const replies = execFileSync(process.execPath, [mcp], { input, encoding: 'utf8', env, timeout: 90000 }).trim().split('\n').map(line => JSON.parse(line));
-  if (checkPing) assert.deepEqual(replies.map(msg => msg.id), [1, 2, 4, 3], 'ping replies before export completion');
-  return replies.sort((a,b) => a.id - b.id).map(msg => msg.result);
+function withHostCsp(html: string) {
+  const csp = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'";
+  return html.replace('<head>', `<head><meta http-equiv="Content-Security-Policy" content="${csp}">`);
 }
 
-async function startViewer(env: NodeJS.ProcessEnv, args: string[] = []) {
-  const server = spawn(process.execPath, [...args, viewer, '--standalone'], {
-    env, stdio: ['ignore', 'pipe', 'inherit'],
+function startMcpServer(t: TestContext, env: NodeJS.ProcessEnv) {
+  const child = spawn(process.execPath, [mcp], {
+    env,
+    stdio: ['pipe', 'pipe', 'inherit'],
   });
-  const stopped = once(server, 'exit');
-  const first = await createInterface({ input: server.stdout })[Symbol.asyncIterator]().next();
-  const origin = String(first.value);
-  assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
-  return { origin, async stop() { server.kill(); await stopped; } };
+  const rl = createInterface({ input: child.stdout });
+  const pending = new Map<number, (msg: Record<string, unknown>) => void>();
+  rl.on('line', line => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line) as Record<string, unknown>;
+    const resolve = pending.get(Number(msg.id));
+    if (resolve) {
+      pending.delete(Number(msg.id));
+      resolve(msg);
+    }
+  });
+  let seq = 1;
+  const send = (method: string, params?: unknown, timeoutMs = 90_000) => new Promise<Record<string, unknown>>((resolve, reject) => {
+    const id = seq++;
+    const timer = setTimeout(() => reject(new Error('MCP timeout: ' + method)), timeoutMs);
+    pending.set(id, msg => { clearTimeout(timer); resolve(msg); });
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, ...(params !== undefined ? { params } : {}) }) + '\n');
+  });
+  t.after(async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    child.stdin.end();
+    await Promise.race([once(child, 'exit'), new Promise(r => setTimeout(r, 5000))]).catch(() => {});
+    if (child.exitCode === null) child.kill('SIGKILL');
+  });
+  return { send, child };
 }
 
-async function browserPage(t: TestContext) {
+async function browserPage(t: TestContext, viewport = { width: 1200, height: 800 }) {
   const executablePath = process.env.MV_CHROME_EXECUTABLE || process.env.DOCUMD_CHROME_PATH;
   const browser = await chromium.launch(executablePath ? { executablePath } : { channel: 'chrome' });
-  const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1200, height: 800 } });
+  const page = await browser.newPage({ locale: 'en-US', viewport });
   installPageDiagnostics(page, 'antigravity');
   const output = process.env.MV_E2E_ARTIFACT_DIR;
   if (output) await page.context().tracing.start({ screenshots: true, snapshots: true });
@@ -53,351 +77,595 @@ async function browserPage(t: TestContext) {
   return page;
 }
 
-test('built auxiliary pane, document changes and exports', { timeout: 120000 }, async t => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'docu-md-test-'));
-  const cleanups: (() => Promise<unknown>)[] = [() => fs.rm(root, { recursive: true, force: true })];
-  t.after(async () => { for (const cleanup of cleanups.reverse()) await cleanup(); });
-  const state = path.join(root, 'state');
-  const conv = '12345678-abcd';
-  const docDir = path.join(root, 'app/brain', conv);
-  const file = path.join(docDir, 'Example.md');
-  const imageDir = path.join(docDir, 'assets');
-  await fs.mkdir(imageDir, { recursive: true });
-  await fs.copyFile('demo/icon48.png', path.join(imageDir, 'diagram 50%23.png'));
-  const body = ['# Example', '![Local](./assets/diagram%2050%2523.png?v=2#preview)', '[Related](Related%20notes.md#details)', '$x^2$', '```mermaid\ngraph LR\n A-->B\n```',
-    ...Array.from({ length: 80 }, (_, i) => 'Paragraph ' + i), 'Before update'].join('\n\n');
-  const env = { ...process.env, DOCU_MD_STATE_DIR: state,
-    ANTIGRAVITY_EXECUTABLE_DATA_DIR: path.join(root, 'app/sidecar_data/docu-md/viewer/data') };
-  // For the pane's in-process exports, even a short-lived child must be detected.
-  const log = path.join(root, 'children');
-  const probe = path.join(root, 'child-probe.cjs');
-  await fs.writeFile(probe, `const cp = require('node:child_process'), fs = require('node:fs');
-const spawn = cp.ChildProcess.prototype.spawn;
-cp.ChildProcess.prototype.spawn = function(options) {
-  fs.appendFileSync(process.env.DOCU_TEST_CHILDREN, options.file + "\\n");
-  return spawn.call(this, options);
-};`);
-  const { origin, stop } = await startViewer({ ...env, DOCU_TEST_CHILDREN: log }, ['--require', probe]);
-  cleanups.push(stop);
-  const page = await browserPage(t);
-  const errors: string[] = [];
-  await page.addInitScript(`document.addEventListener('securitypolicyviolation', e => {
-    (window.cspViolations ||= []).push(e.effectiveDirective);
-  });`);
-  page.on('pageerror', error => errors.push(String(error)));
-  let bundles = 0;
-  page.on('request', req => { if (req.url().endsWith('/webview/bundle.js')) bundles++; });
-  await page.route(origin + '/fixture', route => route.fulfill({ contentType: 'text/html',
-    body: '<iframe style="width:0;height:0;border:0" src="/?conversationId=' + conv + '"></iframe>' }));
-  await page.goto(origin + '/fixture');
-  const frame = page.frames().find(f => f.url().includes('conversationId='))!;
-  await frame.waitForFunction('document.readyState === "complete" && innerWidth === 0 && innerHeight === 0');
-  assert.equal(bundles, 0);
-  await evalJs(page, "() => { const el = document.querySelector('iframe'); el.style.width = '1120px'; el.style.height = '720px'; }");
-  await frame.waitForFunction("document.querySelector('#status').textContent && document.querySelector('#export').disabled");
-  // The renderer publishes the PNG before its asynchronous cache write finishes.
-  const [cacheWrite] = await Promise.all([
-    page.waitForResponse(response => {
-      if (response.url() !== origin + '/api/rpc' || response.request().method() !== 'POST') return false;
-      const { type, payload } = response.request().postDataJSON();
-      return type === 'CACHE_OPERATION' && payload.operation === 'set' && payload.dataType === 'MERMAID_PNG';
-    }),
-    fs.writeFile(file, body),
-    frame.locator('#markdown-content h1').waitFor({ timeout: 5000 }),
-  ]);
-  assert.equal(cacheWrite.ok(), true);
-  assert.equal(bundles, 1);
-  assert.equal(await frame.locator('#markdown-content h1').innerText(), 'Example');
-  await frame.waitForFunction('document.querySelector("img[alt=Local]")?.naturalWidth > 0');
-  assert.equal(new URL(await evalJs<string>(frame, '() => document.querySelector("img[alt=Local]").src')).hash, '#preview');
-  const sourceImage = await fs.readFile(path.join(imageDir, 'diagram 50%23.png'));
-  await frame.locator('img[alt=Local]').click({ button: 'right' });
-  await frame.getByText('Save Image As', { exact: false }).last().click();
-  await frame.locator('#status button').waitFor();
-  const savedImage = await frame.locator('#status button').innerText();
-  assert.equal(path.dirname(savedImage), await fs.realpath(docDir));
-  assert.equal(path.basename(savedImage), 'diagram 50%23.png');
-  assert.deepEqual((await fs.readFile(savedImage)).subarray(0, 8), sourceImage.subarray(0, 8));
-  await frame.locator('.katex').first().waitFor();
-  await frame.waitForFunction('document.querySelector("[data-plugin-type=mermaid] img")?.naturalWidth > 0');
-  const cached = await fs.readdir(path.join(state, 'cache'));
-  const diagrams = await Promise.all(cached.map(async name => JSON.parse(await fs.readFile(path.join(state, 'cache', name), 'utf8'))));
-  assert.ok(diagrams.some(result => /<svg[\s>]/.test(result.svg) && result.svg.includes('</svg>')), 'Mermaid generated SVG');
-  const id = await frame.locator('#documents').inputValue();
-  await fs.symlink(path.join(root, 'outside.png'), path.join(imageDir, 'link.png'));
-  await fs.copyFile('demo/icon48.png', path.join(root, 'outside.png'));
-  for (const rel of ['../../outside.png', './assets/link.png']) {
-    const denied = await fetch(origin + '/api/doc-asset?' + new URLSearchParams({ docId: id, rel }));
-    assert.ok([403,404].includes(denied.status));
-  }
-  await t.test('atomic save updates the DOM within 300 ms and preserves scroll', async () => {
-    await evalJs(frame, "() => document.querySelector('#markdown-wrapper').scrollTop = 450");
-    const scroll = await evalJs<number>(frame, "() => document.querySelector('#markdown-wrapper').scrollTop");
-    assert.ok(scroll > 0);
-    // Timestamp the DOM mutation in the page, independently of Playwright polling.
-    await evalJs(frame, `() => {
-      const content = document.querySelector('#markdown-content');
-      const observer = new MutationObserver(() => {
-        if (!content.textContent?.includes('After update')) return;
-        content.dataset.updatedAt = String(Date.now());
-        observer.disconnect();
-      });
-      observer.observe(content, { childList: true, characterData: true, subtree: true });
-    }`);
-    let contextRescans = 0;
-    const onRequest = (req: { url: () => string }) => {
-      if (new URL(req.url()).pathname === '/api/context') contextRescans++;
-    };
-    page.on('request', onRequest);
-    try {
-      await fs.writeFile(file + '.tmp', body.replace('Before update', 'After update'));
-      const start = Date.now();
-      await fs.rename(file + '.tmp', file);
-      await frame.waitForFunction("document.querySelector('#markdown-content').dataset.updatedAt");
-      const latency = Number(await frame.locator('#markdown-content').getAttribute('data-updated-at')) - start;
-      t.diagnostic('Atomic save to DOM: ' + latency + ' ms');
-      assert.ok(latency < 300, 'Atomic save reached DOM in ' + latency + ' ms');
-      assert.equal(contextRescans, 0, 'atomic save should not trigger a context directory rescan');
-      assert.equal(await evalJs<number>(frame, "() => document.querySelector('#markdown-wrapper').scrollTop"), scroll);
-    } finally {
-      page.off('request', onRequest);
-    }
-  });
-
-  await t.test('in-pane document exports and duplicate filenames', async () => {
-    for (const suffix of ['', ' (1)']) {
-      await frame.locator('#export').click();
-      await frame.getByRole('menuitem', { name: 'Export to DOCX', exact: true }).click();
-      const output = path.join(docDir, 'Example' + suffix + '.docx');
-      await frame.locator('#status button').filter({ hasText: path.basename(output) }).waitFor();
-      const bytes = await fs.readFile(output);
-      assert.equal(bytes.subarray(0,2).toString(), 'PK');
-      assert.match(execFileSync('unzip', ['-p', output, 'word/document.xml'], { encoding: 'utf8' }), /After update/);
-      const media = execFileSync('unzip', ['-Z1', output], { encoding: 'utf8' }).split('\n')
-        .filter(name => name.startsWith('word/media/') && name.endsWith('.png'));
-      assert.ok(media.some(name => execFileSync('unzip', ['-p', output, name]).equals(sourceImage)), 'DOCX embeds the local PNG');
-    }
-    for (const format of ['HTML', 'EPUB']) {
-      await frame.locator('#export').click();
-      await frame.getByRole('menuitem', { name: 'Export to ' + format, exact: true }).click();
-      const name = 'Example.' + format.toLowerCase();
-      await frame.locator('#status button').filter({ hasText: name }).waitFor();
-      const output = path.join(docDir, name);
-      if (format === 'HTML') {
-        const html = await fs.readFile(output, 'utf8');
-        assert.match(html, /After update/);
-        assert.match(html, /data:image\/png;base64,/);
-      } else {
-        assert.equal(execFileSync('unzip', ['-p', output, 'mimetype'], { encoding: 'utf8' }), 'application/epub+zip');
-      }
-    }
-    assert.equal(await fs.stat(log).catch(() => null), null, 'webview export started a child process');
-  });
-
-  await frame.locator('#settings').click();
-  await waitFor(frame, "() => document.querySelector('[data-setting=theme]')?.querySelector('option[value=dracula]') != null");
-  await frame.locator('#settings').click();
-  await fs.writeFile(path.join(docDir, 'Related notes.md'), '# Related notes\n\n' + 'Paragraph\n\n'.repeat(70) + '## Details');
-  await frame.getByRole('link', { name: 'Related' }).click();
-  await frame.getByRole('heading', { name: 'Related notes', exact: true }).waitFor();
-  await frame.waitForFunction("document.querySelector('#markdown-wrapper').scrollTop > 0");
-  // A clean development build can omit the optional Slidev shell.
-  let shellRequests = 0;
-  await page.route('**/webview/slidev-shell-inline.html', route => {
-    shellRequests++;
-    return route.fulfill({ status: 404 });
-  });
-  const slides = path.join(root, 'Talk.slides.md');
-  await fs.writeFile(slides, '# Slide without shell');
-  await frame.locator('#open').click();
-  await frame.locator('#path').fill(slides);
-  await frame.locator('#submit-path').click();
-  await frame.getByRole('heading', { name: 'Slide without shell', exact: true }).waitFor();
-  assert.equal(shellRequests, 1);
-  if (await fs.stat(path.join(plugin, 'sidecars/viewer/webview/slidev-shell-inline.html')).catch(() => null)) {
-    await page.unroute('**/webview/slidev-shell-inline.html');
-    await fs.writeFile(slides, '# Slide with shell');
-    await frame.frameLocator('#slidev-frame').getByRole('heading', { name: 'Slide with shell', exact: true }).first().waitFor();
-  }
-  assert.deepEqual(await evalJs(frame, '() => window.cspViolations || []'), []);
-  const policy = await frame.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute('content');
-  assert.match(policy || '', /script-src 'nonce-[^']+'/);
-  assert.doesNotMatch(policy || '', /script-src[^;]*'unsafe-inline'/);
-  const other = path.join(root, 'Pinned.md');
-  await fs.writeFile(other, '# Pinned document');
-  const themeWrite = page.waitForResponse(response => {
-    if (response.url() !== origin + '/api/rpc' || response.request().method() !== 'POST') return false;
-    const { type, payload } = response.request().postDataJSON();
-    return type === 'SAVE_SETTING' && payload.key === 'themeId' && payload.value === 'academic';
-  });
-  const [init, list, pin] = mcpRequest(env, 'docu_pin_preview', { file_path: pathToFileURL(other).href, theme: 'academic', conversation_id: conv });
-  assert.equal(init.protocolVersion, '2025-06-18');
-  assert.deepEqual(list.tools.map(tool => tool.name).sort(), ['docu_export', 'docu_pin_preview']);
-  assert.match(pin.content[0].text, /sidecar:\/\/docu-md\/viewer\//);
-  await frame.getByRole('heading', { name: 'Pinned document', exact: true }).waitFor();
-  const settingsFile = path.join(state, 'settings.json');
-  assert.equal((await themeWrite).ok(), true);
-  assert.equal(await evalJs(frame, "() => window.platform.settings.get('themeId')"), 'academic');
-  assert.equal(JSON.parse(await fs.readFile(settingsFile, 'utf8')).markdownViewerSettings.themeId, 'academic');
-  const folder = path.join(root, 'watched');
-  await fs.mkdir(path.join(folder, 'one', 'two'), { recursive: true });
-  await fs.writeFile(path.join(folder, 'one', 'Watched.md'), '# Watched');
-  await fs.writeFile(path.join(folder, 'one', 'two', 'Deep.md'), '# Too deep');
-  await fs.writeFile(path.join(folder, '.Hidden.md'), '# Hidden');
-  await frame.locator('#folder').click();
-  await frame.locator('#path').fill(folder);
-  await frame.locator('#submit-path').click();
-  await frame.waitForFunction("Array.from(document.querySelector('#documents').options).some(o => o.text === 'Watched.md')");
-  await evalJs(frame, `async () => {
-    await Promise.all([
-      window.platform.settings.set('firstLineIndent', 0),
-      window.platform.settings.set('tableLayout', 'left'),
-    ]);
-  }`);
-  const stored = JSON.parse(await fs.readFile(settingsFile, 'utf8')).markdownViewerSettings;
-  assert.equal(stored.firstLineIndent, 0);
-  assert.equal(stored.tableLayout, 'left');
-  const listed = await frame.locator('#documents option').allTextContents();
-  assert.ok(!listed.includes('Deep.md') && !listed.includes('.Hidden.md'));
-  assert.equal(mcpRequest(env, 'docu_pin_preview', { file_path: [other] })[2].isError, true);
-  assert.equal(mcpRequest(env, 'docu_export', { file_path: other, formats: null })[2].isError, true);
-  const exported = mcpRequest(env, 'docu_export', { file_path: other, formats: ['pdf'], output_dir: root }, true)[2];
-  assert.ok(!exported.isError, exported.content[0].text);
-  assert.equal((await fs.readFile(path.join(root, 'Pinned.pdf'))).subarray(0,4).toString(), '%PDF');
-  const diagram = path.join(root, 'Flow.mmd');
-  await fs.writeFile(diagram, 'graph LR\n A-->B');
-  const diagramExport = mcpRequest(env, 'docu_export', { file_path: diagram, formats: ['html'] })[2];
-  assert.ok(!diagramExport.isError, diagramExport.content[0].text);
-  assert.match(await fs.readFile(path.join(root, 'Flow.html'), 'utf8'), /data:image\/png;base64,/);
-  if (process.platform !== 'win32') {
-    assert.equal((await fs.stat(state)).mode & 0o777, 0o700);
-    const shared = path.join(root, 'shared');
-    await fs.mkdir(shared);
-    await fs.chmod(shared, 0o755);
-    assert.throws(() => execFileSync(process.execPath, [mcp], {
-      input: '', env: { ...env, DOCU_MD_STATE_DIR: shared }, stdio: ['pipe','pipe','pipe'],
-    }), /requires a private directory/);
-    assert.equal((await fs.stat(shared)).mode & 0o777, 0o755);
-  }
-  assert.deepEqual(errors, []);
+test('resource containment uses Windows drive boundaries', () => {
+  assert.equal(isWithinRoot('C:/plugin/webview', 'C:/plugin/webview/themes/a.json', path.win32), true);
+  assert.equal(isWithinRoot('C:/plugin/webview', 'D:/data/a.json', path.win32), false);
+  assert.equal(isWithinRoot('C:/plugin/webview', 'C:/plugin/webview-old/a.json', path.win32), false);
 });
 
-test('headless exports preserve Markdown structure and saved layout', { timeout: 120000 }, async t => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'docu-md-export-'));
+test('revision polls read metadata without reading the document body', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'docu-md-revision-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const file = path.join(root, 'note.md');
+  await fs.writeFile(file, '# Note');
+  const { id } = register(file);
+  const reads = t.mock.method(fsSync, 'readFileSync');
+  syncBuiltinESMExports();
+  try {
+    const first = documentRevision(id);
+    assert.ok(first);
+    assert.equal(documentRevision(id), first);
+    await fs.writeFile(file, '# Updated note');
+    assert.notEqual(documentRevision(id), first);
+    assert.equal(reads.mock.calls.filter(call => call.arguments[0] === file).length, 0);
+    assert.equal(snapshot(id).content, '# Updated note');
+    assert.equal(reads.mock.calls.filter(call => call.arguments[0] === file).length, 1);
+  } finally {
+    reads.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('diagram worker cancels HTTP requests outside the packaged origin', async t => {
+  const page = await browserPage(t);
+  let forwarded = 0;
+  // Intercept any fallthrough locally, even if the production route regresses.
+  await page.context().route('**/*', route => {
+    forwarded++;
+    return route.fulfill({ body: 'unexpected' });
+  });
+  await routeDiagramAssets(page.context());
+  await assert.rejects(page.goto('https://assets.example.test/chart.png'), /ERR_BLOCKED_BY_CLIENT/);
+  assert.equal(forwarded, 0);
+});
+
+test('artifact discovery follows the requesting conversation or the originating view', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'docu-md-context-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const a = path.join(root, 'a');
+  const b = path.join(root, 'b');
+  await fs.mkdir(a);
+  await fs.mkdir(b);
+  await fs.writeFile(path.join(a, 'first.md'), '# First');
+  await fs.writeFile(path.join(b, 'second.md'), '# Second');
+  const server = startMcpServer(t, { ...process.env, DOCU_MD_STATE_DIR: path.join(root, 'state') });
+  await server.send('initialize', uiInit);
+  async function preview(id: string, dir?: string) {
+    const reply = await server.send('tools/call', {
+      name: 'docu_preview', arguments: {},
+      _meta: { 'antigravity.google/conversation_id': id, 'antigravity.google/artifacts_dir': dir },
+    });
+    return reply.result as { structuredContent: { doc: { id: string; name: string } | null }; _meta: Record<string, string> };
+  }
+  const first = await preview('first-session', a);
+  assert.equal(first.structuredContent.doc?.name, 'first.md');
+  const contextId = first._meta['docu-md/contextId'];
+  await server.send('tools/call', { name: 'docu_app_rpc',
+    arguments: { type: 'READ_DOC', docId: first.structuredContent.doc!.id, contextId, payload: { open: true } } });
+  assert.equal((await preview('second-session')).structuredContent.doc, null);
+  assert.equal((await preview('second-session', b)).structuredContent.doc?.name, 'second.md');
+  assert.equal((await preview('first-session')).structuredContent.doc?.name, 'first.md');
+  const list = async (id?: string) => {
+    const reply = await server.send('tools/call', { name: 'docu_app_rpc',
+      arguments: { type: 'LIST_DOCS', contextId: id } });
+    return (reply.result as { structuredContent: { data: { docs: Array<{ name: string }> } } }).structuredContent.data.docs.map(doc => doc.name);
+  };
+  assert.deepEqual(await list(contextId), ['first.md']);
+  assert.deepEqual(await list(), []);
+
+  // Restart MCP server with the same state dir: existing viewContextId stays bound and artifacts never leak to global MRU.
+  const stopped = once(server.child, 'exit');
+  server.child.stdin.end();
+  await stopped;
+
+  const fakeHome = path.join(root, 'home');
+  const brainArtifact = path.join(fakeHome, '.gemini', 'antigravity', 'brain', '12345678-aaaa-bbbb-cccc-1234567890ab', 'plan.md');
+  await fs.mkdir(path.dirname(brainArtifact), { recursive: true });
+  await fs.writeFile(brainArtifact, '# Brain Plan');
+  const regularDoc = path.join(root, 'regular.md');
+  await fs.writeFile(regularDoc, '# Regular');
+
+  const restarted = startMcpServer(t, {
+    ...process.env,
+    HOME: fakeHome,
+    USERPROFILE: fakeHome,
+    DOCU_MD_STATE_DIR: path.join(root, 'state'),
+  });
+  await restarted.send('initialize', uiInit);
+  const listAfterRestart = async (id?: string) => {
+    const reply = await restarted.send('tools/call', {
+      name: 'docu_app_rpc',
+      arguments: { type: 'LIST_DOCS', contextId: id },
+    });
+    return (reply.result as { structuredContent: { data: { docs: Array<{ name: string }> } } }).structuredContent.data.docs.map(doc => doc.name);
+  };
+  // Original session still sees its own artifact after restart.
+  assert.deepEqual(await listAfterRestart(contextId), ['first.md']);
+  // Opening an artifact with an empty/stale context must not leak it into global MRU.
+  await restarted.send('tools/call', {
+    name: 'docu_app_rpc',
+    arguments: { type: 'OPEN_PATH', contextId: 'stale-invalid-context', payload: { path: path.join(a, 'first.md') } },
+  });
+  // Unregistered ~/.gemini/*/brain/ artifacts also stay out of global MRU.
+  await restarted.send('tools/call', {
+    name: 'docu_app_rpc',
+    arguments: { type: 'OPEN_PATH', payload: { path: brainArtifact } },
+  });
+  assert.deepEqual(await listAfterRestart(), []);
+  // Regular documents still enter global MRU as expected.
+  await restarted.send('tools/call', {
+    name: 'docu_app_rpc',
+    arguments: { type: 'OPEN_PATH', payload: { path: regularDoc } },
+  });
+  assert.deepEqual(await listAfterRestart(), ['regular.md']);
+});
+
+test('packaging, tool negotiation, security confinement, and headless exports', { timeout: 120000 }, async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'docu-md-mcp-')));
+  const state = path.join(root, 'state');
+  const repo = path.join(root, 'repo');
+  const docsDir = path.join(repo, 'docs', 'guides');
+  const sharedImgDir = path.join(repo, 'docs', 'images');
+  await fs.mkdir(path.join(repo, '.git'), { recursive: true });
+  await fs.mkdir(docsDir, { recursive: true });
+  await fs.mkdir(sharedImgDir, { recursive: true });
+  await fs.copyFile('demo/icon48.png', path.join(sharedImgDir, 'shared.png'));
+  await fs.copyFile('icons/icon128.png', path.join(docsDir, 'local.png'));
+  await fs.writeFile(path.join(repo, '.env'), 'SECRET_KEY=do-not-leak\n');
+  await fs.writeFile(path.join(repo, 'outside.key'), 'PRIVATE KEY');
+  const guide = path.join(docsDir, 'guide.md');
+  await fs.writeFile(guide, '# Export Guide\n\n![Local](./local.png)\n\n![Shared](../images/shared.png)\n\n$E = mc^2$\n');
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+
+  // Sidecar directory must no longer be packaged.
+  await assert.rejects(fs.access(path.join(plugin, 'sidecars')));
+
+  const env = { ...process.env, DOCU_MD_STATE_DIR: state };
+
+  // Non-UI client gets only model-visible tools (docu_preview, docu_export).
+  const nonUi = startMcpServer(t, env);
+  await nonUi.send('initialize', { protocolVersion: '2025-11-25', capabilities: {} });
+  const nonUiTools = ((await nonUi.send('tools/list')).result as { tools: Array<{ name: string }> }).tools.map(x => x.name);
+  assert.deepEqual(nonUiTools.sort(), ['docu_export', 'docu_preview']);
+
+  // UI-capable client gets full tool set with app-only visibility on internal tools.
+  const ui = startMcpServer(t, env);
+  const initRes = (await ui.send('initialize', {
+    protocolVersion: '2025-11-25',
+    capabilities: { extensions: { 'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] } } },
+  })).result as Record<string, unknown>;
+  assert.deepEqual(initRes.capabilities, { tools: {}, resources: {} });
+
+  const listedTools = ((await ui.send('tools/list')).result as {
+    tools: Array<{ name: string; _meta?: { ui?: { resourceUri?: string; visibility?: string[] } } }>;
+  }).tools;
+  assert.deepEqual(listedTools.map(x => x.name).sort(), ['docu_app_rpc', 'docu_export', 'docu_file_viewer', 'docu_preview']);
+  assert.equal(listedTools.find(x => x.name === 'docu_preview')!._meta?.ui?.resourceUri, 'ui://docu-md/aux.html');
+  assert.deepEqual(listedTools.find(x => x.name === 'docu_file_viewer')!._meta?.ui?.visibility, ['app']);
+  assert.deepEqual(listedTools.find(x => x.name === 'docu_app_rpc')!._meta?.ui?.visibility, ['app']);
+
+  // Self-contained mobile-safe HTML shell (<1.5 MiB, well under Antigravity's 2 MiB remote proxy cap) with zero loopback server URLs and strict default CSP.
+  const auxRes = ((await ui.send('resources/read', { uri: 'ui://docu-md/aux.html' })).result as {
+    contents: Array<{ mimeType: string; text: string; _meta?: { ui?: { csp?: unknown } } }>;
+  }).contents[0];
+  assert.equal(auxRes.mimeType, 'text/html;profile=mcp-app');
+  assert.ok(Buffer.byteLength(auxRes.text, 'utf8') < 1.5 * 1024 * 1024);
+  assert.equal(auxRes._meta?.ui?.csp, undefined, 'strict default CSP requires no csp overrides');
+  assert.ok(!auxRes.text.includes('http://127.0.0.1'), 'no loopback URL in MCP App HTML');
+
+  // Security checks on READ_ASSET, READ_ASSET_CHUNK, and READ_LOCAL_FILE.
+  const badAsset = (await ui.send('tools/call', {
+    name: 'docu_app_rpc',
+    arguments: { type: 'READ_ASSET', payload: { path: '../server.mjs' } },
+  })).result as { isError?: boolean };
+  assert.equal(badAsset.isError, true);
+
+  const badAssetChunk = (await ui.send('tools/call', {
+    name: 'docu_app_rpc',
+    arguments: { type: 'READ_ASSET_CHUNK', payload: { path: '../server.mjs', offset: 0 } },
+  })).result as { isError?: boolean };
+  assert.equal(badAssetChunk.isError, true);
+
+  const previewRes = (await ui.send('tools/call', {
+    name: 'docu_preview',
+    arguments: { file_path: guide },
+  })).result as { structuredContent: { doc: { id: string } } };
+  const docId = previewRes.structuredContent.doc.id;
+
+  // Parent relative image inside repo root succeeds.
+  const allowedImg = (await ui.send('tools/call', {
+    name: 'docu_app_rpc',
+    arguments: { type: 'READ_LOCAL_FILE', docId, payload: { path: '../images/shared.png', binary: true } },
+  })).result as { isError?: boolean; structuredContent?: { data?: string } };
+  assert.ok(!allowedImg.isError && allowedImg.structuredContent?.data);
+
+  // Hidden files (.env) and non-allowlisted extensions (.key) are rejected even inside repo root.
+  const secretEnv = (await ui.send('tools/call', {
+    name: 'docu_app_rpc',
+    arguments: { type: 'READ_LOCAL_FILE', docId, payload: { path: '../../.env' } },
+  })).result as { isError?: boolean };
+  assert.equal(secretEnv.isError, true);
+
+  const secretKey = (await ui.send('tools/call', {
+    name: 'docu_app_rpc',
+    arguments: { type: 'READ_LOCAL_FILE', docId, payload: { path: '../../outside.key' } },
+  })).result as { isError?: boolean };
+  assert.equal(secretKey.isError, true);
+
+  // Headless export does not block concurrent ping.
+  const exportPromise = ui.send('tools/call', {
+    name: 'docu_export',
+    arguments: { file_path: guide, formats: ['docx', 'pdf'], theme: 'academic' },
+  }, 120_000);
+  const pingReply = await ui.send('ping');
+  assert.deepEqual(pingReply.result, {});
+  const exportResult = (await exportPromise).result as { isError?: boolean; content: Array<{ text: string }> };
+  assert.ok(!exportResult.isError, exportResult.content?.[0]?.text);
+  const exported = exportResult.content[0].text.split('\n');
+  assert.equal(exported.length, 2);
+  assert.ok(exported[0].endsWith('.docx') && exported[1].endsWith('.pdf'));
+  assert.match(execFileSync('unzip', ['-p', exported[0], 'word/document.xml'], { encoding: 'utf8' }), /Export Guide/);
+  const media = execFileSync('unzip', ['-Z1', exported[0]], { encoding: 'utf8' }).split('\n')
+    .filter(name => name.startsWith('word/media/') && !name.endsWith('/'));
+  const shared = await fs.readFile(path.join(sharedImgDir, 'shared.png'));
+  const images = media.map(name => execFileSync('unzip', ['-p', exported[0], name]));
+  assert.ok(images.some(bytes => bytes.equals(shared)));
+  const local = await fs.readFile(path.join(docsDir, 'local.png'));
+  assert.ok(images.some(bytes => bytes.equals(local)));
+  assert.match(execFileSync('pdftotext', [exported[1], '-'], { encoding: 'utf8' }), /Export Guide/);
+});
+
+test('Single-file MCP App renders diagrams, relative assets, Artifacts, drawer, cold-start replay, AI actions, and opaque files under strict CSP', { timeout: 180000 }, async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'docu-md-app-e2e-')));
+  const state = path.join(root, 'state');
+  const repo = path.join(root, 'my-repo');
+  const artifactsDir = path.join(root, 'brain-conv-1');
+  const extraFolder = path.join(root, 'extra-notes');
+
+  await fs.mkdir(path.join(repo, '.git'), { recursive: true });
+  await fs.mkdir(path.join(repo, 'docs', 'guides'), { recursive: true });
+  await fs.mkdir(path.join(repo, 'docs', 'assets'), { recursive: true });
+  await fs.mkdir(path.join(repo, '.github'), { recursive: true });
+  await fs.mkdir(artifactsDir, { recursive: true });
+  await fs.mkdir(extraFolder, { recursive: true });
+
+  await fs.copyFile('demo/icon48.png', path.join(repo, 'docs', 'assets', 'pic.png'));
+  const reportFile = path.join(repo, 'docs', 'guides', 'Report.md');
+  const pictures = Array.from({ length: 6 }, (_, i) => `![Pic${i}](../assets/pic.png)`).join('\n\n');
+  await fs.writeFile(reportFile, [
+    '# MCP App Report',
+    '## Architecture',
+    pictures,
+    '$a^2 + b^2 = c^2$',
+    '```mermaid\ngraph LR\n  Phone-->Mac\n```',
+  ].join('\n\n'));
+  await fs.writeFile(path.join(repo, '.github', 'CONTRIBUTING.md'), '# Contributing Guide');
+  const artifactFile = path.join(artifactsDir, 'implementation_plan.md');
+  await fs.writeFile(artifactFile, '# Conversation Plan\n\nArtifact body.');
+  await fs.writeFile(path.join(extraFolder, 'Scratch.md'), '# Scratch Pad');
+
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+
+  const env = { ...process.env, DOCU_MD_STATE_DIR: state };
+  let server = startMcpServer(t, env);
+  await server.send('initialize', uiInit);
+
+  const auxHtml = ((await server.send('resources/read', { uri: 'ui://docu-md/aux.html' })).result as {
+    contents: Array<{ text: string }>;
+  }).contents[0].text;
+  const fileHtml = ((await server.send('resources/read', { uri: 'ui://docu-md/file.html' })).result as {
+    contents: Array<{ text: string }>;
+  }).contents[0].text;
+
+  // Trigger docu_preview with Antigravity _meta carrying artifacts_dir & conversation_id + temporary theme.
+  const previewMeta = {
+    'antigravity.google/conversation_id': 'conv-e2e-1234',
+    'antigravity.google/artifacts_dir': artifactsDir,
+  };
+  const previewResult = (await server.send('tools/call', {
+    name: 'docu_preview',
+    arguments: { file_path: reportFile, theme: 'academic' },
+    _meta: previewMeta,
+  })).result as { structuredContent: { doc: { id: string; name: string; uri: string }; theme: string } };
+
+  // Simulate trajectory replay after server restart with a stale doc.id (only doc.uri stays valid!).
+  const replayedToolResult = {
+    ...previewResult,
+    structuredContent: {
+      ...previewResult.structuredContent,
+      doc: { ...previewResult.structuredContent.doc, id: 'stale-id-from-previous-process' },
+    },
+  };
+
+  const page = await browserPage(t, { width: 1100, height: 800 });
+  let inFlight = 0;
+  let peakCalls = 0;
+  let rejectNextMessage = true;
+  const hostEvents: Array<{ method: string; params: unknown }> = [];
+
+  const MOBILE_PROXY_LIMIT = 2 * 1024 * 1024;
+  let maxRpcResponseBytes = 0;
+
+  await page.exposeFunction('__mcpCallTool', async (name: string, args: unknown) => {
+    inFlight++;
+    peakCalls = Math.max(peakCalls, inFlight);
+    try {
+      if (inFlight > 4) return { isError: true, content: [{ type: 'text', text: 'Host concurrency limit' }] };
+      const result = (await server.send('tools/call', { name, arguments: args })).result;
+      const bytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
+      maxRpcResponseBytes = Math.max(maxRpcResponseBytes, bytes);
+      if (bytes >= MOBILE_PROXY_LIMIT) {
+        return { isError: true, content: [{ type: 'text', text: `Upstream proxy limit exceeded (${bytes} bytes)` }] };
+      }
+      return result;
+    } finally { inFlight--; }
+  });
+  await page.exposeFunction('__recordHostEvent', (method: string, params: unknown) => {
+    hostEvents.push({ method, params });
+    if (method === 'ui/message' && rejectNextMessage) {
+      rejectNextMessage = false;
+      return { isError: true };
+    }
+    return {};
+  });
+
+  // Mount the app with a host-imposed CSP in an iframe (no outer shell, no 127.0.0.1!).
+  await page.setContent(`<!doctype html><html><body style="margin:0;height:100vh"><iframe id="app" style="width:100%;height:100%;border:0"></iframe></body></html>`);
+  await evalJs(page, `({ html, toolResult }) => {
+    const iframe = document.getElementById('app');
+    window.addEventListener('message', async event => {
+      if (event.source !== iframe.contentWindow) return;
+      const msg = event.data;
+      if (!msg || msg.jsonrpc !== '2.0') return;
+      if (msg.method === 'ui/initialize') {
+        iframe.contentWindow.postMessage({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            protocolVersion: '2026-01-26',
+            hostInfo: { name: 'antigravity-test', version: '1.0.0' },
+            hostContext: { theme: 'dark', styles: { variables: { '--color-background-primary': '#1e1e1e', '--color-text-primary': '#e5e5e5' } } },
+            hostCapabilities: { serverTools: {}, openLinks: {}, message: { text: {} }, updateModelContext: { text: {} } },
+          },
+        }, '*');
+      } else if (msg.method === 'ui/notifications/initialized') {
+        iframe.contentWindow.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: toolResult }, '*');
+      } else if (msg.method === 'tools/call') {
+        const result = await window.__mcpCallTool(msg.params.name, msg.params.arguments);
+        iframe.contentWindow.postMessage({ jsonrpc: '2.0', id: msg.id, result }, '*');
+      } else if (msg.method === 'ui/update-model-context' || msg.method === 'ui/message' || msg.method === 'com.google.antigravity/toggle-aux-pane') {
+        const result = await window.__recordHostEvent(msg.method, msg.params);
+        iframe.contentWindow.postMessage({ jsonrpc: '2.0', id: msg.id, result }, '*');
+      }
+    });
+    iframe.srcdoc = html;
+  }`, { html: withHostCsp(auxHtml), toolResult: replayedToolResult });
+
+  const frame = page.frameLocator('#app');
+  await frame.getByRole('heading', { name: 'MCP App Report', exact: true }).waitFor({ timeout: 25000 });
+  await frame.locator('.katex').first().waitFor({ timeout: 15000 });
+  // Mermaid diagram rendered via Mac-side Playwright diagram worker (zero client-side 12MB worker).
+  await frame.locator('[data-plugin-type="mermaid"] img').first().waitFor({ timeout: 45000 });
+
+  const appFrame = page.frames().find(f => f !== page.mainFrame())!;
+  await waitFor(appFrame, `() => {
+    const pictures = [...document.querySelectorAll('img[alt^=Pic]')];
+    return pictures.length === 6 && pictures.every(img => img.naturalWidth === 48 && img.naturalHeight === 48);
+  }`, 15000);
+  assert.ok(peakCalls <= 4, `peak simultaneous tools/call was ${peakCalls}`);
+  assert.ok(maxRpcResponseBytes < MOBILE_PROXY_LIMIT, `max RPC response was ${maxRpcResponseBytes} bytes`);
+
+  // Temporary preview theme ('academic') must NOT overwrite persisted settings.json default!
+  const savedSettings = JSON.parse(await fs.readFile(path.join(state, 'settings.json'), 'utf8').catch(() => '{}'));
+  assert.notEqual(savedSettings?.markdownViewerSettings?.themeId, 'academic');
+
+  // Collapsible drawer opens automatically on wide viewport and lists Artifacts + Workspace (.github included!).
+  await frame.locator('#doc-drawer').waitFor({ state: 'visible' });
+  await frame.locator('#drawer-list [role="option"][data-doc-name="implementation_plan.md"]').waitFor({ timeout: 5000 });
+  await frame.locator('#drawer-list [role="option"][data-doc-name="CONTRIBUTING.md"]').waitFor({ timeout: 5000 });
+
+  // Add a watched folder via #folder button and verify discovery.
+  await frame.locator('#folder').click();
+  await frame.locator('#path').fill(extraFolder);
+  await frame.locator('#submit-path').click();
+  await frame.locator('#drawer-list [role="option"][data-doc-name="Scratch.md"]').waitFor({ timeout: 5000 });
+
+  // Zoom controls work.
+  await frame.locator('#zoom-in').click();
+  assert.equal(await frame.locator('#zoom-reset').innerText(), '110%');
+  await frame.locator('#zoom-reset').click();
+  assert.equal(await frame.locator('#zoom-reset').innerText(), '100%');
+
+  // AI collaboration actions (updateModelContext & sendMessage).
+  await frame.locator('#cite').click();
+  await waitFor(appFrame, `() => document.querySelector('#status')?.textContent?.includes('Attached')`, 5000);
+  await frame.locator('#ask').click();
+  await frame.locator('#ask-input').fill('Please tighten the intro');
+  await frame.locator('#ask-submit').click();
+  await frame.locator('#status').filter({ hasText: 'declined' }).waitFor();
+  assert.equal(await frame.locator('#ask-input').inputValue(), 'Please tighten the intro');
+  assert.equal(await frame.locator('#ask-form').isVisible(), true);
+  await frame.locator('#ask-submit').click();
+  await waitFor(appFrame, `() => document.querySelector('#status')?.textContent?.includes('Sent')`, 5000);
+  assert.equal(await frame.locator('#ask-form').isHidden(), true);
+  assert.ok(hostEvents.some(e => e.method === 'ui/update-model-context'));
+  assert.ok(hostEvents.some(e => e.method === 'ui/message'));
+
+  // Keep the same iframe and reconnect its RPC transport to a new process.
+  const oldServer = server;
+  const restarted = startMcpServer(t, env);
+  await restarted.send('initialize', uiInit);
+  server = restarted;
+  const exited = once(oldServer.child, 'exit');
+  oldServer.child.stdin.end();
+  await exited;
+  await fs.writeFile(reportFile, '# Updated after restart');
+  await frame.getByRole('heading', { name: 'Updated after restart', exact: true }).waitFor({ timeout: 15000 });
+  await fs.writeFile(reportFile, '# Second live edit');
+  await frame.getByRole('heading', { name: 'Second live edit', exact: true }).waitFor({ timeout: 15000 });
+
+  const historyFile = path.join(root, 'history.md');
+  await fs.writeFile(historyFile, '# Reopened from history');
+  await evalJs(page, `doc => document.getElementById('app').contentWindow.postMessage({
+    jsonrpc: '2.0', method: 'ui/notifications/tool-result',
+    params: { content: [], structuredContent: { mode: 'aux_pane', doc } }
+  }, '*')`, { id: 'previous-process', uri: pathToFileURL(historyFile).href, name: 'history.md' });
+  await frame.getByRole('heading', { name: 'Reopened from history', exact: true }).waitFor();
+
+  // Test file mode (opaque antigravity-file:// with relative image warning + TOC).
+  await page.setViewportSize({ width: 390, height: 844 });
+  const opaqueBlob = Buffer.from('# Opaque File View\n\n## Details\n\n![Missing](./local.png)\n', 'utf8').toString('base64');
+  await page.setContent(`<!doctype html><html><body style="margin:0;height:100vh"><iframe id="app2" style="width:100%;height:100%;border:0"></iframe></body></html>`);
+  await evalJs(page, `({ html, blob }) => {
+    const iframe = document.getElementById('app2');
+    window.addEventListener('message', async event => {
+      if (event.source !== iframe.contentWindow) return;
+      const msg = event.data;
+      if (!msg || msg.jsonrpc !== '2.0') return;
+      if (msg.method === 'ui/initialize') {
+        iframe.contentWindow.postMessage({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            protocolVersion: '2026-01-26',
+            hostInfo: { name: 'antigravity-test', version: '1.0.0' },
+            hostContext: { theme: 'light' },
+            hostCapabilities: { serverTools: {} },
+          },
+        }, '*');
+      } else if (msg.method === 'ui/notifications/initialized') {
+        iframe.contentWindow.postMessage({
+          jsonrpc: '2.0',
+          method: 'ui/notifications/tool-input',
+          params: { arguments: { file: { name: 'Notes.md', resourceUri: 'antigravity-file://uuid-123/Notes.md' } } },
+        }, '*');
+      } else if (msg.method === 'resources/read') {
+        iframe.contentWindow.postMessage({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { contents: [{ uri: msg.params.uri, mimeType: 'application/octet-stream', blob }] },
+        }, '*');
+      } else if (msg.method === 'tools/call') {
+        const result = await window.__mcpCallTool(msg.params.name, msg.params.arguments);
+        iframe.contentWindow.postMessage({ jsonrpc: '2.0', id: msg.id, result }, '*');
+      }
+    });
+    iframe.srcdoc = html;
+  }`, { html: withHostCsp(fileHtml), blob: opaqueBlob });
+
+  const fileFrame = page.frameLocator('#app2');
+  await fileFrame.getByRole('heading', { name: 'Opaque File View', exact: true }).waitFor({ timeout: 20000 });
+  assert.equal(await fileFrame.locator('#file-title').innerText(), 'Notes.md');
+  await fileFrame.locator('#status').filter({ hasText: 'Relative images' }).waitFor({ timeout: 5000 });
+  // Global/no-conversation capabilities hide cite/ask/source buttons.
+  assert.equal(await fileFrame.locator('#cite').isHidden(), true);
+  assert.equal(await fileFrame.locator('#ask').isHidden(), true);
+  await fileFrame.locator('#toc').click();
+  await fileFrame.locator('.vscode-toc-drawer').waitFor({ state: 'visible' });
+  assert.match(await fileFrame.locator('.vscode-toc-drawer').innerText(), /Details/);
+});
+
+test('Slidev presentations render with themes and diagrams under strict CSP without unsafe-eval', { timeout: 120000 }, async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'docu-md-slidev-e2e-')));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const state = path.join(root, 'state');
-  await fs.mkdir(state, { mode: 0o700 });
-  await fs.writeFile(path.join(state, 'settings.json'), JSON.stringify({
-    markdownViewerSettings: { frontmatterDisplay: 'table', firstLineIndent: 0, tableLayout: 'left' },
-  }));
-  const file = path.join(root, 'Paper.markdown');
-  await fs.writeFile(file, '---\nproject: LayoutProof\n---\n\n# Review Heading\n\nA **bold phrase**.');
-  const [, , reply] = mcpRequest({ ...process.env, DOCU_MD_STATE_DIR: state }, 'docu_export',
-    { file_path: file, formats: ['html', 'epub', 'docx', 'pdf'] });
-  assert.ok(!reply.isError, reply.content[0].text);
-  const html = await fs.readFile(path.join(root, 'Paper.html'), 'utf8');
-  assert.ok(/<h1\b[^>]*>Review Heading<\/h1>/.test(html), 'HTML contains the rendered heading');
-  assert.ok(html.includes('<strong>bold phrase</strong>'), 'HTML preserves emphasis');
-  assert.match(html, /LayoutProof/);
-  const epub = path.join(root, 'Paper.epub');
-  const chapter = execFileSync('unzip', ['-Z1', epub], { encoding: 'utf8' }).split('\n').find(n => /\/00-.*\.xhtml$/.test(n));
-  assert.ok(chapter);
-  assert.match(execFileSync('unzip', ['-p', epub, chapter], { encoding: 'utf8' }), /<h1\b[^>]*>Review Heading<\/h1>/);
-  const xml = execFileSync('unzip', ['-p', path.join(root, 'Paper.docx'), 'word/document.xml'], { encoding: 'utf8' });
-  assert.match(xml, /<w:t[^>]*>Review Heading<\/w:t>/);
-  const pdf = execFileSync('pdftotext', [path.join(root, 'Paper.pdf'), '-'], { encoding: 'utf8' });
-  assert.match(pdf, /Review Heading/);
-  assert.doesNotMatch(pdf, /# Review Heading|\*\*bold phrase\*\*/);
-});
+  const slidesFile = path.join(root, 'deck.slides.md');
+  const plainFile = path.join(root, 'notes.md');
+  await fs.writeFile(slidesFile, [
+    '---',
+    'theme: seriph',
+    'title: Strict CSP Deck',
+    '---',
+    '',
+    '# Slide One Title',
+    '',
+    'Hello from Slidev!',
+    '',
+    '---',
+    '',
+    '# Architecture Slide',
+    '',
+    '```mermaid',
+    'graph LR',
+    '  Slide-->Worker',
+    '```',
+  ].join('\n'));
+  await fs.writeFile(plainFile, '# Back To Markdown\n\nPlain body.');
 
-test('visible pane reconnects after sidecar restart and watches newly created artifact directories', async t => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'docu-md-restart-'));
-  const conv = '12345678-abcd';
-  const data = path.join(root, 'app');
-  await fs.mkdir(data);
-  const env = { ...process.env, DOCU_MD_STATE_DIR: path.join(root, 'state'),
-    ANTIGRAVITY_EXECUTABLE_DATA_DIR: path.join(data, 'sidecar_data/docu-md/viewer/data') };
-  const original = await startViewer(env);
-  let backend = original;
-  t.after(async () => { await backend.stop(); await fs.rm(root, { recursive: true, force: true }); });
-  const page = await browserPage(t);
-  // Keep the host page alive while the SDK's backend process changes.
-  await page.route('**/api/**', async route => {
-    if (backend === original) return route.continue();
-    const request = route.request();
-    const url = new URL(request.url());
-    try {
-      const response = await route.fetch({ url: backend.origin + url.pathname + url.search,
-        headers: { ...request.headers(), host: new URL(backend.origin).host, origin: backend.origin } });
-      await route.fulfill({ response });
-    } catch { await route.abort().catch(() => {}); }
+  const server = startMcpServer(t, { ...process.env, DOCU_MD_STATE_DIR: state });
+  await server.send('initialize', uiInit);
+  const auxHtml = ((await server.send('resources/read', { uri: 'ui://docu-md/aux.html' })).result as {
+    contents: Array<{ text: string }>;
+  }).contents[0].text;
+  const previewResult = (await server.send('tools/call', {
+    name: 'docu_preview',
+    arguments: { file_path: slidesFile },
+  })).result;
+
+  const page = await browserPage(t, { width: 1100, height: 800 });
+  const pageErrors: string[] = [];
+  page.on('pageerror', err => pageErrors.push(err.message));
+  const MOBILE_PROXY_LIMIT = 2 * 1024 * 1024;
+  let maxSlidevRpcBytes = 0;
+  await page.exposeFunction('__mcpCallTool', async (name: string, args: unknown) => {
+    const result = (await server.send('tools/call', { name, arguments: args })).result;
+    const bytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
+    maxSlidevRpcBytes = Math.max(maxSlidevRpcBytes, bytes);
+    if (bytes >= MOBILE_PROXY_LIMIT) {
+      return { isError: true, content: [{ type: 'text', text: `Upstream proxy limit exceeded (${bytes} bytes)` }] };
+    }
+    return result;
   });
-  await page.goto(original.origin + '/?conversationId=' + conv);
-  await waitFor(page, "() => document.querySelector('#status').textContent && document.querySelector('#export').disabled");
-  const folder = path.join(data, 'brain', conv);
-  await fs.mkdir(folder, { recursive: true });
-  await fs.writeFile(path.join(folder, 'First.md'), '# First');
-  await page.getByRole('heading', { name: 'First', exact: true }).waitFor({ timeout: 5000 });
-  const id = await page.locator('#documents').inputValue();
-  await fs.writeFile(path.join(folder, 'Second.md'), '# Second');
-  await waitFor(page, "() => document.querySelector('#documents').options.length === 2", 5000);
-  backend = await startViewer(env);
-  await original.stop();
-  await waitFor(page, `() => {
-    const menu = document.querySelector('#documents');
-    return menu.value && menu.value !== ${JSON.stringify(id)} && menu.selectedOptions[0].text === 'First.md';
-  }`, 10000);
-  await fs.writeFile(path.join(folder, 'First.md'), '# Reconnected');
-  await page.getByRole('heading', { name: 'Reconnected', exact: true }).waitFor();
-});
 
-test('pane sessions honor early SDK cancellation and directory changes in another pane', async t => {
-  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'docu-md-watch-')));
-  const conv = '12345678-abcd';
-  const artifactDir = path.join(root, 'app/brain', conv);
-  await fs.mkdir(artifactDir, { recursive: true });
-  const { origin, stop } = await startViewer({
-    ...process.env,
-    DOCU_MD_STATE_DIR: path.join(root, 'state'),
-    ANTIGRAVITY_EXECUTABLE_DATA_DIR: path.join(root, 'app/sidecar_data/docu-md/viewer/data'),
-  });
-  t.after(async () => { await stop(); await fs.rm(root, { recursive: true, force: true }); });
-  async function rpc(type: string, payload = {}) {
-    const res = await fetch(origin + '/api/rpc', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ type, payload }) });
-    assert.equal(res.status, 200);
-    return res.json();
-  }
-  const access = await rpc('CONTEXT_ACCESS');
-  const context = () => fetch(origin + '/api/context?' + new URLSearchParams({ access, conversationId: conv }));
-  await (await context()).json();
-  const watch = (watchId: string) => fetch(origin + '/api/watch?' + new URLSearchParams({ access, watchId }),
-    { signal: AbortSignal.timeout(3000) });
-  await rpc('CANCEL_WATCH', { access, watchId: '1' });
-  assert.equal((await (await watch('1')).json()).contextChanged, false);
+  await page.setContent(`<!doctype html><html><body style="margin:0;height:100vh"><iframe id="app" style="width:100%;height:100%;border:0"></iframe></body></html>`);
+  await evalJs(page, `({ html, toolResult }) => {
+    const iframe = document.getElementById('app');
+    window.addEventListener('message', async event => {
+      if (event.source !== iframe.contentWindow) return;
+      const msg = event.data;
+      if (!msg || msg.jsonrpc !== '2.0') return;
+      if (msg.method === 'ui/initialize') {
+        iframe.contentWindow.postMessage({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            protocolVersion: '2026-01-26',
+            hostInfo: { name: 'antigravity-test', version: '1.0.0' },
+            hostContext: { theme: 'light' },
+            hostCapabilities: { serverTools: {} },
+          },
+        }, '*');
+      } else if (msg.method === 'ui/notifications/initialized') {
+        iframe.contentWindow.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: toolResult }, '*');
+      } else if (msg.method === 'tools/call') {
+        const result = await window.__mcpCallTool(msg.params.name, msg.params.arguments);
+        iframe.contentWindow.postMessage({ jsonrpc: '2.0', id: msg.id, result }, '*');
+      }
+    });
+    iframe.srcdoc = html;
+  }`, { html: withHostCsp(auxHtml), toolResult: previewResult });
 
-  const folder = path.join(root, 'watched');
-  await fs.mkdir(folder);
-  await fs.writeFile(path.join(folder, 'New.md'), '# New');
-  await rpc('ADD_WATCH_DIR', { path: folder });
-  assert.equal((await (await watch('2')).json()).contextChanged, true);
-  const listed = await (await context()).json();
-  assert.deepEqual(listed.docs.map(d => d.name), ['New.md']);
-  // Opening an already-listed document updates MRU without triggering a spurious rescan.
-  const opened = await (await fetch(origin + '/api/document?' + new URLSearchParams({ docId: listed.docs[0].id, open: '1' }))).json();
-  const settle = await (await fetch(origin + '/api/watch?' + new URLSearchParams({
-    access, watchId: '3', docId: listed.docs[0].id, rev: opened.rev, waitMs: '150',
-  }), { signal: AbortSignal.timeout(3000) })).json();
-  assert.equal(settle.contextChanged, false);
-  // Adding the conversation artifact directory to watchDirs must preserve depth-2 observation.
-  await rpc('ADD_WATCH_DIR', { path: artifactDir });
-  assert.equal((await (await watch('4')).json()).contextChanged, true);
-  await (await context()).json();
-  const nestedWatch = watch('5');
-  await fs.mkdir(path.join(artifactDir, 'nested'));
-  await fs.writeFile(path.join(artifactDir, 'nested', 'missed.md'), '# Nested');
-  assert.equal((await (await nestedWatch).json()).contextChanged, true);
-  assert.ok((await (await context()).json()).docs.some(d => d.name === 'missed.md'));
-  await rpc('CLOSE_CONTEXT', { access });
-  assert.equal((await watch('6')).status, 409);
+  const slidevFrame = page.frameLocator('#app').frameLocator('#slidev-frame');
+  await slidevFrame.getByRole('heading', { name: 'Slide One Title', exact: true }).waitFor({ timeout: 20000 });
+  await slidevFrame.locator('.slidev-diagram img[src^="data:image/png;base64,"]').first().waitFor({ timeout: 45000 });
+
+  const nested = page.frames().find(f => f.parentFrame() && f.parentFrame() !== page.mainFrame())!;
+  const slidevState = await evalJs<{ hasThemeStyle: boolean; layoutCount: number }>(nested, `() => ({
+    hasThemeStyle: Boolean(document.querySelector('style[data-slidev-theme="active"]')),
+    layoutCount: document.querySelectorAll('.slidev-layout').length,
+  })`);
+  assert.equal(slidevState.hasThemeStyle, true, 'Slidev theme should load under strict CSP without unsafe-eval');
+  assert.equal(slidevState.layoutCount, 2);
+  assert.ok(maxSlidevRpcBytes < MOBILE_PROXY_LIMIT, `Slidev RPC response exceeded 2 MiB: ${maxSlidevRpcBytes} bytes`);
+  assert.deepEqual(pageErrors, []);
+
+  // Switching from Slidev to a regular Markdown file exits Slidev cleanly.
+  const plainPreview = (await server.send('tools/call', {
+    name: 'docu_preview',
+    arguments: { file_path: plainFile },
+  })).result;
+  await evalJs(page, `toolResult => document.getElementById('app').contentWindow.postMessage({
+    jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: toolResult
+  }, '*')`, plainPreview);
+  await page.frameLocator('#app').getByRole('heading', { name: 'Back To Markdown', exact: true }).waitFor({ timeout: 15000 });
 });
