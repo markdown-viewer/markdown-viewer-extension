@@ -22,7 +22,10 @@ export interface ThemeModule {
 let _injectedStyle: HTMLStyleElement | null = null
 
 /**
- * Load a theme by eval'ing its IIFE code.
+ * Load a theme by executing its IIFE code.
+ * Prefers an inline <script> element (works under strict CSP with 'unsafe-inline'
+ * or nonce without requiring 'unsafe-eval'), falling back to indirect eval if
+ * inline script execution did not run.
  * The code must set window.__SLIDEV_THEME__ = { layouts, css, fonts }.
  */
 export function loadThemeFromCode(code: string): ThemeModule | undefined {
@@ -30,12 +33,25 @@ export function loadThemeFromCode(code: string): ThemeModule | undefined {
   ;(window as any).__SLIDEV_THEME__ = undefined
 
   try {
-    // Theme IIFE references window.Vue — must be exposed before eval
-    // eslint-disable-next-line no-eval
-    ;(0, eval)(code)
+    const script = document.createElement('script')
+    const nonce = (document.querySelector('script[nonce]') as HTMLScriptElement | null)?.nonce
+    if (nonce) script.nonce = nonce
+    script.textContent = code
+    document.head.appendChild(script)
+    script.remove()
   } catch (err) {
-    console.error('[slidev-shell] Failed to eval theme code:', err)
-    return undefined
+    console.warn('[slidev-shell] Inline script theme load failed, trying eval fallback:', err)
+  }
+
+  if (!(window as any).__SLIDEV_THEME__) {
+    try {
+      // Theme IIFE references window.Vue — must be exposed before eval
+      // eslint-disable-next-line no-eval
+      ;(0, eval)(code)
+    } catch (err) {
+      console.error('[slidev-shell] Failed to eval theme code:', err)
+      return undefined
+    }
   }
 
   return _applyTheme()

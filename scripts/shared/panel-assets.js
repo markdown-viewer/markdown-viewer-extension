@@ -96,6 +96,11 @@ export function writeSlidevShell(outdir) {
       console.warn('  ⚠️  dist/themes not found — run "npx tsx slidev-shell/build-themes.ts" first');
     }
 
+    // Guard window.localStorage / sessionStorage on opaque origins (e.g. srcdoc inside
+    // an opaque MCP App iframe), where merely reading the getter throws SecurityError
+    // before @slidev/client module imports finish initializing.
+    const storageGuard = `(function(){for(var k of['localStorage','sessionStorage']){try{void window[k]}catch{var m=new Map(),s={get length(){return m.size},clear:function(){m.clear()},getItem:function(a){return m.has(String(a))?m.get(String(a)):null},key:function(i){return Array.from(m.keys())[i]??null},removeItem:function(a){m.delete(String(a))},setItem:function(a,v){m.set(String(a),String(v))}};try{Object.defineProperty(window,k,{value:s,configurable:true})}catch{}}}})();`;
+
     const slidevInlineHtml = `<!DOCTYPE html>
 <html>
 <head>
@@ -106,6 +111,7 @@ export function writeSlidevShell(outdir) {
 </head>
 <body>
   <div id="app"></div>
+  <script nonce="__SLIDEV_NONCE__">${storageGuard}<\/script>
   <script type="module" nonce="__SLIDEV_NONCE__">${shellJs}<\/script>
 </body>
 </html>`;
