@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 import { chromium } from 'playwright-core';
 
+import { isWithinRoot, hasHiddenPathSegment, isAllowedAssetFile } from '../src/utils/local-asset-path.ts';
 import { DEFAULT_RENDER_SETTINGS } from '../src/config/defaults.ts';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
@@ -483,12 +484,13 @@ function isWithin(root, candidate) {
   return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
 }
 
-async function sendFile(response, filePath, root) {
+async function sendFile(response, filePath, root, restrictAssets = false) {
   try {
     if (root) {
       filePath = await fs.realpath(filePath);
-      if (!isWithin(root, filePath)) {
-        response.writeHead(403).end('Outside document directory');
+      if (!isWithinRoot(root, filePath) || (restrictAssets &&
+          (hasHiddenPathSegment(path.relative(root, filePath)) || !isAllowedAssetFile(filePath)))) {
+        response.writeHead(403).end('Forbidden document resource');
         return;
       }
     }
@@ -565,7 +567,13 @@ async function startAssetServer(documentDir) {
   const basePath = `/__documd/${token}`;
   // Embedded callers can supply an explicit root when the input is a staged document.
   const documentRoot = process.env.DOCUMD_DOCUMENT_ROOT ? await fs.realpath(process.env.DOCUMD_DOCUMENT_ROOT) : undefined;
-  documentDir = documentRoot ?? documentDir;
+  // Keep the source directory as the URL base, even when the read boundary is a repository.
+  const sourceDir = process.env.DOCUMD_DOCUMENT_DIR;
+  const restrictAssets = Boolean(sourceDir && documentRoot);
+  documentDir = restrictAssets ? await fs.realpath(sourceDir) : documentRoot ?? documentDir;
+  if (documentRoot && documentRoot !== documentDir && !isWithinRoot(documentRoot, documentDir)) {
+    throw new Error('Document directory is outside its access boundary');
+  }
   const virtualDirectory = virtualDocumentDirectory(documentDir);
   const rendererPath = `${basePath}/fs/${virtualDirectory}/__documd_renderer__.html`;
 
@@ -594,24 +602,24 @@ async function startAssetServer(documentDir) {
         } else if (!path.isAbsolute(localPath)) {
           localPath = path.resolve(documentDir, localPath);
         }
-        await sendFile(response, localPath, documentRoot);
+        await sendFile(response, localPath, documentRoot, restrictAssets);
         return;
       }
 
       if (url.pathname.startsWith(`${basePath}/document/`)) {
         const relativePath = decodeURIComponent(url.pathname.slice(`${basePath}/document/`.length));
         const localPath = path.resolve(documentDir, relativePath);
-        if (!isWithin(documentDir, localPath)) {
+        if (!isWithin(documentRoot ?? documentDir, localPath)) {
           response.writeHead(403).end('Outside document directory');
           return;
         }
-        await sendFile(response, localPath, documentRoot);
+        await sendFile(response, localPath, documentRoot, restrictAssets);
         return;
       }
 
       if (decodedPathname.startsWith(`${basePath}/fs/`)) {
         const virtualPath = decodedPathname.slice(`${basePath}/fs/`.length);
-        await sendFile(response, localPathFromVirtual(virtualPath), documentRoot);
+        await sendFile(response, localPathFromVirtual(virtualPath), documentRoot, restrictAssets);
         return;
       }
 

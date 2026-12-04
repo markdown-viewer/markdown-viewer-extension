@@ -99,6 +99,7 @@ const VIEWER_CONTAINER_MODE: ViewerContainerMode = 'panel';
 
 // Create plugin renderer using shared utility
 let pluginRenderer: ReturnType<typeof createPluginRenderer>;
+let afterDocumentRender: (() => Promise<void>) | undefined;
 let settingsThemesLoaded = false;
 let settingsThemesLoading: Promise<void> | null = null;
 let settingsLocalesLoaded = false;
@@ -109,12 +110,14 @@ let settingsLocalesLoaded = false;
 
 export async function initializePanel(api: PanelPlatform, host: PlatformBridgeAPI, options: {
   init: () => Promise<void>;
+  afterDocumentRender?: () => Promise<void>;
   onDownload?: ImageContextMenuOptions['onDownload'];
   setHostLine?: (key: string, line: number) => void;
 }): Promise<void> {
   globalThis.platform = platform = api;
   bridge = host;
   setHostLine = options.setHostLine;
+  afterDocumentRender = options.afterDocumentRender;
   pluginRenderer = createPluginRenderer(platform);
   initScrollSyncController();
 
@@ -363,7 +366,7 @@ async function handleDocumentUpdate(
   currentDocument.filename = newFilename;
   currentDocument.documentKey = newDocumentKey;
 
-  // Restore normal layout if switching from slidev mode
+  // Restore normal layout if switching from slidev mode (preserve host CSS variables!)
   if (isSlidevMode) {
     isSlidevMode = false;
     const slidevContainer = document.getElementById('slidev-container');
@@ -374,8 +377,13 @@ async function handleDocumentUpdate(
     if (contentArea) contentArea.style.display = '';
     const root = document.getElementById('vscode-root');
     if (root) root.style.cssText = '';
-    document.documentElement.style.cssText = '';
-    document.body.style.cssText = '';
+    for (const el of [document.documentElement, document.body]) {
+      el.style.removeProperty('margin');
+      el.style.removeProperty('padding');
+      el.style.removeProperty('width');
+      el.style.removeProperty('height');
+      el.style.removeProperty('overflow');
+    }
   }
 
   // Keep the wrapped copy for export flows (the panel viewer wraps the same
@@ -400,6 +408,7 @@ async function handleDocumentUpdate(
   } else {
     await panelViewer.updateContent(content, newFilename, updateOptions);
   }
+  await afterDocumentRender?.();
 }
 
 /**
@@ -420,8 +429,13 @@ async function handleSlidevFile(_filename: string, content: string): Promise<boo
 
     const root = document.getElementById('vscode-root')!;
     root.style.cssText = 'margin:0;padding:0;width:100%;height:100%;overflow:hidden';
-    document.documentElement.style.cssText = 'margin:0;padding:0;width:100%;height:100%;overflow:hidden';
-    document.body.style.cssText = 'margin:0;padding:0;width:100%;height:100%;overflow:hidden';
+    for (const el of [document.documentElement, document.body]) {
+      el.style.margin = '0';
+      el.style.padding = '0';
+      el.style.width = '100%';
+      el.style.height = '100%';
+      el.style.overflow = 'hidden';
+    }
 
     // Reuse or create a slidev container
     let slidevContainer = document.getElementById('slidev-container');
@@ -492,8 +506,13 @@ async function handleSlidevFile(_filename: string, content: string): Promise<boo
     if (contentArea) contentArea.style.display = '';
     const root = document.getElementById('vscode-root');
     if (root) root.style.cssText = '';
-    document.documentElement.style.cssText = '';
-    document.body.style.cssText = '';
+    for (const el of [document.documentElement, document.body]) {
+      el.style.removeProperty('margin');
+      el.style.removeProperty('padding');
+      el.style.removeProperty('width');
+      el.style.removeProperty('height');
+      el.style.removeProperty('overflow');
+    }
     const sc = document.getElementById('slidev-container');
     if (sc) sc.remove();
     return false;
@@ -558,7 +577,7 @@ function scrollToHeadingById(headingId: string): void {
 // Theme Handling (similar to Mobile)
 // ============================================================================
 
-async function handleSetTheme(payload: SetThemePayload): Promise<void> {
+async function handleSetTheme(payload: SetThemePayload, persist = true): Promise<void> {
   const { themeId } = payload;
 
   try {
@@ -568,7 +587,7 @@ async function handleSetTheme(payload: SetThemePayload): Promise<void> {
       themeId,
       scrollController: scrollSyncController,
       applyTheme: loadAndApplyTheme,
-      saveTheme: (id) => themeManager.saveSelectedTheme(id),
+      saveTheme: persist ? (id) => themeManager.saveSelectedTheme(id) : async () => {},
       rerender: async (scrollLine) => {
         // Re-render if we have content - force render to regenerate diagrams
         await rerenderCurrentDocument({ forceRender: true, scrollLine });
@@ -1311,9 +1330,29 @@ function handleSyncHostNavigation(payload: SyncHostNavigationPayload): void {
 export const panelActions = {
   open: handleOpenDocument,
   update: handleUpdateContent,
-  theme: (themeId: string) => handleSetTheme({ themeId }),
+  theme: (themeId: string, persist = true) => handleSetTheme({ themeId }, persist),
+  zoom: (zoom: number) => handleSetZoom({ zoom }),
+  getZoom: () => Math.round(currentZoomLevel * 100),
+  getActiveHeading: () => {
+    const contentDiv = document.getElementById('markdown-content');
+    const wrapper = document.getElementById('markdown-wrapper');
+    if (!contentDiv || !wrapper) return null;
+    const headings = contentDiv.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6');
+    if (!headings.length) return null;
+    const scrollTop = wrapper.scrollTop;
+    const wrapperRect = wrapper.getBoundingClientRect();
+    let active: HTMLElement | null = null;
+    for (const heading of headings) {
+      const top = heading.getBoundingClientRect().top - wrapperRect.top + scrollTop;
+      if (top <= scrollTop + 24) active = heading;
+      else break;
+    }
+    const target = active || headings[0];
+    return target ? { id: target.id || '', text: (target.textContent || '').trim() } : null;
+  },
   settings: handleOpenSettings,
   search: handleOpenSearch,
+  toc: () => tocPanel?.toggle(),
   docx: handleExportDocx,
   epub: handleExportEpub,
   html: handleExportHtml,
