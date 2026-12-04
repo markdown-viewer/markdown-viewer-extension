@@ -18,6 +18,7 @@ import {
 import { documentRevision, lookup, register, snapshot } from '../shared/doc-registry';
 import { readAppHtml, readStaticAsset, readStaticAssetChunk } from './asset-store';
 import { closeDiagramWorker, renderDiagramOnServer } from './diagram-worker';
+import { ViewWatch } from './view-watch';
 import pkg from '../../../package.json';
 
 const AUX_URI = 'ui://docu-md/aux.html';
@@ -176,8 +177,8 @@ function sessionContext(meta: RequestMeta, viewContextId?: unknown): SessionCont
   return context;
 }
 
-async function listAppDocs(ctx: SessionContext) {
-  const context = await discover(ctx);
+async function listAppDocs(ctx: SessionContext, watch?: ViewWatch) {
+  const context = await discover(ctx, watch?.observe);
   const docs = context.items.map(item => ({
     ...register(item.file),
     detail: item.detail,
@@ -195,9 +196,22 @@ async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext):
 
   let data: unknown;
   switch (type) {
-    case 'LIST_DOCS':
-      data = await listAppDocs(ctx);
+    case 'LIST_DOCS': {
+      ViewWatch.get(p.watchId)?.close();
+      const watch = p.watch === true ? new ViewWatch() : undefined;
+      try {
+        data = { ...await listAppDocs(ctx, watch), watchId: watch?.id };
+      } catch (error) {
+        watch?.close();
+        throw error;
+      }
       break;
+    }
+    case 'WAIT_FOR_CHANGE': {
+      const watch = ViewWatch.get(p.watchId);
+      data = watch ? await watch.wait(id, p.rev) : { rev: null, listChanged: true };
+      break;
+    }
     case 'READ_DOC': {
       if (!id) throw new InputError('Missing document ID');
       const snap = snapshot(id);

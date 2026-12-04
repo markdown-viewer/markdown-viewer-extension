@@ -131,7 +131,9 @@ export function boundaryRoots(): string[] {
 }
 
 type Candidate = { file: string; at: number; root: string };
+export type ObserveDirectory = (dir: string, changed: (name: string) => boolean) => void;
 interface ScanBudget {
+  observe?: ObserveDirectory;
   maxFiles: number;
   filesFound: number;
   ignoreGenerated: boolean;
@@ -149,7 +151,22 @@ async function scan(dir: string, depth: number, root: string, budget: ScanBudget
   const files: Candidate[] = [];
   try {
     if (!(await lstat(dir)).isDirectory()) return files;
-    for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const known = new Set<string>();
+    let listed = false;
+    budget.observe?.(dir, name => {
+      if (!listed) return true;
+      const file = join(dir, name);
+      if (known.has(name)) return !existsSync(file);
+      if (!name.startsWith('.') && supported(name)) return true;
+      if (!depth || shouldSkipDir(name, budget.ignoreGenerated)) return false;
+      try { return statSync(file).isDirectory(); } catch { return false; }
+    });
+    const entries = await readdir(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isDirectory() || (entry.isFile() && supported(entry.name))) known.add(entry.name);
+    }
+    listed = true;
+    for (const entry of entries) {
       if (budget.filesFound >= budget.maxFiles) break;
       const isHidden = entry.name.startsWith('.');
       if (entry.isDirectory()) {
@@ -177,8 +194,7 @@ function fallbackArtifactDirs(conversation: string): string[] {
   try {
     return readdirSync(root, { withFileTypes: true })
       .filter(d => d.isDirectory())
-      .map(d => join(root, d.name, 'brain', conversation))
-      .filter(dir => existsSync(dir));
+      .map(d => join(root, d.name, 'brain', conversation));
   } catch {
     return [];
   }
@@ -251,7 +267,7 @@ function artifactDirectories(options: DiscoverOptions) {
   return options.artifactDirs?.length ? options.artifactDirs : fallbackArtifactDirs(options.conversation || '');
 }
 
-export async function discover(options: DiscoverOptions = {}) {
+export async function discover(options: DiscoverOptions = {}, observe?: ObserveDirectory) {
   const { visible } = artifactVisibility(options);
   const rawArtifactDirs = artifactDirectories(options);
   const folders = readState<string[]>('watchDirs', []);
@@ -263,18 +279,19 @@ export async function discover(options: DiscoverOptions = {}) {
       try {
         const r = await realpath(item);
         if ((await lstat(r)).isDirectory()) resolved.push(r);
-      } catch { /* ignore stale dirs */ }
+      } catch { observe?.(item, () => true); }
     }
     return [...new Set(resolved)];
   };
 
+  observe?.(artifactHistory, name => /^[a-f0-9]{64}$/.test(name));
   const artifactDirs = await canonicalRoots(rawArtifactDirs);
   const workspaces = (await canonicalRoots(rawWorkspaces)).filter(visible);
   const watchedDirs = (await canonicalRoots(folders)).filter(visible);
 
   async function scanRoots(roots: string[], depth: number, maxFiles: number, ignoreGenerated: boolean) {
     return (await Promise.all(roots.map(async root => {
-      const budget: ScanBudget = { maxFiles, filesFound: 0, ignoreGenerated, visible };
+      const budget: ScanBudget = { maxFiles, filesFound: 0, ignoreGenerated, visible, observe };
       return scan(root, depth, root, budget);
     }))).flat();
   }
@@ -287,7 +304,11 @@ export async function discover(options: DiscoverOptions = {}) {
   const validated = (file: string) => {
     try { return [documentPath(file)]; } catch { return []; }
   };
-  const recentFiles = recent().flatMap(x => validated(x.value).filter(visible).map(file => ({ file, at: x.at })));
+  const historyEntries = recent();
+  const historyKeys = new Set(historyEntries.map(entry => basename(entry.file)));
+  observe?.(history, name => /^[a-f0-9]{64}$/.test(name) && (!historyKeys.has(name) || !existsSync(join(history, name))));
+  observe?.(stateDir, name => name === 'workspaces.json' || name === 'watchDirs.json');
+  const recentFiles = historyEntries.flatMap(x => validated(x.value).filter(visible).map(file => ({ file, at: x.at })));
 
   const wsLabels = buildRootLabels(workspaces);
   const watchLabels = buildRootLabels(watchedDirs);

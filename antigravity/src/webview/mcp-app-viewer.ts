@@ -51,6 +51,7 @@ let viewContextId = '';
 let activeFilename = '';
 let activeContent = '';
 let activeRev = '';
+let watchId = '';
 let docs: SwitcherDocument[] = [];
 let workspaces: string[] = [];
 let watchDirs: string[] = [];
@@ -404,10 +405,16 @@ async function openAuxDoc(doc: SwitcherDocument, open: boolean) {
 }
 
 async function refreshAuxList(preferDocId?: string, preferDocUri?: string, themeId?: string) {
-  let res = await appRpc<{ docs: SwitcherDocument[]; workspaces?: string[]; watchDirs: string[] }>('LIST_DOCS', {}, '');
-  docs = res?.docs || [];
-  workspaces = res?.workspaces || [];
-  watchDirs = res?.watchDirs || [];
+  async function list() {
+    const result = await appRpc<{ docs: SwitcherDocument[]; workspaces: string[]; watchDirs: string[]; watchId: string }>(
+      'LIST_DOCS', { watch: true, watchId }, '',
+    );
+    docs = result.docs;
+    workspaces = result.workspaces;
+    watchDirs = result.watchDirs;
+    watchId = result.watchId;
+  }
+  await list();
 
   let target = (preferDocId ? docs.find(d => d.id === preferDocId) : undefined)
     || (preferDocUri ? docs.find(d => d.uri === preferDocUri) : undefined);
@@ -416,10 +423,7 @@ async function refreshAuxList(preferDocId?: string, preferDocUri?: string, theme
   if (!target && preferDocUri) {
     try {
       const reopened = await appRpc<SwitcherDocument>('OPEN_PATH', { path: preferDocUri }, '');
-      res = await appRpc<{ docs: SwitcherDocument[]; workspaces?: string[]; watchDirs: string[] }>('LIST_DOCS', {}, '');
-      docs = res?.docs || [];
-      workspaces = res?.workspaces || [];
-      watchDirs = res?.watchDirs || [];
+      await list();
       target = docs.find(d => d.id === reopened.id) || reopened;
     } catch {
       // File may have been moved or deleted since the historical conversation.
@@ -436,6 +440,7 @@ async function refreshAuxList(preferDocId?: string, preferDocUri?: string, theme
     // Apply per-preview theme without overwriting the user's saved default theme.
     if (themeId) await panelActions.theme(themeId, false);
   } else {
+    if (activeDoc) await panelActions.open({ filename: '', content: '' });
     activeDoc = null;
     activeFilename = '';
     activeContent = '';
@@ -682,22 +687,30 @@ async function start() {
       });
     };
 
-    // Lightweight live-reload polling while aux_pane is visible.
-    let polling = false;
-    setInterval(() => {
-      if (polling || document.hidden || !activeDoc) return;
-      polling = true;
+    async function monitor() {
+      let delay = 0;
       const doc = activeDoc;
-      void appRpc<{ rev: string | null }>('CHECK_REV', {}, doc.id).then(({ rev }) => {
-        if (doc !== activeDoc || rev === activeRev) return;
-        return enqueue(async () => {
-          if (doc !== activeDoc) return;
-          if (rev === null) await refreshAuxList(undefined, doc.uri);
-          else if (rev) await openAuxDoc(doc, false);
+      const listing = watchId;
+      try {
+        if (document.hidden || !listing) { delay = 100; return; }
+        const change = await appRpc<{ rev: string | null; listChanged: boolean }>(
+          'WAIT_FOR_CHANGE', { rev: doc ? activeRev : null, watchId: listing }, doc?.id || '',
+        );
+        if (listing !== watchId || doc !== activeDoc || document.hidden) return;
+        if (!change.listChanged && (!doc || change.rev === activeRev)) return;
+        await enqueue(async () => {
+          if (listing !== watchId || doc !== activeDoc) return;
+          if (doc && change.rev === null) await refreshAuxList(undefined, doc.uri);
+          else {
+            if (doc && change.rev !== activeRev) await openAuxDoc(doc, false);
+            if (change.listChanged) await refreshAuxList();
+          }
         });
-      }).catch(() => { /* Retry transport failures at the next visible poll. */ })
-        .finally(() => { polling = false; });
-    }, 1500);
+      } catch {
+        delay = 500;
+      } finally { setTimeout(monitor, delay); }
+    }
+    void monitor();
   } else {
     element('file-title').hidden = false;
   }

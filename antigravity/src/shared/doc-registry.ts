@@ -28,7 +28,12 @@ function revision(file: string) {
 
 export function documentRevision(id: string): string | null {
   if (!documents.has(id)) return null;
-  return revision(lookup(id));
+  try {
+    return revision(lookup(id)) || null;
+  } catch (error) {
+    if (error instanceof InputError || ['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code || '')) return null;
+    throw error;
+  }
 }
 
 export function snapshot(id: string) {

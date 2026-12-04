@@ -45,8 +45,13 @@ function startMcpServer(t: TestContext, env: NodeJS.ProcessEnv) {
   });
   let seq = 1;
   const send = (method: string, params?: unknown, timeoutMs = 90_000) => new Promise<Record<string, unknown>>((resolve, reject) => {
+    if (!child.stdin.writable || child.exitCode !== null) return reject(new Error('MCP process stopped'));
     const id = seq++;
-    const timer = setTimeout(() => reject(new Error('MCP timeout: ' + method)), timeoutMs);
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error('MCP timeout: ' + method));
+    }, timeoutMs);
+    timer.unref();
     pending.set(id, msg => { clearTimeout(timer); resolve(msg); });
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, ...(params !== undefined ? { params } : {}) }) + '\n');
   });
@@ -75,6 +80,40 @@ async function browserPage(t: TestContext, viewport = { width: 1200, height: 800
     } finally { await browser.close(); }
   });
   return page;
+}
+
+async function mountAux(page: Awaited<ReturnType<typeof browserPage>>, auxHtml: string, toolResult: unknown) {
+  // Mount the app with a host-imposed CSP in an iframe (no outer shell, no 127.0.0.1!).
+  await page.setContent(`<!doctype html><html><body style="margin:0;height:100vh"><iframe id="app" style="width:100%;height:100%;border:0"></iframe></body></html>`);
+  await evalJs(page, `({ html, toolResult }) => {
+    const iframe = document.getElementById('app');
+    window.addEventListener('message', async event => {
+      if (event.source !== iframe.contentWindow) return;
+      const msg = event.data;
+      if (!msg || msg.jsonrpc !== '2.0') return;
+      if (msg.method === 'ui/initialize') {
+        iframe.contentWindow.postMessage({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            protocolVersion: '2026-01-26',
+            hostInfo: { name: 'antigravity-test', version: '1.0.0' },
+            hostContext: { theme: 'dark', styles: { variables: { '--color-background-primary': '#1e1e1e', '--color-text-primary': '#e5e5e5' } } },
+            hostCapabilities: { serverTools: {}, openLinks: {}, message: { text: {} }, updateModelContext: { text: {} } },
+          },
+        }, '*');
+      } else if (msg.method === 'ui/notifications/initialized') {
+        iframe.contentWindow.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: toolResult }, '*');
+      } else if (msg.method === 'tools/call') {
+        const result = await window.__mcpCallTool(msg.params.name, msg.params.arguments);
+        iframe.contentWindow.postMessage({ jsonrpc: '2.0', id: msg.id, result }, '*');
+      } else if (msg.method === 'ui/update-model-context' || msg.method === 'ui/message' || msg.method === 'com.google.antigravity/toggle-aux-pane') {
+        const result = await window.__recordHostEvent(msg.method, msg.params);
+        iframe.contentWindow.postMessage({ jsonrpc: '2.0', id: msg.id, result }, '*');
+      }
+    });
+    iframe.srcdoc = html;
+  }`, { html: withHostCsp(auxHtml), toolResult });
 }
 
 test('resource containment uses Windows drive boundaries', () => {
@@ -328,6 +367,7 @@ test('packaging, tool negotiation, security confinement, and headless exports', 
 });
 
 test('Single-file MCP App renders diagrams, relative assets, Artifacts, drawer, cold-start replay, AI actions, and opaque files under strict CSP', { timeout: 180000 }, async t => {
+  const page = await browserPage(t, { width: 1100, height: 800 });
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'docu-md-app-e2e-')));
   const state = path.join(root, 'state');
   const repo = path.join(root, 'my-repo');
@@ -402,7 +442,6 @@ test('Single-file MCP App renders diagrams, relative assets, Artifacts, drawer, 
     },
   };
 
-  const page = await browserPage(t, { width: 1100, height: 800 });
   let inFlight = 0;
   let peakCalls = 0;
   const openedDocuments: string[] = [];
@@ -437,37 +476,7 @@ test('Single-file MCP App renders diagrams, relative assets, Artifacts, drawer, 
     return {};
   });
 
-  // Mount the app with a host-imposed CSP in an iframe (no outer shell, no 127.0.0.1!).
-  await page.setContent(`<!doctype html><html><body style="margin:0;height:100vh"><iframe id="app" style="width:100%;height:100%;border:0"></iframe></body></html>`);
-  await evalJs(page, `({ html, toolResult }) => {
-    const iframe = document.getElementById('app');
-    window.addEventListener('message', async event => {
-      if (event.source !== iframe.contentWindow) return;
-      const msg = event.data;
-      if (!msg || msg.jsonrpc !== '2.0') return;
-      if (msg.method === 'ui/initialize') {
-        iframe.contentWindow.postMessage({
-          jsonrpc: '2.0',
-          id: msg.id,
-          result: {
-            protocolVersion: '2026-01-26',
-            hostInfo: { name: 'antigravity-test', version: '1.0.0' },
-            hostContext: { theme: 'dark', styles: { variables: { '--color-background-primary': '#1e1e1e', '--color-text-primary': '#e5e5e5' } } },
-            hostCapabilities: { serverTools: {}, openLinks: {}, message: { text: {} }, updateModelContext: { text: {} } },
-          },
-        }, '*');
-      } else if (msg.method === 'ui/notifications/initialized') {
-        iframe.contentWindow.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: toolResult }, '*');
-      } else if (msg.method === 'tools/call') {
-        const result = await window.__mcpCallTool(msg.params.name, msg.params.arguments);
-        iframe.contentWindow.postMessage({ jsonrpc: '2.0', id: msg.id, result }, '*');
-      } else if (msg.method === 'ui/update-model-context' || msg.method === 'ui/message' || msg.method === 'com.google.antigravity/toggle-aux-pane') {
-        const result = await window.__recordHostEvent(msg.method, msg.params);
-        iframe.contentWindow.postMessage({ jsonrpc: '2.0', id: msg.id, result }, '*');
-      }
-    });
-    iframe.srcdoc = html;
-  }`, { html: withHostCsp(auxHtml), toolResult: replayedToolResult });
+  await mountAux(page, auxHtml, replayedToolResult);
 
   const frame = page.frameLocator('#app');
   await frame.getByRole('heading', { name: 'MCP App Report', exact: true }).waitFor({ timeout: 25000 });
@@ -600,7 +609,76 @@ test('Single-file MCP App renders diagrams, relative assets, Artifacts, drawer, 
   assert.match(await fileFrame.locator('.vscode-toc-drawer').innerText(), /Details/);
 });
 
+test('visible pane follows atomic saves, folder membership and the last document', { timeout: 60000 }, async t => {
+  const page = await browserPage(t);
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'docu-md-live-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const folder = path.join(root, 'docs');
+  await fs.mkdir(folder);
+  const file = path.join(folder, 'Example.md');
+  const body = ['# Example', '![Local](./local.png)', ...Array.from({ length: 80 }, (_, i) => 'Paragraph ' + i), 'Before update'].join('\n\n');
+  await fs.copyFile('demo/icon48.png', path.join(folder, 'local.png'));
+  await fs.writeFile(file, body);
+  const state = path.join(root, 'state');
+  const server = startMcpServer(t, { ...process.env, DOCU_MD_STATE_DIR: state });
+  await server.send('initialize', uiInit);
+  const preview = await server.send('tools/call', { name: 'docu_preview', arguments: { file_path: file, workspace_root: folder } });
+  const html = (await server.send('resources/read', { uri: 'ui://docu-md/aux.html' })).result as { contents: { text: string }[] };
+  const calls: Array<{ type: string; payload: Record<string, unknown> }> = [];
+  await page.exposeFunction('__mcpCallTool', async (name: string, args: typeof calls[number]) => {
+    calls.push(args);
+    return (await server.send('tools/call', { name, arguments: args })).result;
+  });
+  await mountAux(page, html.contents[0].text, preview.result);
+  const frame = page.frameLocator('#app');
+  const content = frame.locator('#markdown-content');
+  await content.getByRole('heading', { name: 'Example' }).waitFor();
+  const appFrame = page.frames().find(f => f !== page.mainFrame())!;
+
+  await t.test('atomic save reaches the DOM within 300 ms and preserves scroll', async () => {
+    const scroll = await evalJs<number>(appFrame, `() => {
+      const wrapper = document.querySelector('#markdown-wrapper');
+      wrapper.scrollTop = 450;
+      const content = document.querySelector('#markdown-content');
+      const observer = new MutationObserver(() => {
+        if (content.textContent.includes('After update')) {
+          content.dataset.updatedAt = String(Date.now());
+          observer.disconnect();
+        }
+      });
+      observer.observe(content, { childList: true, subtree: true, characterData: true });
+      return wrapper.scrollTop;
+    }`);
+    assert.ok(scroll > 0);
+    const lists = () => calls.filter(call => call.type === 'LIST_DOCS').length;
+    const before = lists();
+    await fs.writeFile(file + '.tmp', body.replace('Before update', 'After update'));
+    const start = Date.now();
+    await fs.rename(file + '.tmp', file);
+    await waitFor(appFrame, "() => document.querySelector('#markdown-content').dataset.updatedAt", 5000);
+    const latency = Number(await content.getAttribute('data-updated-at')) - start;
+    t.diagnostic('Atomic save to DOM: ' + latency + ' ms');
+    assert.ok(latency < 300, 'Atomic save took ' + latency + ' ms');
+    assert.equal(lists(), before);
+    assert.equal(await frame.locator('#markdown-wrapper').evaluate(el => el.scrollTop), scroll);
+  });
+
+  const added = path.join(folder, 'Added.md');
+  await fs.writeFile(added, '# Added');
+  await frame.locator('#drawer-list [data-doc-name="Added.md"]').waitFor();
+  await fs.rename(file, path.join(folder, 'Renamed.md'));
+  await frame.locator('#drawer-list [data-doc-name="Example.md"]').waitFor({ state: 'detached' });
+  await frame.locator('#drawer-list [data-doc-name="Renamed.md"]').waitFor();
+  await fs.unlink(added);
+  await fs.unlink(path.join(folder, 'Renamed.md'));
+  await waitFor(appFrame, "() => document.querySelector('#export').disabled && !document.querySelector('#markdown-content').textContent.trim()");
+  assert.equal(await frame.locator('#drawer-list [role="option"]').count(), 0);
+  await fs.writeFile(added, '# Added again');
+  await content.getByRole('heading', { name: 'Added again' }).waitFor();
+});
+
 test('Slidev presentations render with themes and diagrams under strict CSP without unsafe-eval', { timeout: 120000 }, async t => {
+  const page = await browserPage(t, { width: 1100, height: 800 });
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'docu-md-slidev-e2e-')));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const state = path.join(root, 'state');
@@ -637,7 +715,6 @@ test('Slidev presentations render with themes and diagrams under strict CSP with
     arguments: { file_path: slidesFile },
   })).result;
 
-  const page = await browserPage(t, { width: 1100, height: 800 });
   const pageErrors: string[] = [];
   page.on('pageerror', err => pageErrors.push(err.message));
   const MOBILE_PROXY_LIMIT = 2 * 1024 * 1024;
