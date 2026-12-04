@@ -1,10 +1,19 @@
 ---
 name: docu-md
-description: Preview a local Markdown or diagram file in the auxiliary pane, or export it to DOCX, PDF, EPUB or HTML.
+description: Preview Markdown, diagrams (Mermaid/PlantUML/Graphviz/Vega/Draw.io), OpenAPI specs, or Slidev decks in the interactive docu.md auxiliary pane, or export them to Word (DOCX), PDF, EPUB, or HTML. Use when the user asks to preview/open/render a document or report ("预览文档", "预览一下报告", "打开右边看", "渲染图表"), or export to Word/DOCX/PDF/EPUB/HTML ("导出 Word", "转成 PDF", "把右边这个导出成 Word/PDF"), or proactively after generating a substantial Markdown report/artifact.
 ---
 
-For a preview, call `docu_preview` with the absolute `file_path` (and optional `theme` and `workspace_root`).
-It automatically opens or updates the docu.md MCP App auxiliary pane in place on both desktop and mobile remote clients, and indexes the current conversation's Artifacts and repository workspace documents.
+# docu.md
 
-For an export, call `docu_export` with the source path and requested formats (`docx`, `pdf`, `epub`, `html`; defaults to `docx`).
-Return the paths reported by the tool. Enable `reveal` only when requested.
+## Previewing Documents (`docu_preview`)
+- Call `docu_preview` with `file_path` (absolute path, `~/...`, or `file://` URI), plus optional `theme` and `workspace_root`.
+- Opens or updates the interactive `docu.md` auxiliary pane in place on both desktop and mobile remote clients, preserving scroll position when updating the same document.
+- After generating or substantially updating a Markdown report, architecture doc, or artifact, proactively offer or invoke `docu_preview` so the user can inspect rendered diagrams, math, and tables.
+- Popular `theme` presets: `default`, `academic`, `business`, `technical`, `minimal`, `midnight` (all 34 built-in theme IDs are accepted; a per-preview `theme` does not overwrite the user's saved default).
+
+## Exporting Documents (`docu_export`)
+- Call `docu_export` with `formats` (`docx`, `pdf`, `epub`, `html`; defaults to `['docx']`). You can pass multiple formats in a single call to share one browser session.
+- `file_path` is **optional**: if the user says "export the document on the right" / "把右边这个导出成 Word/PDF", omit `file_path` and `docu_export` automatically exports the document currently open in `docu.md`.
+- `overwrite` defaults to `true` (replaces an existing output file of the same name instead of piling up `report (1).docx`, `(2)`). Set `overwrite: false` only if the user explicitly asks to keep older copies.
+- Saves beside the source file unless `output_dir` is provided. Enable `reveal: true` only when the user explicitly asks to reveal/open the exported file in Finder/Explorer.
+- Return the exported file path(s) reported by the tool.

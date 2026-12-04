@@ -175,6 +175,7 @@ let rendererThemeConfig: RendererThemeConfig | null = null;
 
 /** Captures the blob passed to platform.file.download during an export. */
 let capturedDownload: Blob | null = null;
+const diagramRenderCache = new Map<string, Promise<unknown>>();
 
 /**
  * Return the blob captured by the platform file.download mock. Read via a
@@ -296,7 +297,16 @@ function configurePlatform(request: CliBrowserRenderRequest): DocumentService {
       return rendererThemeConfig;
     },
     render(type: string, content: string | object) {
-      return handleRender({ renderType: type, input: content, themeConfig: rendererThemeConfig });
+      const cacheKey = JSON.stringify([type, content, rendererThemeConfig]);
+      const cached = diagramRenderCache.get(cacheKey);
+      if (cached) return cached;
+      const pending = handleRender({ renderType: type, input: content, themeConfig: rendererThemeConfig })
+        .catch((error) => {
+          diagramRenderCache.delete(cacheKey);
+          throw error;
+        });
+      diagramRenderCache.set(cacheKey, pending);
+      return pending;
     },
   };
 
@@ -498,6 +508,7 @@ async function renderEpub(request: CliBrowserRenderRequest): Promise<{ filename:
   }
 
   await renderContent(request);
+  capturedDownload = null;
 
   let resultFilename = '';
   let exportError: string | null = null;
@@ -516,11 +527,9 @@ async function renderEpub(request: CliBrowserRenderRequest): Promise<{ filename:
   if (exportError) {
     throw new Error(exportError);
   }
-  if (!capturedDownload) {
-    throw new Error('EPUB export completed but no download blob was captured');
-  }
-
-  const bytes = new Uint8Array(await capturedDownload.arrayBuffer());
+  const bytes = new Uint8Array(
+    await requireCapturedDownload('EPUB export completed but no download blob was captured').arrayBuffer(),
+  );
   return { filename: resultFilename || toEpubFallbackName(request.filename), base64: bytesToBase64(bytes) };
 }
 
@@ -954,6 +963,7 @@ async function renderPdf(request: CliBrowserRenderRequest): Promise<void> {
   if (!(markdownPage instanceof HTMLElement)) {
     throw new Error('CLI renderer page is missing its Markdown containers');
   }
+  document.getElementById('mv-print-inject')?.remove();
   const printStyle = document.createElement('style');
   printStyle.id = 'mv-print-inject';
   printStyle.textContent = buildPrintCss(markdownPage);

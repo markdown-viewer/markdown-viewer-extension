@@ -113,6 +113,8 @@ export async function initializePanel(api: PanelPlatform, host: PlatformBridgeAP
   afterDocumentRender?: () => Promise<void>;
   onDownload?: ImageContextMenuOptions['onDownload'];
   setHostLine?: (key: string, line: number) => void;
+  deferSettingsWarmup?: boolean;
+  initialThemeId?: string;
 }): Promise<void> {
   globalThis.platform = platform = api;
   bridge = host;
@@ -137,10 +139,10 @@ export async function initializePanel(api: PanelPlatform, host: PlatformBridgeAP
   // Initialize localization (shared with Chrome/Mobile)
   await Localization.init();
 
-  // Load saved theme using shared themeManager (same as Chrome)
-  // This reads 'selectedTheme' from platform.storage
-  // Must be done BEFORE initializeUI() so settingsPanel gets the correct initial theme
-  currentThemeId = await themeManager.loadSelectedTheme();
+  // Load saved theme using shared themeManager (same as Chrome), unless caller supplied an initial override
+  // (e.g. per-preview temporary theme) to avoid loading and applying two themes on cold start.
+  // Must be done BEFORE initializeUI() so settingsPanel gets the correct initial theme.
+  currentThemeId = options.initialThemeId || await themeManager.loadSelectedTheme();
 
   // Initialize toolbar and settings panel (after theme is loaded)
   initializeUI(options.onDownload);
@@ -189,7 +191,9 @@ export async function initializePanel(api: PanelPlatform, host: PlatformBridgeAP
   // Notify extension that webview is ready
   bridge.postMessage('READY', {});
 
-  void warmSettingsPanelData();
+  if (!options.deferSettingsWarmup) {
+    void warmSettingsPanelData();
+  }
 }
 
 async function warmSettingsPanelData(): Promise<void> {
@@ -577,11 +581,20 @@ function scrollToHeadingById(headingId: string): void {
 // Theme Handling (similar to Mobile)
 // ============================================================================
 
-async function handleSetTheme(payload: SetThemePayload, persist = true): Promise<void> {
+async function handleSetTheme(payload: SetThemePayload, persist = true, rerender = true): Promise<void> {
   const { themeId } = payload;
 
   try {
     currentThemeId = themeId;
+
+    if (!rerender) {
+      await loadAndApplyTheme(themeId);
+      if (persist) {
+        await themeManager.saveSelectedTheme(themeId);
+      }
+      bridge.postMessage('THEME_CHANGED', { themeId });
+      return;
+    }
 
     await handleThemeSwitchFlow({
       themeId,
@@ -1012,15 +1025,18 @@ async function loadThemesForSettings(): Promise<void> {
     // Fetch theme registry
     const registry = JSON.parse(await platform.resource.fetch('themes/registry.json')) as {
       categories: Record<string, { name: string; name_en: string; order?: number }>;
-      themes: Array<{ id: string; file: string; category: string; order?: number }>;
+      themes: Array<{ id: string; file: string; category: string; order?: number; name?: string; name_en?: string }>;
     };
 
-    // Load theme metadata
+    const locale = Localization.getLocale();
+    const useEnglish = !locale.startsWith('zh');
+
+    // Load theme metadata (use inline names from enriched registry.json when available to avoid N fetches)
     const themePromises = registry.themes.map(async (info) => {
       try {
-        const data = JSON.parse(await platform.resource.fetch(`themes/presets/${info.file}`)) as { id: string; name: string; name_en: string };
-        const locale = Localization.getLocale();
-        const useEnglish = !locale.startsWith('zh');
+        const data = (info.name && info.name_en)
+          ? { id: info.id, name: info.name, name_en: info.name_en }
+          : JSON.parse(await platform.resource.fetch(`themes/presets/${info.file}`)) as { id: string; name: string; name_en: string };
         const categoryInfo = registry.categories[info.category];
         return {
           id: data.id,
@@ -1330,10 +1346,11 @@ function handleSyncHostNavigation(payload: SyncHostNavigationPayload): void {
 export const panelActions = {
   open: handleOpenDocument,
   update: handleUpdateContent,
-  theme: (themeId: string, persist = true) => handleSetTheme({ themeId }, persist),
+  theme: (themeId: string, persist = true, rerender = true) => handleSetTheme({ themeId }, persist, rerender),
   zoom: (zoom: number) => handleSetZoom({ zoom }),
   getThemeId: () => currentThemeId,
   getZoom: () => Math.round(currentZoomLevel * 100),
+  getScrollLine: () => getCurrentScrollLine(),
   getActiveHeading: () => {
     const contentDiv = document.getElementById('markdown-content');
     const wrapper = document.getElementById('markdown-wrapper');

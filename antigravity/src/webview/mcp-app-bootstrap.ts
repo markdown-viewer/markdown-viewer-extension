@@ -81,12 +81,24 @@ async function fetchAsset(
   return new TextDecoder('utf-8').decode(combined);
 }
 
-function showBootstrapStatus(text: string) {
+function showBootstrapStatus(text: string, allowRetry = false) {
   const el = document.getElementById('status');
   if (!el) return;
   const span = document.createElement('span');
   span.textContent = text;
-  el.replaceChildren(span);
+  if (!allowRetry) {
+    el.replaceChildren(span);
+    return;
+  }
+  const retry = document.createElement('button');
+  retry.type = 'button';
+  retry.textContent = 'Retry';
+  retry.onclick = () => { void boot().catch(handleBootError); };
+  el.replaceChildren(span, retry);
+}
+
+function handleBootError(error: unknown) {
+  showBootstrapStatus(error instanceof Error ? error.message : String(error), true);
 }
 
 function applyContextBasic(ctx: McpUiHostContext | undefined) {
@@ -144,8 +156,13 @@ app.ontoolcancelled = params => {
   else pendingToolCancelled.push(params);
 };
 
+let connected = false;
+
 async function boot() {
-  await app.connect();
+  if (!connected) {
+    await app.connect();
+    connected = true;
+  }
   applyContextBasic(app.getHostContext());
   showBootstrapStatus('Loading docu.md…');
 
@@ -199,6 +216,4 @@ async function boot() {
   document.body.appendChild(script);
 }
 
-void boot().catch(error => {
-  showBootstrapStatus(error instanceof Error ? error.message : String(error));
-});
+void boot().catch(handleBootError);

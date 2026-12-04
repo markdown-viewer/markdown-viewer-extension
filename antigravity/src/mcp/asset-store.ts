@@ -93,7 +93,10 @@ export function readStaticAssetChunk(
   if (useGzip) {
     let cached = gzipCache.get(real);
     if (!cached) {
-      cached = gzipSync(readFileSync(real), { level: 6 });
+      const precompressed = `${real}.gz`;
+      cached = existsSync(precompressed)
+        ? readFileSync(precompressed)
+        : gzipSync(readFileSync(real), { level: 6 });
       gzipCache.set(real, cached);
     }
     buf = cached;

@@ -14,7 +14,9 @@ export const themes = registry.themes.map(entry => entry.id);
 export function themeFor(value?: unknown) {
   const saved = readState<{ markdownViewerSettings?: Partial<SettingTypes> }>('settings', {}).markdownViewerSettings;
   const theme = value ?? (saved?.themeId && themes.includes(saved.themeId) ? saved.themeId : DEFAULT_SETTINGS.themeId);
-  if (typeof theme !== 'string' || !themes.includes(theme)) throw new InputError('Unknown theme');
+  if (typeof theme !== 'string' || !themes.includes(theme)) {
+    throw new InputError(`Unknown theme "${String(theme)}". Available: ${themes.join(', ')}`);
+  }
   return theme;
 }
 
@@ -53,37 +55,88 @@ async function runCli(args: string[], documentDir: string, documentRoot: string)
   });
 }
 
-export async function saveExport(source: string, dir: string, format: OutputExtension, generate: (temp: string) => Promise<void>, filename = source) {
+export async function saveExport(
+  source: string,
+  dir: string,
+  format: OutputExtension,
+  generate: (temp: string) => Promise<void>,
+  filename = source,
+  overwrite = false,
+) {
   const temp = await mkdtemp(join(stateDir, 'export-'));
   try {
     const output = join(temp, 'document.' + format);
     await generate(output);
-    return await publish(output, filename, dir, format);
+    return await publish(output, filename, dir, format, overwrite);
   } finally { await rm(temp, { recursive: true, force: true }); }
+}
+
+function buildCommonCliFlags(theme: string) {
+  const saved = readState<{ markdownViewerSettings?: Partial<SettingTypes> }>('settings', {}).markdownViewerSettings || {};
+  const locale = normalizeSetting('preferredLocale', saved.preferredLocale);
+  return [
+    '--theme', theme,
+    '--frontmatter', normalizeSetting('frontmatterDisplay', saved.frontmatterDisplay),
+    '--table-layout', normalizeSetting('tableLayout', saved.tableLayout),
+    '--image-layout', normalizeSetting('imageLayout', saved.imageLayout),
+    '--diagram-layout', normalizeSetting('diagramLayout', saved.diagramLayout),
+    '--first-line-indent', String(normalizeSetting('firstLineIndent', saved.firstLineIndent)),
+    normalizeSetting('tableMergeEmpty', saved.tableMergeEmpty) ? '--merge-empty-cells' : '--no-merge-empty-cells',
+    ...(locale && locale !== 'auto' ? ['--language', locale] : []),
+  ];
+}
+
+async function prepareCliInput(source: string, tempDir: string) {
+  const diagram = EXTENSION_TO_FILE_TYPE[extname(source).slice(1).toLowerCase()];
+  if (diagram && diagram !== 'markdown' && diagram !== 'slidev') {
+    const input = join(tempDir, 'source.md');
+    await writeFile(input, toFencedCode(await readFile(source, 'utf8'), diagram));
+    return input;
+  }
+  return source;
 }
 
 export function exportHeadless(
   source: string, dir: string, format: ExportFormat, theme: string,
   documentRoot = resolveBoundaryRoot(dirname(source), boundaryRoots()),
+  overwrite = false,
 ) {
   return saveExport(source, dir, format, async output => {
-    let input = source;
-    const diagram = EXTENSION_TO_FILE_TYPE[extname(source).slice(1).toLowerCase()];
-    if (diagram && diagram !== 'markdown' && diagram !== 'slidev') {
-      input = join(dirname(output), 'source.md');
-      await writeFile(input, toFencedCode(await readFile(source, 'utf8'), diagram));
-    }
-    const saved = readState<{ markdownViewerSettings?: Partial<SettingTypes> }>('settings', {}).markdownViewerSettings || {};
-    const locale = normalizeSetting('preferredLocale', saved.preferredLocale);
-    const args = [input, output, '--theme', theme, '--format', format,
-      '--frontmatter', normalizeSetting('frontmatterDisplay', saved.frontmatterDisplay),
-      '--table-layout', normalizeSetting('tableLayout', saved.tableLayout),
-      '--image-layout', normalizeSetting('imageLayout', saved.imageLayout),
-      '--diagram-layout', normalizeSetting('diagramLayout', saved.diagramLayout),
-      '--first-line-indent', String(normalizeSetting('firstLineIndent', saved.firstLineIndent)),
-      normalizeSetting('tableMergeEmpty', saved.tableMergeEmpty) ? '--merge-empty-cells' : '--no-merge-empty-cells',
-      ...(locale && locale !== 'auto' ? ['--language', locale] : []),
+    const input = await prepareCliInput(source, dirname(output));
+    const args = [input, output, '--format', format, ...buildCommonCliFlags(theme)];
+    await runCli(args, dirname(source), documentRoot);
+  }, source, overwrite);
+}
+
+export async function exportHeadlessBatch(
+  source: string,
+  dir: string,
+  formats: ExportFormat[],
+  theme: string,
+  documentRoot = resolveBoundaryRoot(dirname(source), boundaryRoots()),
+  overwrite = false,
+): Promise<Array<{ format: ExportFormat; path: string }>> {
+  if (formats.length === 1) {
+    const target = await exportHeadless(source, dir, formats[0], theme, documentRoot, overwrite);
+    return [{ format: formats[0], path: target }];
+  }
+  const temp = await mkdtemp(join(stateDir, 'export-batch-'));
+  try {
+    const input = await prepareCliInput(source, temp);
+    const staged = formats.map(format => ({ format, output: join(temp, 'document.' + format) }));
+    const args = [
+      input,
+      ...staged.flatMap(item => ['--batch-output', `${item.format}=${item.output}`]),
+      ...buildCommonCliFlags(theme),
     ];
     await runCli(args, dirname(source), documentRoot);
-  });
+    const results: Array<{ format: ExportFormat; path: string }> = [];
+    for (const item of staged) {
+      const target = await publish(item.output, source, dir, item.format, overwrite);
+      results.push({ format: item.format, path: target });
+    }
+    return results;
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
 }

@@ -846,3 +846,194 @@ test('Slidev presentations render with themes and diagrams under strict CSP with
   }, '*')`, plainPreview);
   await page.frameLocator('#app').getByRole('heading', { name: 'Back To Markdown', exact: true }).waitFor({ timeout: 15000 });
 });
+
+test('panel preserves scroll on same-doc re-preview and watch expiry, skips preset preload, and renders Mermaid in-webview', { timeout: 120000 }, async t => {
+  const page = await browserPage(t, { width: 1100, height: 800 });
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'docu-md-smooth-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const state = path.join(root, 'state');
+  const docFile = path.join(root, 'LongReport.md');
+  const body = [
+    '# Long Report',
+    '```mermaid\ngraph LR\n  Start-->Finish\n```',
+    ...Array.from({ length: 70 }, (_, i) => `Paragraph ${i} with enough content to scroll.`),
+    'Marker before edit',
+  ].join('\n\n');
+  await fs.writeFile(docFile, body);
+
+  const server = startMcpServer(t, { ...process.env, DOCU_MD_STATE_DIR: state });
+  await server.send('initialize', uiInit);
+  const auxHtml = ((await server.send('resources/read', { uri: 'ui://docu-md/aux.html' })).result as {
+    contents: Array<{ text: string }>;
+  }).contents[0].text;
+  const preview = (await server.send('tools/call', {
+    name: 'docu_preview',
+    arguments: { file_path: docFile, theme: 'academic' },
+  })).result;
+
+  const rpcLog: Array<{ type: string; payload: Record<string, unknown> }> = [];
+  let simulateExpiredNextWait = false;
+  let hostEvents: Array<{ method: string; params: unknown }> = [];
+  await page.exposeFunction('__mcpCallTool', async (name: string, args: { type: string; docId: string; payload: Record<string, unknown> }) => {
+    rpcLog.push({ type: args.type, payload: args.payload || {} });
+    if (args.type === 'WAIT_FOR_CHANGE' && simulateExpiredNextWait) {
+      simulateExpiredNextWait = false;
+      // Simulate server returning expired watch (>30s hidden) while file rev is unchanged.
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { data: { rev: args.payload?.rev ?? null, listChanged: true, expired: true } },
+      };
+    }
+    return (await server.send('tools/call', { name, arguments: args })).result;
+  });
+  await page.exposeFunction('__recordHostEvent', (method: string, params: unknown) => {
+    hostEvents.push({ method, params });
+    return {};
+  });
+
+  await mountAux(page, auxHtml, preview);
+  const frame = page.frameLocator('#app');
+  await frame.getByRole('heading', { name: 'Long Report', exact: true }).waitFor({ timeout: 20000 });
+  await frame.locator('[data-plugin-type="mermaid"] img').first().waitFor({ timeout: 20000 });
+  const appFrame = page.frames().find(f => f !== page.mainFrame())!;
+
+  // 1. Zero eager preset fetches (no 34-request queue jam), BOOT merged startup, zero server RENDER_DIAGRAM for Mermaid.
+  const presetFetches = rpcLog.filter(r =>
+    r.type === 'READ_ASSET_CHUNK' && String(r.payload.path || '').includes('themes/presets/'),
+  );
+  assert.equal(presetFetches.length, 0, 'startup must not preload 34 theme presets');
+  assert.ok(rpcLog.some(r => r.type === 'BOOT'), 'startup should use merged BOOT RPC');
+  assert.equal(
+    rpcLog.filter(r => r.type === 'RENDER_DIAGRAM').length,
+    0,
+    'Mermaid should render in-webview without server RENDER_DIAGRAM RPC',
+  );
+  const startupRpcCount = rpcLog.filter(r => r.type !== 'WAIT_FOR_CHANGE').length;
+  t.diagnostic(`Cold-start non-watch RPCs (including viewer.css/js + mermaid.min.js chunks): ${startupRpcCount}`);
+
+  // 2. Scroll down and verify same-document docu_preview updates in place without resetting scroll.
+  const scroll = await evalJs<number>(appFrame, `() => {
+    const wrapper = document.querySelector('#markdown-wrapper');
+    wrapper.scrollTop = 520;
+    return wrapper.scrollTop;
+  }`);
+  assert.ok(scroll >= 400);
+  await fs.writeFile(docFile, body.replace('Marker before edit', 'Marker after agent edit'));
+  const rePreview = (await server.send('tools/call', {
+    name: 'docu_preview',
+    arguments: { file_path: docFile, theme: 'academic' },
+  })).result;
+  await evalJs(page, `toolResult => document.getElementById('app').contentWindow.postMessage({
+    jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: toolResult
+  }, '*')`, rePreview);
+  await waitFor(appFrame, "() => document.querySelector('#markdown-content').textContent.includes('Marker after agent edit')", 10000);
+  assert.equal(
+    await frame.locator('#markdown-wrapper').evaluate(el => el.scrollTop),
+    scroll,
+    'same-doc re-preview must preserve scrollTop',
+  );
+
+  // 3. Simulate watch expiry after >30s hidden: must rebuild watch without reopening or resetting scroll.
+  const readsBeforeExpiry = rpcLog.filter(r => r.type === 'READ_DOC').length;
+  simulateExpiredNextWait = true;
+  await waitFor(appFrame, `() => true`, 1000);
+  // Wait for at least one LIST_DOCS triggered by the simulated watch expiry.
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline && !rpcLog.some(r => r.type === 'LIST_DOCS')) {
+    await new Promise(r => setTimeout(r, 100));
+  }
+  assert.ok(rpcLog.some(r => r.type === 'LIST_DOCS'), 'expired watch should silently rebuild LIST_DOCS');
+  assert.equal(
+    rpcLog.filter(r => r.type === 'READ_DOC').length,
+    readsBeforeExpiry,
+    'unchanged file on watch expiry must not re-read or reopen document',
+  );
+  assert.equal(
+    await frame.locator('#markdown-wrapper').evaluate(el => el.scrollTop),
+    scroll,
+    'watch expiry must preserve scrollTop',
+  );
+
+  // 4. Cite includes user-selected excerpt when text is highlighted.
+  await evalJs(appFrame, `() => {
+    const h1 = document.querySelector('#markdown-content h1');
+    const range = document.createRange();
+    range.selectNodeContents(h1);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }`);
+  await frame.locator('#cite').click();
+  await waitFor(appFrame, `() => document.querySelector('#status')?.textContent?.includes('Attached')`, 5000);
+  const citeEvent = hostEvents.find(e => e.method === 'ui/update-model-context');
+  assert.ok(JSON.stringify(citeEvent?.params || '').includes('Long Report'), 'cite should include selected excerpt');
+});
+
+test('agent contract: optional file_path, overwrite default, trimmed theme schema, and shared-browser batch export', { timeout: 120000 }, async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'docu-md-contract-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const state = path.join(root, 'state');
+  const docFile = path.join(root, 'Spec.md');
+  await fs.writeFile(docFile, '# Architecture Spec\n\n```mermaid\ngraph TD\n  A-->B\n```\n\nBody text.\n');
+
+  const server = startMcpServer(t, { ...process.env, DOCU_MD_STATE_DIR: state });
+  await server.send('initialize', uiInit);
+  const listedTools = ((await server.send('tools/list')).result as {
+    tools: Array<{ name: string; inputSchema: { required?: string[]; properties?: Record<string, { enum?: unknown }> } }>;
+  }).tools;
+
+  // 1. Trimmed theme schema (no 34-entry inline enum) and optional file_path on docu_export.
+  const previewTool = listedTools.find(x => x.name === 'docu_preview')!;
+  const exportTool = listedTools.find(x => x.name === 'docu_export')!;
+  assert.equal(previewTool.inputSchema.properties?.theme?.enum, undefined, 'theme enum should be trimmed from schema');
+  assert.equal(exportTool.inputSchema.properties?.theme?.enum, undefined, 'theme enum should be trimmed from schema');
+  assert.ok(!(exportTool.inputSchema.required || []).includes('file_path'), 'docu_export file_path should be optional');
+
+  // 2. Preview sets active document for session; docu_export with omitted file_path exports it in a single shared-browser batch.
+  const convMeta = { 'antigravity.google/conversation_id': 'conv-contract-1' };
+  const previewRes = (await server.send('tools/call', {
+    name: 'docu_preview',
+    arguments: { file_path: docFile },
+    _meta: convMeta,
+  })).result as { structuredContent?: { effectiveTheme?: string; doc?: { uri: string } } };
+  assert.equal(previewRes.structuredContent?.effectiveTheme, 'default');
+
+  const t0 = Date.now();
+  const batchRes = (await server.send('tools/call', {
+    name: 'docu_export',
+    arguments: { formats: ['docx', 'pdf', 'html'], theme: 'academic' },
+    _meta: convMeta,
+  }, 120_000)).result as {
+    isError?: boolean;
+    content: Array<{ text: string }>;
+    structuredContent?: { source: string; theme: string; overwrite: boolean; totalMs: number; results: Array<{ format: string; path: string }> };
+  };
+  const batchMs = Date.now() - t0;
+  t.diagnostic(`Shared-browser docx+pdf+html export took ${batchMs} ms`);
+  assert.ok(!batchRes.isError, batchRes.content?.[0]?.text);
+  assert.equal(batchRes.structuredContent?.source, docFile);
+  assert.equal(batchRes.structuredContent?.theme, 'academic');
+  assert.equal(batchRes.structuredContent?.overwrite, true);
+  assert.equal(batchRes.structuredContent?.results.length, 3);
+  const firstPaths = batchRes.content[0].text.split('\n');
+  assert.equal(firstPaths.length, 3);
+  assert.ok(firstPaths[0].endsWith('Spec.docx') && firstPaths[1].endsWith('Spec.pdf') && firstPaths[2].endsWith('Spec.html'));
+
+  // 3. Re-exporting with default overwrite=true replaces Spec.html in place (no Spec (1).html).
+  const secondHtml = (await server.send('tools/call', {
+    name: 'docu_export',
+    arguments: { formats: ['html'] },
+    _meta: convMeta,
+  })).result as { isError?: boolean; content: Array<{ text: string }> };
+  assert.ok(!secondHtml.isError);
+  assert.equal(secondHtml.content[0].text, path.join(root, 'Spec.html'));
+
+  // 4. Explicit overwrite=false creates numbered copy Spec (1).html.
+  const numberedHtml = (await server.send('tools/call', {
+    name: 'docu_export',
+    arguments: { formats: ['html'], overwrite: false },
+    _meta: convMeta,
+  })).result as { isError?: boolean; content: Array<{ text: string }> };
+  assert.ok(!numberedHtml.isError);
+  assert.equal(numberedHtml.content[0].text, path.join(root, 'Spec (1).html'));
+});

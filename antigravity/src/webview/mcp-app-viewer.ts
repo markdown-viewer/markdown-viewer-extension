@@ -5,6 +5,7 @@ import type {
 import type { AssetChunkResponse } from './mcp-app-bootstrap';
 import { initializePanel, panelActions } from '../../../vscode/src/webview/main';
 import Localization from '../../../src/utils/localization';
+import themeManager from '../../../src/utils/theme-manager';
 import { createExportMenu } from '../../../src/ui/export-menu';
 import { DEFAULT_SETTINGS, type SettingKey } from '../../../src/config/settings.generated';
 import type { PlatformAPI, ReadFileOptions } from '../../../src/types/platform';
@@ -12,6 +13,8 @@ import type { SettingTypes } from '../../../src/types/settings';
 import type { FileState } from '../../../src/types/core';
 import type { MessageTransport } from '../../../src/messaging/transports/transport';
 import type { RenderHost } from '../../../src/renderers/host/render-host';
+import { MermaidRenderer } from '../../../src/renderers/mermaid-renderer';
+import type { RendererThemeConfig } from '../../../src/types/index';
 import { CacheService, RendererService, StorageService, SettingsService } from '../../../src/services';
 import { BaseDocumentService } from '../../../src/services/document-service';
 import { ServiceChannel } from '../../../src/messaging/channels/service-channel';
@@ -68,6 +71,45 @@ let fileRevision = 0;
 const inputsAwaitingResult = new Set<string>();
 const fileReads = new Map<string, Promise<string>>();
 const assetCache = new Map<string, Promise<string>>();
+const chunkLoads = new Map<string, Promise<unknown>>();
+let bootStorage: Record<string, unknown> | null = null;
+const bootStorageKeys = new Set<string>();
+
+type DocuGlobals = typeof globalThis & {
+  __DOCU_CHUNKS__?: Record<string, unknown>;
+  __DOCU_LOAD_CHUNK__?: (filename: string, key: string) => Promise<unknown>;
+  __DOCU_THEME_MANAGER__?: typeof themeManager;
+  __DOCU_LOCALIZATION__?: typeof Localization;
+};
+
+const docuGlobals = globalThis as DocuGlobals;
+docuGlobals.__DOCU_CHUNKS__ = docuGlobals.__DOCU_CHUNKS__ || {};
+docuGlobals.__DOCU_THEME_MANAGER__ = themeManager;
+docuGlobals.__DOCU_LOCALIZATION__ = Localization;
+docuGlobals.__DOCU_LOAD_CHUNK__ = (filename: string, key: string): Promise<unknown> => {
+  const existing = docuGlobals.__DOCU_CHUNKS__?.[key];
+  if (existing) return Promise.resolve(existing);
+  let pending = chunkLoads.get(key);
+  if (!pending) {
+    pending = resource.fetch(filename).then(js => {
+      if (!docuGlobals.__DOCU_CHUNKS__?.[key]) {
+        const nonce = (document.querySelector('script[nonce]') as HTMLScriptElement | null)?.nonce || '';
+        const script = document.createElement('script');
+        if (nonce) script.nonce = nonce;
+        script.textContent = js;
+        document.body.appendChild(script);
+      }
+      const loaded = docuGlobals.__DOCU_CHUNKS__?.[key];
+      if (!loaded) throw new Error(`Failed to initialize feature chunk: ${key}`);
+      return loaded;
+    }).catch(error => {
+      chunkLoads.delete(key);
+      throw error;
+    });
+    chunkLoads.set(key, pending);
+  }
+  return pending;
+};
 
 // Antigravity permits four simultaneous tools/call requests per view.
 const waitingCalls: Array<() => void> = [];
@@ -100,23 +142,99 @@ async function appRpc<T = unknown>(type: string, payload: Record<string, unknown
 }
 
 class McpRenderHost implements RenderHost {
+  private latestThemeConfig: RendererThemeConfig | null = null;
+  private serverThemeSynced = false;
+  private mermaidLoader: Promise<void> | null = null;
+  private mermaidRenderer: MermaidRenderer | null = null;
+  private localMermaidDisabled = false;
+
   async ensureReady(): Promise<void> {
-    // Lazy server-side Playwright worker boots on first render call.
+    // Mermaid renders in-webview on demand; non-Mermaid diagrams boot the server worker lazily.
+  }
+
+  private loadMermaidLibrary(): Promise<void> {
+    if ((window as unknown as { mermaid?: unknown }).mermaid) return Promise.resolve();
+    if (!this.mermaidLoader) {
+      this.mermaidLoader = resource.fetch('mermaid.min.js').then(js => {
+        if ((window as unknown as { mermaid?: unknown }).mermaid) return;
+        const nonce = (document.querySelector('script[nonce]') as HTMLScriptElement | null)?.nonce || '';
+        const script = document.createElement('script');
+        if (nonce) script.nonce = nonce;
+        script.textContent = js;
+        document.body.appendChild(script);
+        if (!(window as unknown as { mermaid?: unknown }).mermaid) {
+          throw new Error('Mermaid global unavailable after script injection');
+        }
+      }).catch(error => {
+        this.mermaidLoader = null;
+        throw error;
+      });
+    }
+    return this.mermaidLoader;
   }
 
   async send<T = unknown>(type: string, payload: unknown): Promise<T> {
     if (type !== 'SET_THEME_CONFIG' && type !== 'RENDER_DIAGRAM') {
       throw new Error(`Unsupported render request: ${type}`);
     }
-    return appRpc<T>(type, (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>, '');
+    const p = (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>;
+    if (type === 'SET_THEME_CONFIG') {
+      this.latestThemeConfig = (p.config as RendererThemeConfig | undefined) ?? null;
+      this.serverThemeSynced = false;
+      return { ok: true } as T;
+    }
+
+    const renderType = String(p.renderType || '');
+    if (renderType === 'mermaid' && !this.localMermaidDisabled && typeof p.input === 'string') {
+      try {
+        await this.loadMermaidLibrary();
+        if (!this.mermaidRenderer) this.mermaidRenderer = new MermaidRenderer();
+        const theme = (p.themeConfig as RendererThemeConfig | null | undefined) ?? this.latestThemeConfig;
+        return (await this.mermaidRenderer.render(p.input, theme)) as T;
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        const isEnvFailure = !(window as unknown as { mermaid?: unknown }).mermaid
+          || /SecurityError|tainted|Content Security Policy|CSP|Mermaid global unavailable/i.test(msg);
+        if (!isEnvFailure) throw error;
+        this.localMermaidDisabled = true;
+      }
+    }
+
+    if (!this.serverThemeSynced && this.latestThemeConfig) {
+      await appRpc('SET_THEME_CONFIG', { config: this.latestThemeConfig }, '');
+      this.serverThemeSynced = true;
+    }
+    return appRpc<T>(type, p, '');
   }
 }
 
 const transport: MessageTransport = {
   async send(raw) {
     const { id, type, payload } = raw as { id: string; type: string; payload: unknown };
+    const p = (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>;
     try {
-      const data = await appRpc(type, (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>);
+      if (type === 'STORAGE_GET' && bootStorage) {
+        const keys = (Array.isArray(p.keys) ? p.keys : [p.keys]).map(String);
+        if (keys.every(k => bootStorageKeys.has(k))) {
+          const hit = Object.fromEntries(keys.filter(k => Object.prototype.hasOwnProperty.call(bootStorage, k)).map(k => [k, bootStorage![k]]));
+          return { type: 'RESPONSE', requestId: id, ok: true, data: hit };
+        }
+      }
+      const data = await appRpc(type, p);
+      if (bootStorage) {
+        if (type === 'STORAGE_SET' && p.items && typeof p.items === 'object' && !Array.isArray(p.items)) {
+          for (const [k, v] of Object.entries(p.items as Record<string, unknown>)) {
+            bootStorage[k] = v;
+            bootStorageKeys.add(k);
+          }
+        } else if (type === 'STORAGE_REMOVE') {
+          const keys = (Array.isArray(p.keys) ? p.keys : [p.keys]).map(String);
+          for (const k of keys) {
+            delete bootStorage[k];
+            bootStorageKeys.add(k);
+          }
+        }
+      }
       return { type: 'RESPONSE', requestId: id, ok: true, data };
     } catch (error) {
       return { type: 'RESPONSE', requestId: id, ok: false, error: { message: String(error) } };
@@ -130,8 +248,14 @@ const storage = new StorageService(channel);
 const cache = new CacheService(channel);
 
 class McpSettings extends SettingsService {
-  protected override writeSetting<K extends SettingKey>(key: K, value: SettingTypes[K]) {
-    return appRpc<void>('SAVE_SETTING', { key, value });
+  protected override async writeSetting<K extends SettingKey>(key: K, value: SettingTypes[K]) {
+    await appRpc<void>('SAVE_SETTING', { key, value });
+    if (bootStorage) {
+      const current = (bootStorage.markdownViewerSettings && typeof bootStorage.markdownViewerSettings === 'object'
+        ? bootStorage.markdownViewerSettings
+        : {}) as Record<string, unknown>;
+      bootStorage.markdownViewerSettings = { ...current, [key]: value };
+    }
   }
 }
 
@@ -205,11 +329,21 @@ class McpDocumentService extends BaseDocumentService {
 
 const translate = (key: string) => Localization.translate(key);
 
+let statusTimer: number | null = null;
+
 function clearStatus() {
+  if (statusTimer !== null) {
+    clearTimeout(statusTimer);
+    statusTimer = null;
+  }
   statusEl.replaceChildren();
 }
 
-function showStatusText(text: string, dismissible = true) {
+function showStatusText(text: string, dismissible = true, autoDismissMs?: number) {
+  if (statusTimer !== null) {
+    clearTimeout(statusTimer);
+    statusTimer = null;
+  }
   const span = document.createElement('span');
   span.textContent = text;
   if (!dismissible) {
@@ -223,6 +357,12 @@ function showStatusText(text: string, dismissible = true) {
   dismiss.ariaLabel = translate('close');
   dismiss.onclick = clearStatus;
   statusEl.replaceChildren(span, dismiss);
+  if (autoDismissMs && autoDismissMs > 0) {
+    statusTimer = window.setTimeout(() => {
+      statusTimer = null;
+      statusEl.replaceChildren();
+    }, autoDismissMs);
+  }
 }
 
 function showSaved(result: SavedExport) {
@@ -390,7 +530,18 @@ async function loadOpaqueFile(file: { name?: string; resourceUri?: string }) {
   }
 }
 
-async function openAuxDoc(doc: SwitcherDocument, open: boolean) {
+function saveCurrentScrollPosition() {
+  if (!activeDoc) return;
+  const line = panelActions.getScrollLine();
+  if (line > 0) {
+    positions.set(activeDoc.uri, { ...positions.get(activeDoc.uri), scrollLine: line });
+  }
+}
+
+async function openAuxDoc(doc: SwitcherDocument, open: boolean, opts?: { forceRender?: boolean }) {
+  if (open && activeDoc && activeDoc.uri !== doc.uri) {
+    saveCurrentScrollPosition();
+  }
   const docId = doc.id;
   const data = await appRpc<{ id: string; rev: string; content: string }>('READ_DOC', { open }, docId);
   activeDoc = doc;
@@ -399,46 +550,115 @@ async function openAuxDoc(doc: SwitcherDocument, open: boolean) {
   activeRev = data.rev;
   switcher?.setActive(docId);
   updateButtons();
-  const args = { content: data.content, documentKey: docId, filename: activeFilename, documentBaseUri: '.' };
+  const savedLine = open ? positions.get(doc.uri)?.scrollLine : undefined;
+  const args = {
+    content: data.content,
+    documentKey: doc.uri,
+    filename: activeFilename,
+    documentBaseUri: '.',
+    ...(savedLine && savedLine > 0 ? { scrollLine: savedLine } : {}),
+    ...(opts?.forceRender ? { forceRender: true } : {}),
+  };
   if (open) await panelActions.open(args);
   else await panelActions.update(args);
 }
 
-async function refreshAuxList(preferDocId?: string, preferDocUri?: string, themeId?: string) {
-  async function list() {
-    const result = await appRpc<{ docs: SwitcherDocument[]; workspaces: string[]; watchDirs: string[]; watchId: string }>(
-      'LIST_DOCS', { watch: true, watchId }, '',
-    );
-    docs = result.docs;
-    workspaces = result.workspaces;
-    watchDirs = result.watchDirs;
-    watchId = result.watchId;
+async function selectAuxDoc(id: string) {
+  if (id === activeDoc?.id) return;
+  const doc = docs.find(d => d.id === id);
+  if (!doc) {
+    await refreshAuxList(id);
+    return;
   }
-  await list();
+  showStatusText(`Loading ${doc.name}…`, false);
+  try {
+    await openAuxDoc(doc, true);
+    clearStatus();
+  } catch {
+    await refreshAuxList(id);
+  }
+}
+
+interface AuxListingResult {
+  docs: SwitcherDocument[];
+  workspaces: string[];
+  watchDirs: string[];
+  watchId: string;
+}
+
+async function applyAuxListing(
+  result: AuxListingResult,
+  preferDocId?: string,
+  preferDocUri?: string,
+  themeId?: string,
+  opts?: { checkActiveRev?: boolean; allowReopenFallback?: boolean },
+) {
+  docs = result.docs;
+  workspaces = result.workspaces;
+  watchDirs = result.watchDirs;
+  watchId = result.watchId;
 
   let target = (preferDocId ? docs.find(d => d.id === preferDocId) : undefined)
     || (preferDocUri ? docs.find(d => d.uri === preferDocUri) : undefined);
 
   // Cold-start / trajectory replay fallback: re-register the original document URI if its ephemeral ID rotated.
-  if (!target && preferDocUri) {
+  if (!target && preferDocUri && opts?.allowReopenFallback !== false) {
     try {
       const reopened = await appRpc<SwitcherDocument>('OPEN_PATH', { path: preferDocUri }, '');
-      await list();
+      const refreshed = await appRpc<AuxListingResult>('LIST_DOCS', { watch: true, watchId }, '');
+      docs = refreshed.docs;
+      workspaces = refreshed.workspaces;
+      watchDirs = refreshed.watchDirs;
+      watchId = refreshed.watchId;
       target = docs.find(d => d.id === reopened.id) || reopened;
     } catch {
       // File may have been moved or deleted since the historical conversation.
     }
   }
 
-  target = target || docs.find(d => d.id === activeDoc?.id) || docs[0];
+  target = target || docs.find(d => d.id === activeDoc?.id) || (activeDoc ? docs.find(d => d.uri === activeDoc?.uri) : undefined) || docs[0];
   switcher?.setState(docs, target?.id || '', watchDirs, workspaces);
   if (target) {
-    if (target.id !== activeDoc?.id || preferDocId || preferDocUri) {
+    const isSameDoc = Boolean(activeDoc && (target.id === activeDoc.id || target.uri === activeDoc.uri));
+    const themeChanged = Boolean(themeId && panelActions.getThemeId() !== themeId);
+    if (!isSameDoc) {
+      // Apply requested per-preview theme BEFORE opening so the document only renders once.
+      if (themeChanged && themeId) await panelActions.theme(themeId, false, false);
       clearStatus();
       await openAuxDoc(target, true);
+    } else {
+      // Same document (e.g., agent re-previewed after edit, or server restarted and rotated docId).
+      // Update in place without clearing the DOM or resetting scroll position.
+      activeDoc = target;
+      switcher?.setActive(target.id);
+      if (preferDocId || preferDocUri || opts?.checkActiveRev) {
+        const data = await appRpc<{ id: string; rev: string; content: string }>('READ_DOC', { open: false }, target.id);
+        activeFilename = target.name;
+        activeRev = data.rev;
+        updateButtons();
+        if (themeChanged && themeId) {
+          await panelActions.theme(themeId, false, false);
+          activeContent = data.content;
+          await panelActions.update({
+            content: data.content,
+            documentKey: target.uri,
+            filename: activeFilename,
+            documentBaseUri: '.',
+            forceRender: true,
+          });
+        } else if (data.content !== activeContent) {
+          activeContent = data.content;
+          await panelActions.update({
+            content: data.content,
+            documentKey: target.uri,
+            filename: activeFilename,
+            documentBaseUri: '.',
+          });
+        }
+      } else if (themeChanged && themeId) {
+        await panelActions.theme(themeId, false, true);
+      }
     }
-    // Apply per-preview theme without overwriting the user's saved default theme.
-    if (themeId) await panelActions.theme(themeId, false);
   } else {
     if (activeDoc) await panelActions.open({ filename: '', content: '' });
     activeDoc = null;
@@ -448,6 +668,16 @@ async function refreshAuxList(preferDocId?: string, preferDocUri?: string, theme
     updateButtons();
     showStatusText(translate('no_file_opened'), false);
   }
+}
+
+async function refreshAuxList(
+  preferDocId?: string,
+  preferDocUri?: string,
+  themeId?: string,
+  opts?: { checkActiveRev?: boolean },
+) {
+  const result = await appRpc<AuxListingResult>('LIST_DOCS', { watch: true, watchId }, '');
+  await applyAuxListing(result, preferDocId, preferDocUri, themeId, opts);
 }
 
 async function renderOpaqueFile(name: string, resourceUri: string, content: string) {
@@ -483,14 +713,30 @@ function activeDocumentReference(): string {
   return heading?.text ? `${locationLabel} (§ ${heading.text})` : locationLabel;
 }
 
-function setupZoomControls() {
-  let currentZoom = 100;
+function selectedDocumentExcerpt(): string {
+  const selection = window.getSelection();
+  if (!selection || selection.isCollapsed) return '';
+  const container = document.getElementById('markdown-content');
+  if (container && selection.anchorNode && !container.contains(selection.anchorNode)) return '';
+  const text = selection.toString().trim();
+  if (!text) return '';
+  return text.length > 1000 ? `${text.slice(0, 1000)}…` : text;
+}
+
+function setupZoomControls(initialZoom?: number) {
+  let currentZoom = typeof initialZoom === 'number' && Number.isFinite(initialZoom)
+    ? Math.min(180, Math.max(70, Math.round(initialZoom)))
+    : 100;
   const resetBtn = element<HTMLButtonElement>('zoom-reset');
-  const applyZoom = (next: number) => {
+  const applyZoom = (next: number, persist = true) => {
     currentZoom = Math.min(180, Math.max(70, next));
     panelActions.zoom(currentZoom);
     resetBtn.textContent = `${currentZoom}%`;
+    if (persist) {
+      void platform.storage.set({ docu_viewer_zoom: currentZoom }).catch(() => {});
+    }
   };
+  if (currentZoom !== 100) applyZoom(currentZoom, false);
   element('zoom-out').onclick = () => applyZoom(currentZoom - 10);
   element('zoom-in').onclick = () => applyZoom(currentZoom + 10);
   resetBtn.onclick = () => applyZoom(100);
@@ -546,6 +792,50 @@ async function start() {
   const caps = app.getHostCapabilities();
   const canConverse = Boolean(caps?.message || caps?.updateModelContext);
 
+  // Merge startup settings, locales, theme bundle, and initial document listing into one BOOT RPC.
+  const bootInitSnapshot = pendingInitPayload;
+  let bootListing: AuxListingResult | undefined;
+  try {
+    const bootRes = await appRpc<{
+      storage?: Record<string, unknown>;
+      assets?: Record<string, string>;
+      effectiveTheme?: string;
+      listing?: AuxListingResult;
+    }>('BOOT', {
+      mode: MODE,
+      watch: MODE === 'aux_pane',
+      locale: navigator.language,
+      ...(bootInitSnapshot?.mode === 'aux_pane' ? {
+        preferDocId: bootInitSnapshot.docId,
+        preferDocUri: bootInitSnapshot.docUri,
+        theme: bootInitSnapshot.theme,
+      } : {}),
+    }, '');
+    bootStorage = { ...(bootRes.storage || {}) };
+    for (const k of ['markdownViewerSettings', 'selectedTheme', 'docu_viewer_zoom', 'docu_drawer_open']) {
+      bootStorageKeys.add(k);
+    }
+    if (bootRes.assets) {
+      for (const [assetPath, text] of Object.entries(bootRes.assets)) {
+        assetCache.set(resource.getURL(assetPath), Promise.resolve(text));
+      }
+      try {
+        const fontConfig = bootRes.assets['themes/font-config.json']
+          ? JSON.parse(bootRes.assets['themes/font-config.json'])
+          : null;
+        const registry = bootRes.assets['themes/registry.json']
+          ? JSON.parse(bootRes.assets['themes/registry.json'])
+          : null;
+        if (fontConfig && registry) {
+          window.VSCODE_THEME_BOOTSTRAP = { fontConfig, registry };
+        }
+      } catch { /* fallback to normal theme fetch */ }
+    }
+    bootListing = bootRes.listing;
+  } catch {
+    // Older server without BOOT support: fall back gracefully to individual RPCs.
+  }
+
   const settings = await platform.settings.getAll();
   window.VSCODE_CONFIG = { ...settings, locale: settings.preferredLocale };
   window.VSCODE_WEBVIEW_BASE_URI = '';
@@ -598,6 +888,8 @@ async function start() {
     onDownload: file => {
       void appRpc<SavedExport>('DOWNLOAD_FILE', file as unknown as Record<string, unknown>).then(showSaved).catch(report);
     },
+    deferSettingsWarmup: true,
+    initialThemeId: pendingInitPayload?.mode === 'aux_pane' ? pendingInitPayload.theme : undefined,
   });
 
   if (MODE === 'aux_pane') {
@@ -632,7 +924,7 @@ async function start() {
       drawerToggle: element<HTMLButtonElement>('drawer-toggle'),
       translate,
       onOpen: () => { if (initialized) void enqueue(() => refreshAuxList()); },
-      onSelect: id => enqueue(() => refreshAuxList(id)),
+      onSelect: id => enqueue(() => selectAuxDoc(id)),
       onOpenDirectPath: path => enqueue(async () => {
         const doc = await appRpc<SwitcherDocument>('OPEN_PATH', { path }, '');
         await refreshAuxList(doc.id, doc.uri);
@@ -648,10 +940,16 @@ async function start() {
       }),
     });
 
-    // Open side drawer automatically on wide desktop viewports (e.g. Global view or wide aux pane).
-    if (window.innerWidth >= 960) {
+    // Open side drawer automatically on wide desktop viewports unless user saved a preference.
+    const savedDrawer = bootStorage?.docu_drawer_open;
+    const shouldOpenDrawer = typeof savedDrawer === 'boolean' ? savedDrawer : window.innerWidth >= 960;
+    if (shouldOpenDrawer) {
       switcher.setDrawerOpen(true);
     }
+    element('drawer-toggle').addEventListener('click', () => {
+      const open = element('drawer-toggle').getAttribute('aria-pressed') === 'true';
+      void platform.storage.set({ docu_drawer_open: open }).catch(() => {});
+    });
 
     element('open').onclick = () => openPathForm('file');
     element('folder').onclick = () => openPathForm('folder');
@@ -693,17 +991,19 @@ async function start() {
       const listing = watchId;
       try {
         if (document.hidden || !listing) { delay = 100; return; }
-        const change = await appRpc<{ rev: string | null; listChanged: boolean }>(
+        const change = await appRpc<{ rev: string | null; listChanged: boolean; expired?: boolean }>(
           'WAIT_FOR_CHANGE', { rev: doc ? activeRev : null, watchId: listing }, doc?.id || '',
         );
         if (listing !== watchId || doc !== activeDoc || document.hidden) return;
-        if (!change.listChanged && (!doc || change.rev === activeRev)) return;
+        if (!change.listChanged && !change.expired && (!doc || change.rev === activeRev)) return;
         await enqueue(async () => {
           if (listing !== watchId || doc !== activeDoc) return;
-          if (doc && change.rev === null) await refreshAuxList(undefined, doc.uri);
-          else {
+          if (doc && change.rev === null) {
+            // Either server restarted (docId rotated) or file was deleted: reconcile in place without reopening.
+            await refreshAuxList(undefined, doc.uri, undefined, { checkActiveRev: true });
+          } else {
             if (doc && change.rev !== activeRev) await openAuxDoc(doc, false);
-            if (change.listChanged) await refreshAuxList();
+            if (change.listChanged || change.expired) await refreshAuxList();
           }
         });
       } catch {
@@ -721,10 +1021,14 @@ async function start() {
     citeBtn.hidden = false;
     citeBtn.onclick = () => {
       const ref = activeDocumentReference();
+      const excerpt = selectedDocumentExcerpt();
+      const text = excerpt
+        ? `User is reviewing ${ref} in docu.md.\n\nSelected excerpt:\n> ${excerpt.replace(/\n/g, '\n> ')}`
+        : `User is reviewing ${ref} in docu.md.`;
       void app.updateModelContext({
-        content: [{ type: 'text', text: `User is reviewing ${ref} in docu.md.` }],
+        content: [{ type: 'text', text }],
       }).then(() => {
-        showStatusText(`Attached to next message: ${ref}`, true);
+        showStatusText(`Attached to next message: ${ref}`, true, 5000);
       }).catch(report);
     };
   }
@@ -734,9 +1038,11 @@ async function start() {
     const askForm = element<HTMLFormElement>('ask-form');
     const askInput = element<HTMLInputElement>('ask-input');
     const submit = element<HTMLButtonElement>('ask-submit');
+    let askExcerpt = '';
     askBtn.hidden = false;
-    const closeAsk = () => { askForm.hidden = true; askInput.value = ''; };
+    const closeAsk = () => { askForm.hidden = true; askInput.value = ''; askExcerpt = ''; };
     askBtn.onclick = () => {
+      askExcerpt = selectedDocumentExcerpt();
       askForm.hidden = false;
       askInput.placeholder = `Ask Agent about ${activeDocumentReference()}…`;
       askInput.focus();
@@ -748,19 +1054,20 @@ async function start() {
       const prompt = askInput.value.trim();
       if (!prompt || submit.disabled) return;
       const ref = activeDocumentReference();
+      const excerptBlock = askExcerpt ? `\nSelected excerpt:\n> ${askExcerpt.replace(/\n/g, '\n> ')}\n` : '\n';
       submit.disabled = true;
       void app.sendMessage({
         role: 'user',
-        content: [{ type: 'text', text: `[docu.md: ${ref}]\n${prompt}` }],
+        content: [{ type: 'text', text: `[docu.md: ${ref}]${excerptBlock}${prompt}` }],
       }).then(result => {
         if (result.isError) throw new Error('The host declined the message.');
         if (askInput.value.trim() === prompt) closeAsk();
-        showStatusText('Sent to Agent conversation.', true);
+        showStatusText('Sent to Agent conversation.', true, 5000);
       }).catch(report).finally(() => { submit.disabled = false; });
     };
   }
 
-  setupZoomControls();
+  setupZoomControls(typeof bootStorage?.docu_viewer_zoom === 'number' ? bootStorage.docu_viewer_zoom : undefined);
   element('toc').onclick = () => panelActions.toc();
   element('search').onclick = panelActions.search;
   element('settings').onclick = panelActions.settings;
@@ -785,9 +1092,14 @@ async function start() {
   } else if (pendingInitPayload?.mode === 'aux_pane') {
     const p = pendingInitPayload;
     pendingInitPayload = null;
-    enqueue(() => refreshAuxList(p.docId, p.docUri, p.theme));
+    const canUseBootListing = Boolean(bootListing && p === bootInitSnapshot);
+    enqueue(() => canUseBootListing
+      ? applyAuxListing(bootListing!, p.docId, p.docUri, p.theme, { allowReopenFallback: false })
+      : refreshAuxList(p.docId, p.docUri, p.theme));
   } else if (MODE === 'aux_pane') {
-    enqueue(() => refreshAuxList());
+    enqueue(() => bootListing
+      ? applyAuxListing(bootListing, undefined, undefined, undefined, { allowReopenFallback: false })
+      : refreshAuxList());
   }
 }
 

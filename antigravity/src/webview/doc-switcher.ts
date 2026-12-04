@@ -234,7 +234,7 @@ export class DocSwitcher {
         const idx = actionButtons.length;
         option.addEventListener('click', () => {
           if (closePopoverOnSelect) this.close();
-          if (!closePopoverOnSelect && window.innerWidth < 760) this.setDrawerOpen(false);
+          if (!closePopoverOnSelect && window.innerWidth <= 720) this.setDrawerOpen(false);
           this.opts.onSelect(doc.id);
         });
         if (closePopoverOnSelect) {

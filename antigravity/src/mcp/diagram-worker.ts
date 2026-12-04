@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import type { Browser, BrowserContext, BrowserType, Page } from 'playwright-core';
 import { readStaticAsset } from './asset-store';
 
-const IDLE_TIMEOUT_MS = 5 * 60_000;
+const IDLE_TIMEOUT_MS = 20 * 60_000;
 const BROWSER_LAUNCH_TIMEOUT_MS = 60_000;
 const BROWSER_MISSING = /Executable doesn't exist|is not installed|playwright install|ENOENT/i;
 const WORKER_ORIGIN = 'http://docu.internal';

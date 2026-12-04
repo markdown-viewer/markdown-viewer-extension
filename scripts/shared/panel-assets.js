@@ -15,13 +15,20 @@ export function generateThemeBundles(outdir) {
   fs.mkdirSync(bundlesDir, { recursive: true });
 
   let bundleCount = 0;
+  const enrichedThemes = [];
   for (const entry of registry.themes || []) {
     const presetPath = path.join(themesRoot, 'presets', entry.file);
     if (!fs.existsSync(presetPath)) {
+      enrichedThemes.push(entry);
       continue;
     }
 
     const theme = JSON.parse(fs.readFileSync(presetPath, 'utf8'));
+    enrichedThemes.push({
+      ...entry,
+      name: theme.name,
+      name_en: theme.name_en,
+    });
     const bundle = {
       theme,
       layoutScheme: JSON.parse(fs.readFileSync(path.join(themesRoot, 'layout-schemes', `${theme.layoutScheme}.json`), 'utf8')),
@@ -35,6 +42,13 @@ export function generateThemeBundles(outdir) {
       JSON.stringify(bundle)
     );
     bundleCount += 1;
+  }
+
+  // Enrich the built registry.json with theme display names so webview settings
+  // can populate the theme list in 1 fetch instead of N preset fetches.
+  const outRegistryPath = path.join(outdir, 'webview', 'themes', 'registry.json');
+  if (fs.existsSync(outRegistryPath)) {
+    fs.writeFileSync(outRegistryPath, JSON.stringify({ ...registry, themes: enrichedThemes }));
   }
 
   return bundleCount;

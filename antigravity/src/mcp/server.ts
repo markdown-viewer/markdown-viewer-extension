@@ -9,7 +9,7 @@ import {
 } from '../shared/context-discovery';
 import { readOrCreateSecret, readState, writeState } from '../shared/state-store';
 import { reveal } from '../shared/reveal-file';
-import { exportHeadless, themeFor, themes } from '../shared/cli-runner';
+import { exportHeadlessBatch, themeFor } from '../shared/cli-runner';
 import {
   addWatchDir, cacheOperation, exportFromContent, exportFromSource,
   readConfinedLocalFile, readLocalImageChunk, removeWatchDir, revealExport, saveViewerSetting,
@@ -30,8 +30,15 @@ const FILE_VIEWER_EXTENSIONS = [...new Set(
 )].sort();
 
 const file_path = { type: 'string', description: 'Absolute local path, ~/ path, or file URI of the source document.' };
+const export_file_path = {
+  type: 'string',
+  description: 'Absolute local path, ~/ path, or file URI of the source document. Optional: omit to export the document currently open in docu.md.',
+};
 const workspace_root = { type: 'string', description: 'Optional workspace root directory to index alongside the document.' };
-const theme = { type: 'string', enum: themes };
+const theme = {
+  type: 'string',
+  description: 'Optional theme ID. Popular presets: default, academic, business, technical, minimal, midnight (all 34 built-in theme IDs are accepted).',
+};
 
 const tools = [
   {
@@ -97,17 +104,17 @@ const tools = [
   },
   {
     name: 'docu_export',
-    description: 'Export a local Markdown or diagram document to DOCX (default), PDF, EPUB, or HTML. Saves beside the source file unless output_dir is given. Requires Chrome/Chromium/Edge on host.',
+    description: 'Export a local Markdown or diagram document (or the document currently open in docu.md if file_path is omitted) to DOCX (default), PDF, EPUB, or HTML. Saves beside the source file unless output_dir is given. Overwrites existing exports with the same name by default.',
     inputSchema: {
       type: 'object',
       properties: {
-        file_path,
+        file_path: export_file_path,
         theme,
         formats: { type: 'array', minItems: 1, uniqueItems: true, items: { enum: exportFormats } },
         output_dir: { type: 'string', description: 'Optional existing directory for exported files (defaults to source directory).' },
+        overwrite: { type: 'boolean', description: 'Overwrite existing exported files with the same name (defaults to true; set false to create numbered copies).' },
         reveal: { type: 'boolean', description: 'Reveal the exported file in the host file manager (only enable when requested).' },
       },
-      required: ['file_path'],
       additionalProperties: false,
     },
   },
@@ -120,8 +127,26 @@ type SessionContext = { contextId: string; conversation: string; artifactDirs: s
 type PersistedContext = SessionContext & { updatedAt: number };
 const MAX_PERSISTED_CONTEXTS = 64;
 const contexts = new Map<string, SessionContext>();
+const activeDocByContext = new Map<string, string>();
+let lastActiveDocPath: string | null = null;
 const contextSecret = readOrCreateSecret('context-secret');
 const emptyContext: SessionContext = { contextId: '', conversation: '', artifactDirs: [] };
+
+function recordActiveDoc(ctx: SessionContext, file: string) {
+  const key = ctx.contextId || '__default__';
+  activeDocByContext.set(key, file);
+  lastActiveDocPath = file;
+}
+
+function resolveActiveDoc(ctx: SessionContext): string | null {
+  const candidate = activeDocByContext.get(ctx.contextId || '__default__') || lastActiveDocPath;
+  if (!candidate) return null;
+  try {
+    return documentPath(candidate);
+  } catch {
+    return null;
+  }
+}
 
 function hydrateContexts() {
   const stored = readState<PersistedContext[]>('contexts', []);
@@ -196,6 +221,71 @@ async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext):
 
   let data: unknown;
   switch (type) {
+    case 'BOOT': {
+      const mode = p.mode === 'file' ? 'file' : 'aux_pane';
+      const storageData = storageGet(['markdownViewerSettings', 'selectedTheme', 'docu_viewer_zoom', 'docu_drawer_open']);
+      const savedSettings = (storageData.markdownViewerSettings && typeof storageData.markdownViewerSettings === 'object'
+        ? storageData.markdownViewerSettings
+        : {}) as Record<string, unknown>;
+      const preferredLocale = typeof savedSettings.preferredLocale === 'string' ? savedSettings.preferredLocale : 'auto';
+      const requestedTheme = typeof p.theme === 'string' && p.theme ? p.theme : undefined;
+      let effectiveTheme = 'default';
+      try {
+        effectiveTheme = themeFor(requestedTheme);
+      } catch {
+        effectiveTheme = themeFor();
+      }
+
+      const assets: Record<string, string> = {};
+      const packAsset = (assetPath: string) => {
+        try { assets[assetPath] = readStaticAsset(assetPath); } catch { /* optional */ }
+      };
+      packAsset('_locales/registry.json');
+      packAsset('_locales/en/messages.json');
+      const uiLang = typeof p.locale === 'string' ? p.locale : '';
+      const targetLocale = preferredLocale && preferredLocale !== 'auto'
+        ? preferredLocale
+        : uiLang.replace(/-/g, '_');
+      if (targetLocale && targetLocale !== 'en') {
+        packAsset(`_locales/${targetLocale}/messages.json`);
+        const baseLang = targetLocale.split('_')[0];
+        if (baseLang && baseLang !== targetLocale && baseLang !== 'en') {
+          packAsset(`_locales/${baseLang}/messages.json`);
+        }
+      }
+      packAsset('themes/font-config.json');
+      packAsset('themes/registry.json');
+      packAsset(`themes/bundles/${effectiveTheme}.json`);
+
+      let listing: { docs: Array<{ id: string; name: string; uri: string; detail?: string; group?: string }>; workspaces: string[]; watchDirs: string[]; watchId?: string } | undefined;
+      if (mode === 'aux_pane') {
+        ViewWatch.get(p.watchId)?.close();
+        const watch = p.watch === true ? new ViewWatch() : undefined;
+        try {
+          const preferDocId = typeof p.preferDocId === 'string' ? p.preferDocId : '';
+          const preferDocUri = typeof p.preferDocUri === 'string' ? p.preferDocUri : '';
+          let listed = await listAppDocs(ctx, watch);
+          const hasTarget = (preferDocId && listed.docs.some(d => d.id === preferDocId))
+            || (preferDocUri && listed.docs.some(d => d.uri === preferDocUri));
+          if (!hasTarget && preferDocUri) {
+            try {
+              const file = documentPath(preferDocUri);
+              remember(file, ctx);
+              recordActiveDoc(ctx, file);
+              if (!isArtifactPath(file, ctx)) rememberWorkspaceForFile(file);
+              listed = await listAppDocs(ctx, watch);
+            } catch { /* file moved or deleted */ }
+          }
+          listing = { ...listed, watchId: watch?.id };
+        } catch (error) {
+          watch?.close();
+          throw error;
+        }
+      }
+
+      data = { storage: storageData, assets, effectiveTheme, listing };
+      break;
+    }
     case 'LIST_DOCS': {
       ViewWatch.get(p.watchId)?.close();
       const watch = p.watch === true ? new ViewWatch() : undefined;
@@ -209,13 +299,19 @@ async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext):
     }
     case 'WAIT_FOR_CHANGE': {
       const watch = ViewWatch.get(p.watchId);
-      data = watch ? await watch.wait(id, p.rev) : { rev: null, listChanged: true };
+      data = watch
+        ? await watch.wait(id, p.rev)
+        : { rev: id ? documentRevision(id) : null, listChanged: true, expired: true };
       break;
     }
     case 'READ_DOC': {
       if (!id) throw new InputError('Missing document ID');
       const snap = snapshot(id);
-      if (p.open) remember(lookup(id), ctx);
+      if (p.open) {
+        const file = lookup(id);
+        remember(file, ctx);
+        recordActiveDoc(ctx, file);
+      }
       data = { id, ...snap };
       break;
     }
@@ -243,6 +339,7 @@ async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext):
     case 'OPEN_PATH': {
       const file = documentPath(String(p.path || ''));
       remember(file, ctx);
+      recordActiveDoc(ctx, file);
       if (!isArtifactPath(file, ctx)) rememberWorkspaceForFile(file);
       data = register(file);
       break;
@@ -251,6 +348,7 @@ async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext):
       if (!id) throw new InputError('Missing document ID');
       const target = documentPath(confined(dirname(lookup(id)), String(p.path || ''), boundaryRoots()));
       remember(target, ctx);
+      recordActiveDoc(ctx, target);
       data = register(target);
       break;
     }
@@ -338,15 +436,17 @@ async function callTool(name: string, raw: unknown, meta?: RequestMeta): Promise
   if (args.theme !== undefined && typeof args.theme !== 'string') throw new Error('Invalid theme');
 
   if (name === 'docu_preview') {
-    if (args.theme !== undefined) themeFor(args.theme);
+    const effectiveTheme = themeFor(args.theme);
     if (args.workspace_root !== undefined && typeof args.workspace_root !== 'string') {
       throw new Error('Invalid workspace_root');
     }
     let doc: { id: string; name: string; uri: string } | null = null;
+    let docCount: number | undefined;
     if (args.file_path !== undefined) {
       if (typeof args.file_path !== 'string') throw new Error('Invalid file path');
       const file = documentPath(args.file_path);
       remember(file, ctx);
+      recordActiveDoc(ctx, file);
       if (args.workspace_root || !isArtifactPath(file, ctx)) {
         rememberWorkspaceForFile(file, args.workspace_root as string | undefined);
       }
@@ -356,36 +456,66 @@ async function callTool(name: string, raw: unknown, meta?: RequestMeta): Promise
         rememberWorkspaceForFile(args.workspace_root, args.workspace_root);
       }
       const listed = await listAppDocs(ctx);
+      docCount = listed.docs.length;
       doc = listed.docs[0] || null;
+      if (doc) recordActiveDoc(ctx, lookup(doc.id));
     }
     const text = doc
       ? `Opened ${doc.name} in docu.md.`
       : 'Opened docu.md (no recent documents yet).';
     return {
       content: [{ type: 'text', text }],
-      structuredContent: { mode: 'aux_pane', doc, theme: args.theme },
+      structuredContent: {
+        mode: 'aux_pane',
+        doc,
+        theme: args.theme,
+        effectiveTheme,
+        ...(docCount !== undefined ? { docCount } : {}),
+      },
       _meta: { 'docu-md/contextId': ctx.contextId },
     };
   }
 
-  if (typeof args.file_path !== 'string') throw new Error('Invalid tool arguments');
-  const file = documentPath(args.file_path);
+  let file: string;
+  if (args.file_path !== undefined) {
+    if (typeof args.file_path !== 'string') throw new Error('Invalid tool arguments');
+    file = documentPath(args.file_path);
+  } else {
+    const active = resolveActiveDoc(ctx);
+    if (!active) throw new InputError('No document is currently open in docu.md; pass file_path explicitly.');
+    file = active;
+  }
   const selected = themeFor(args.theme);
   const formats = args.formats === undefined ? ['docx'] : args.formats;
   if (!Array.isArray(formats) || !formats.length || formats.length > 4) throw new Error('Expected one to four export formats');
   const requested = formats.map(checkFormat);
   if (new Set(requested).size !== requested.length) throw new Error('Duplicate export format');
   if (args.reveal !== undefined && typeof args.reveal !== 'boolean') throw new Error('Invalid reveal flag');
+  if (args.overwrite !== undefined && typeof args.overwrite !== 'boolean') throw new Error('Invalid overwrite flag');
   if (args.output_dir !== undefined && typeof args.output_dir !== 'string') throw new Error('Invalid output directory');
+  const overwrite = args.overwrite ?? true;
   const out = args.output_dir === undefined ? dirname(file) : absolute(args.output_dir);
   if (!statSync(out).isDirectory()) throw new Error('Output directory must exist');
-  const paths: string[] = [];
+  const startedAt = Date.now();
+  let results: Array<{ format: string; path: string }> = [];
+  let paths: string[] = [];
   try {
-    for (const format of requested) paths.push(await exportHeadless(file, out, format, selected));
+    results = await exportHeadlessBatch(file, out, requested, selected, undefined, overwrite);
+    paths = results.map(r => r.path);
     remember(file, ctx);
-    if (args.reveal) await reveal(paths[0]);
+    recordActiveDoc(ctx, file);
+    if (args.reveal && paths[0]) await reveal(paths[0]);
   } catch (error) { throw new Error([...paths, String(error)].join('\n')); }
-  return { content: [{ type: 'text', text: paths.join('\n') }] };
+  return {
+    content: [{ type: 'text', text: paths.join('\n') }],
+    structuredContent: {
+      source: file,
+      theme: selected,
+      overwrite,
+      totalMs: Date.now() - startedAt,
+      results,
+    },
+  };
 }
 
 function resourceMeta() {

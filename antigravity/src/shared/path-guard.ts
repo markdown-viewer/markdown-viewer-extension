@@ -1,5 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import { accessSync, constants, existsSync, realpathSync, statSync } from 'node:fs';
-import { copyFile } from 'node:fs/promises';
+import { copyFile, rename, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -102,9 +103,22 @@ export function checkFormat(value: unknown): ExportFormat {
   return value as ExportFormat;
 }
 
-// Publish only completed exports and never replace an existing destination.
-export async function publish(temp: string, source: string, dir: string, format: OutputExtension) {
+// Publish only completed exports. When overwrite is true, replace atomically via a temp sibling.
+export async function publish(temp: string, source: string, dir: string, format: OutputExtension, overwrite = false) {
   const stem = path.parse(source).name;
+  if (overwrite) {
+    const target = path.join(dir, stem + '.' + format);
+    const staging = path.join(dir, `.${stem}.${randomUUID().slice(0, 8)}.tmp`);
+    try {
+      await copyFile(temp, staging);
+      await rename(staging, target);
+      return target;
+    } catch {
+      await rm(staging, { force: true }).catch(() => {});
+      await copyFile(temp, target);
+      return target;
+    }
+  }
   for (let index = 0; ; index++) {
     const name = index ? stem + ' (' + index + ')' : stem;
     const target = path.join(dir, name + '.' + format);
