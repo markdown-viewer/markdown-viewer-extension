@@ -818,6 +818,15 @@ test('Slidev presentations render with themes and diagrams under strict CSP with
   await slidevFrame.locator('.slidev-diagram img[src^="data:image/png;base64,"]').first().waitFor({ timeout: 45000 });
 
   const nested = page.frames().find(f => f.parentFrame() && f.parentFrame() !== page.mainFrame())!;
+  const storage = await evalJs(nested, `() => {
+    if (!Object.getOwnPropertyDescriptor(window, 'localStorage')?.value) throw new Error('Expected opaque-origin storage fallback');
+    localStorage.setItem('same-key', 'local');
+    sessionStorage.setItem('same-key', 'session');
+    const values = [localStorage.getItem('same-key'), sessionStorage.getItem('same-key')];
+    sessionStorage.clear();
+    return [...values, localStorage.getItem('same-key'), sessionStorage.getItem('same-key')];
+  }`);
+  assert.deepEqual(storage, ['local', 'session', 'local', null]);
   const slidevState = await evalJs<{ hasThemeStyle: boolean; layoutCount: number }>(nested, `() => ({
     hasThemeStyle: Boolean(document.querySelector('style[data-slidev-theme="active"]')),
     layoutCount: document.querySelectorAll('.slidev-layout').length,

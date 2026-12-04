@@ -99,7 +99,21 @@ export function writeSlidevShell(outdir) {
     // Guard window.localStorage / sessionStorage on opaque origins (e.g. srcdoc inside
     // an opaque MCP App iframe), where merely reading the getter throws SecurityError
     // before @slidev/client module imports finish initializing.
-    const storageGuard = `(function(){for(var k of['localStorage','sessionStorage']){try{void window[k]}catch{var m=new Map(),s={get length(){return m.size},clear:function(){m.clear()},getItem:function(a){return m.has(String(a))?m.get(String(a)):null},key:function(i){return Array.from(m.keys())[i]??null},removeItem:function(a){m.delete(String(a))},setItem:function(a,v){m.set(String(a),String(v))}};try{Object.defineProperty(window,k,{value:s,configurable:true})}catch{}}}})();`;
+    function installStorageFallbacks() {
+      for (const key of ['localStorage', 'sessionStorage']) {
+        try { void window[key]; continue; } catch { /* opaque origin */ }
+        const items = new Map();
+        const storage = {
+          get length() { return items.size; },
+          clear() { items.clear(); },
+          getItem(name) { return items.get(String(name)) ?? null; },
+          key(index) { return Array.from(items.keys())[index] ?? null; },
+          removeItem(name) { items.delete(String(name)); },
+          setItem(name, value) { items.set(String(name), String(value)); },
+        };
+        try { Object.defineProperty(window, key, { value: storage, configurable: true }); } catch { /* read-only host */ }
+      }
+    }
 
     const slidevInlineHtml = `<!DOCTYPE html>
 <html>
@@ -111,7 +125,7 @@ export function writeSlidevShell(outdir) {
 </head>
 <body>
   <div id="app"></div>
-  <script nonce="__SLIDEV_NONCE__">${storageGuard}<\/script>
+  <script nonce="__SLIDEV_NONCE__">(${installStorageFallbacks.toString()})()<\/script>
   <script type="module" nonce="__SLIDEV_NONCE__">${shellJs}<\/script>
 </body>
 </html>`;
