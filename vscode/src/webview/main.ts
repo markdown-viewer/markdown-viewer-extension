@@ -1332,6 +1332,7 @@ export const panelActions = {
   update: handleUpdateContent,
   theme: (themeId: string, persist = true) => handleSetTheme({ themeId }, persist),
   zoom: (zoom: number) => handleSetZoom({ zoom }),
+  getThemeId: () => currentThemeId,
   getZoom: () => Math.round(currentZoomLevel * 100),
   getActiveHeading: () => {
     const contentDiv = document.getElementById('markdown-content');

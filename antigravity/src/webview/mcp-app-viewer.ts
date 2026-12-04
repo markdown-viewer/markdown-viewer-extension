@@ -470,7 +470,7 @@ function handlePdfExportAsync() {
   pdfInFlight = true;
   showStatusText(`${translate('export_menu_print_pdf')}…`, false);
   const payload = targetDocId ? {} : { filename: targetFilename, content: targetContent };
-  void appRpc<SavedExport>('EXPORT_PDF', payload, targetDocId)
+  void appRpc<SavedExport>('EXPORT_PDF', { ...payload, theme: panelActions.getThemeId() }, targetDocId)
     .then(showSaved)
     .catch(report)
     .finally(() => { pdfInFlight = false; });

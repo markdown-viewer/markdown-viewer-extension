@@ -445,6 +445,7 @@ test('Single-file MCP App renders diagrams, relative assets, Artifacts, drawer, 
   let inFlight = 0;
   let peakCalls = 0;
   const openedDocuments: string[] = [];
+  let pdfTheme: unknown;
   let rejectNextMessage = true;
   const hostEvents: Array<{ method: string; params: unknown }> = [];
 
@@ -457,7 +458,8 @@ test('Single-file MCP App renders diagrams, relative assets, Artifacts, drawer, 
     try {
       if (inFlight > 4) return { isError: true, content: [{ type: 'text', text: 'Host concurrency limit' }] };
       const result = (await server.send('tools/call', { name, arguments: args })).result;
-      const call = args as { type: string; docId: string };
+      const call = args as { type: string; docId: string; payload: Record<string, unknown> };
+      if (call.type === 'EXPORT_PDF') pdfTheme = call.payload.theme;
       if (call.type === 'READ_DOC') openedDocuments.push(call.docId);
       const bytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
       maxRpcResponseBytes = Math.max(maxRpcResponseBytes, bytes);
@@ -513,6 +515,14 @@ test('Single-file MCP App renders diagrams, relative assets, Artifacts, drawer, 
   await frame.locator('#path').fill(extraFolder);
   await frame.locator('#submit-path').click();
   await frame.locator('#drawer-list [role="option"][data-doc-name="Scratch.md"]').waitFor({ timeout: 5000 });
+
+  await frame.locator('#export').click();
+  await frame.getByRole('menuitem', { name: 'Print to PDF', exact: true }).click();
+  await frame.locator('#status button').filter({ hasText: 'Report.pdf' }).waitFor();
+  assert.equal(pdfTheme, 'academic');
+  assert.match(execFileSync('pdftotext', [path.join(path.dirname(reportFile), 'Report.pdf'), '-'], { encoding: 'utf8' }), /MCP App Report/);
+  const settingsAfterPdf = JSON.parse(await fs.readFile(path.join(state, 'settings.json'), 'utf8').catch(() => '{}'));
+  assert.notEqual(settingsAfterPdf.markdownViewerSettings?.themeId, 'academic');
 
   // Zoom controls work.
   await frame.locator('#zoom-in').click();
@@ -616,11 +626,26 @@ test('visible pane follows atomic saves, folder membership and the last document
   const folder = path.join(root, 'docs');
   await fs.mkdir(folder);
   const file = path.join(folder, 'Example.md');
-  const body = ['# Example', '![Local](./local.png)', ...Array.from({ length: 80 }, (_, i) => 'Paragraph ' + i), 'Before update'].join('\n\n');
-  await fs.copyFile('demo/icon48.png', path.join(folder, 'local.png'));
+  const body = ['# Example', '![Local](./diagram%2050%2523.png?v=2#preview)', ...Array.from({ length: 80 }, (_, i) => 'Paragraph ' + i), 'Before update'].join('\n\n');
+  await fs.copyFile('demo/icon48.png', path.join(folder, 'diagram 50%23.png'));
   await fs.writeFile(file, body);
   const state = path.join(root, 'state');
-  const server = startMcpServer(t, { ...process.env, DOCU_MD_STATE_DIR: state });
+  // Detect even short-lived CLI processes while exercising the in-pane exporters.
+  const spawnLog = path.join(root, 'spawn.log');
+  const probe = path.join(root, 'record-spawn.cjs');
+  await fs.writeFile(probe, `
+    const { ChildProcess } = require('node:child_process');
+    const { appendFileSync } = require('node:fs');
+    const spawn = ChildProcess.prototype.spawn;
+    ChildProcess.prototype.spawn = function(options) {
+      appendFileSync(process.env.DOCU_TEST_SPAWN_LOG, options.file + '\\n');
+      return spawn.call(this, options);
+    };
+  `);
+  const server = startMcpServer(t, {
+    ...process.env, DOCU_MD_STATE_DIR: state, DOCU_TEST_SPAWN_LOG: spawnLog,
+    NODE_OPTIONS: [process.env.NODE_OPTIONS, '--require ' + JSON.stringify(probe)].filter(Boolean).join(' '),
+  });
   await server.send('initialize', uiInit);
   const preview = await server.send('tools/call', { name: 'docu_preview', arguments: { file_path: file, workspace_root: folder } });
   const html = (await server.send('resources/read', { uri: 'ui://docu-md/aux.html' })).result as { contents: { text: string }[] };
@@ -661,6 +686,37 @@ test('visible pane follows atomic saves, folder membership and the last document
     assert.ok(latency < 300, 'Atomic save took ' + latency + ' ms');
     assert.equal(lists(), before);
     assert.equal(await frame.locator('#markdown-wrapper').evaluate(el => el.scrollTop), scroll);
+  });
+
+  await t.test('panel exports preserve content, local images and existing files', async () => {
+    const png = await fs.readFile(path.join(folder, 'diagram 50%23.png'));
+    const start = calls.length;
+    for (const format of ['docx', 'epub', 'html']) {
+      for (const suffix of ['', ' (1)']) {
+        const name = 'Example' + suffix + '.' + format;
+        await frame.locator('#export').click();
+        await frame.getByRole('menuitem', { name: 'Export to ' + format.toUpperCase(), exact: true }).click();
+        await frame.locator('#status button').filter({ hasText: name }).waitFor();
+        const output = path.join(folder, name);
+        if (format === 'html') {
+          const html = await fs.readFile(output, 'utf8');
+          assert.match(html, /After update/);
+          assert.ok(html.includes('data:image/png;base64,' + png.toString('base64')));
+          continue;
+        }
+        const entries = execFileSync('unzip', ['-Z1', output], { encoding: 'utf8' }).split('\n');
+        const read = (entry: string) => execFileSync('unzip', ['-p', output, entry], { maxBuffer: 8 * 1024 * 1024 });
+        const chapters = format === 'docx' ? ['word/document.xml'] : entries.filter(entry => entry.endsWith('.xhtml'));
+        assert.ok(chapters.some(entry => read(entry).includes('After update')));
+        assert.ok(entries.filter(entry => entry.endsWith('.png')).some(entry => read(entry).equals(png)));
+        if (format === 'epub') {
+          assert.equal(read('mimetype').toString(), 'application/epub+zip');
+          assert.match(read('OEBPS/style.css').toString(), /data:font\/woff2;base64,/);
+        }
+      }
+    }
+    assert.equal(fsSync.existsSync(spawnLog), false, 'in-pane export started a child process');
+    assert.equal(calls.slice(start).filter(call => call.type === 'SAVE_EXPORT').length, 6);
   });
 
   const added = path.join(folder, 'Added.md');
