@@ -13,6 +13,7 @@ export interface DocSwitcherOptions {
   popover: HTMLElement;
   filter: HTMLInputElement;
   list: HTMLElement;
+  getFocusTarget?: () => HTMLElement | null;
   drawer?: HTMLElement;
   drawerFilter?: HTMLInputElement;
   drawerList?: HTMLElement;
@@ -78,10 +79,26 @@ export class DocSwitcher {
       if (event.key === 'Escape' && this.isOpen) {
         event.preventDefault();
         this.close();
-        opts.trigger.focus();
+        this.restoreFocus();
       }
     });
     this.updateLabels();
+  }
+
+  private restoreFocus() {
+    const target = this.opts.getFocusTarget?.() || this.opts.trigger;
+    if (target && target.offsetParent !== null) {
+      target.focus();
+    }
+  }
+
+  getIsOpen() {
+    return this.isOpen;
+  }
+
+  toggle() {
+    if (this.isOpen) this.close();
+    else this.open();
   }
 
   updateLabels() {
@@ -348,7 +365,7 @@ export class DocSwitcher {
     } else if (event.key === 'Escape') {
       event.preventDefault();
       this.close();
-      this.opts.trigger.focus();
+      this.restoreFocus();
     }
   }
 }

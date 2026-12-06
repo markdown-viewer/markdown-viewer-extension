@@ -11,7 +11,7 @@ import { applyRoughEffect, type RoughSvgOptions } from './libs/rough-svg';
 // Get mermaid from global scope (loaded by lib-mermaid.ts)
 type MermaidAPI = {
   initialize: (config: object) => void;
-  render: (id: string, code: string) => Promise<{ svg: string }>;
+  render: (id: string, code: string, container?: Element) => Promise<{ svg: string }>;
 };
 
 function getMermaid(): MermaidAPI {
@@ -58,6 +58,7 @@ export class MermaidRenderer extends BaseRenderer {
 
     getMermaid().initialize({
       startOnLoad: false,
+      suppressErrorRendering: true,
       securityLevel: this.securityLevel,
       theme: mermaidTheme,
       look: isHandDrawn ? 'handDrawn' : 'classic',
@@ -206,7 +207,18 @@ export class MermaidRenderer extends BaseRenderer {
 
     // Use unique ID with timestamp + random string to support parallel rendering
     const diagramId = 'mermaid-diagram-' + Date.now() + '-' + Math.random().toString(36).substr(2, 9);
-    const { svg } = await getMermaid().render(diagramId, code);
+    const scratch = this.createContainer();
+    scratch.style.cssText = 'position: absolute; left: -9999px; top: -9999px; visibility: hidden; pointer-events: none;';
+    let svg: string;
+    try {
+      ({ svg } = await getMermaid().render(diagramId, code, scratch));
+    } finally {
+      this.removeContainer(scratch);
+      if (typeof document !== 'undefined') {
+        document.getElementById('d' + diagramId)?.remove();
+        document.getElementById(diagramId)?.remove();
+      }
+    }
 
     // Validate SVG content
     if (!svg || svg.length < 100) {

@@ -7,8 +7,10 @@ description: Preview Markdown, diagrams (Mermaid/PlantUML/Graphviz/Vega/Draw.io)
 
 ## Previewing Documents (`docu_preview`)
 - Call `docu_preview` with `file_path` (absolute path, `~/...`, or `file://` URI), plus optional `theme` and `workspace_root`.
-- Opens or updates the interactive `docu.md` auxiliary pane in place on both desktop and mobile remote clients, preserving scroll position when updating the same document.
-- After generating or substantially updating a Markdown report, architecture doc, or artifact, proactively offer or invoke `docu_preview` so the user can inspect rendered diagrams, math, and tables.
+- When the user explicitly asks to open a document, pass `user_requested: true`. Automatic previews respect the reader's follow setting and annotation state.
+- Supports Markdown (`.md`, `.markdown`), Slidev decks (`.slides.md`), standalone diagrams (Mermaid, PlantUML, Graphviz, Vega/Vega-Lite, Draw.io, ECharts, Canvas, Infographic), and OpenAPI specs (`.yaml`, `.yml`, `.openapi.json`, or OpenAPI/Swagger `.json`).
+- Opens or updates the interactive `docu.md` auxiliary pane in place on both desktop and mobile remote clients, preserving scroll position when updating the same document. When the pane is already open, plugin hooks also notify it automatically after `write_file`/`edit_file` updates.
+- After generating or substantially updating a Markdown report, diagram, OpenAPI spec, Slidev deck, or artifact, proactively offer or invoke `docu_preview` so the user can inspect rendered visuals while preserving native Artifact approval flows (`RequestFeedback: true`).
 - Popular `theme` presets: `default`, `academic`, `business`, `technical`, `minimal`, `midnight` (all 34 built-in theme IDs are accepted; a per-preview `theme` does not overwrite the user's saved default).
 
 ## Exporting Documents (`docu_export`)

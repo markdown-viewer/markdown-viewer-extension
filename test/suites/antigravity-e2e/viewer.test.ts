@@ -14,7 +14,9 @@ import { evalJs, installPageDiagnostics, waitFor } from '../../helpers/page-driv
 import { isWithinRoot } from '../../../src/utils/local-asset-path';
 import { routeDiagramAssets } from '../../../antigravity/src/mcp/diagram-worker';
 import { chromium } from 'playwright-core';
-import { publish } from '../../../antigravity/src/shared/path-guard';
+import { publish, safeFilename } from '../../../antigravity/src/shared/path-guard';
+import { ViewWatch } from '../../../antigravity/src/mcp/view-watch';
+import './upgrade-features.test';
 
 const plugin = path.resolve('dist/antigravity');
 const mcp = path.join(plugin, 'mcp/server.mjs');
@@ -243,16 +245,39 @@ test('artifact discovery follows the requesting conversation or the originating 
   await fs.writeFile(legacyHistory, brainArtifact);
   // Original session still sees its own artifact after restart.
   assert.deepEqual(await listAfterRestart(contextId), ['first.md']);
-  // Opening an artifact with an empty/stale context must not leak it into global MRU.
-  await restarted.send('tools/call', {
+  // Opening an artifact with an empty/stale context must be rejected and never leak into global MRU.
+  const staleOpen = (await restarted.send('tools/call', {
     name: 'docu_app_rpc',
     arguments: { type: 'OPEN_PATH', contextId: 'stale-invalid-context', payload: { path: path.join(a, 'first.md') } },
-  });
-  // Unregistered ~/.gemini/*/brain/ artifacts also stay out of global MRU.
-  await restarted.send('tools/call', {
+  })).result as { isError?: boolean };
+  assert.equal(staleOpen.isError, true);
+  // Unregistered ~/.gemini/*/brain/ artifacts are also rejected and stay out of global MRU.
+  const brainOpen = (await restarted.send('tools/call', {
     name: 'docu_app_rpc',
     arguments: { type: 'OPEN_PATH', payload: { path: brainArtifact } },
-  });
+  })).result as { isError?: boolean };
+  assert.equal(brainOpen.isError, true);
+  // Cross-session READ_DOC, CHECK_REV, and OPEN_RELATIVE cannot read another conversation's artifact by docId.
+  const ownedList = (await restarted.send('tools/call', {
+    name: 'docu_app_rpc',
+    arguments: { type: 'LIST_DOCS', contextId },
+  })).result as { structuredContent: { data: { docs: Array<{ id: string; name: string }> } } };
+  const ownedArtifactId = ownedList.structuredContent.data.docs[0].id;
+  const crossRead = (await restarted.send('tools/call', {
+    name: 'docu_app_rpc',
+    arguments: { type: 'READ_DOC', docId: ownedArtifactId },
+  })).result as { isError?: boolean };
+  assert.equal(crossRead.isError, true);
+  const crossRev = (await restarted.send('tools/call', {
+    name: 'docu_app_rpc',
+    arguments: { type: 'CHECK_REV', docId: ownedArtifactId },
+  })).result as { structuredContent?: { data?: { rev: string | null } } };
+  assert.equal(crossRev.structuredContent?.data?.rev, null);
+  const crossRel = (await restarted.send('tools/call', {
+    name: 'docu_app_rpc',
+    arguments: { type: 'OPEN_RELATIVE', docId: ownedArtifactId, payload: { path: 'first.md' } },
+  })).result as { isError?: boolean };
+  assert.equal(crossRel.isError, true);
   assert.deepEqual(await listAfterRestart(), []);
   // Regular documents still enter global MRU as expected.
   await restarted.send('tools/call', {
@@ -476,7 +501,7 @@ test('Single-file MCP App renders diagrams, relative assets, Artifacts, drawer, 
     inFlight++;
     peakCalls = Math.max(peakCalls, inFlight);
     try {
-      if (inFlight > 24) return { isError: true, content: [{ type: 'text', text: 'Host concurrency limit' }] };
+      if (inFlight > 4) return { isError: true, content: [{ type: 'text', text: 'Host concurrency limit (max 4)' }] };
       const result = (await server.send('tools/call', { name, arguments: args })).result;
       const call = args as { type: string; docId: string; payload: Record<string, unknown> };
       if (call.type === 'EXPORT_PDF') pdfTheme = call.payload.theme;
@@ -518,7 +543,7 @@ test('Single-file MCP App renders diagrams, relative assets, Artifacts, drawer, 
   const largeSrc = await frame.locator('img[alt="Large"]').getAttribute('src');
   assert.ok(Buffer.from(largeSrc!.split(',')[1], 'base64').equals(bmp), 'all image chunks reassemble in order');
   assert.deepEqual(openedDocuments, [previewResult.structuredContent.doc.id]);
-  assert.ok(peakCalls <= 24, `peak simultaneous tools/call was ${peakCalls}`);
+  assert.ok(peakCalls <= 4, `peak simultaneous tools/call was ${peakCalls} (Antigravity host limit is 4)`);
   assert.ok(maxRpcResponseBytes < MOBILE_PROXY_LIMIT, `max RPC response was ${maxRpcResponseBytes} bytes`);
 
   // Temporary preview theme ('academic') must NOT overwrite persisted settings.json default!
@@ -530,7 +555,8 @@ test('Single-file MCP App renders diagrams, relative assets, Artifacts, drawer, 
   await frame.locator('#drawer-list [role="option"][data-doc-name="implementation_plan.md"]').waitFor({ timeout: 5000 });
   await frame.locator('#drawer-list [role="option"][data-doc-name="CONTRIBUTING.md"]').waitFor({ timeout: 5000 });
 
-  // Add a watched folder via #folder button and verify discovery.
+  // Add a watched folder via More menu -> #folder button and verify discovery.
+  await frame.locator('#more-btn').click();
   await frame.locator('#folder').click();
   await frame.locator('#path').fill(extraFolder);
   await frame.locator('#submit-path').click();
@@ -681,6 +707,13 @@ test('visible pane follows atomic saves, folder membership and the last document
   const appFrame = page.frames().find(f => f !== page.mainFrame())!;
 
   await t.test('atomic save reaches the DOM within 300 ms and preserves scroll', async () => {
+    // The heading appears before READ_LOCAL_IMAGE_CHUNK completes. Establish
+    // the initial layout before measuring the effect of the document update.
+    const localImageReady = `() => {
+      const img = document.querySelector('#markdown-content img[alt="Local"]');
+      return img?.complete && img.naturalWidth === 48 && img.getBoundingClientRect().height > 0;
+    }`;
+    await waitFor(appFrame, localImageReady, 5000);
     const scroll = await evalJs<number>(appFrame, `() => {
       const wrapper = document.querySelector('#markdown-wrapper');
       wrapper.scrollTop = 450;
@@ -706,32 +739,38 @@ test('visible pane follows atomic saves, folder membership and the last document
     assert.ok(latency < 300, 'Atomic save took ' + latency + ' ms');
     assert.equal(lists(), before);
     assert.equal(await frame.locator('#markdown-wrapper').evaluate(el => el.scrollTop), scroll);
+    await waitFor(appFrame, localImageReady, 5000);
+    assert.equal(await frame.locator('#markdown-wrapper').evaluate(el => el.scrollTop), scroll);
   });
 
-  await t.test('panel exports preserve content, local images and existing files', async () => {
+  await t.test('panel exports preserve content, local images, and overwrite in place by default', async () => {
     const png = await fs.readFile(path.join(folder, 'diagram 50%23.png'));
     const start = calls.length;
     for (const format of ['docx', 'epub', 'html']) {
-      for (const suffix of ['', ' (1)']) {
-        const name = 'Example' + suffix + '.' + format;
+      for (const pass of [1, 2]) {
+        const name = 'Example.' + format;
         await frame.locator('#export').click();
         await frame.getByRole('menuitem', { name: 'Export to ' + format.toUpperCase(), exact: true }).click();
         await frame.locator('#status button').filter({ hasText: name }).waitFor();
         const output = path.join(folder, name);
-        if (format === 'html') {
-          const html = await fs.readFile(output, 'utf8');
-          assert.match(html, /After update/);
-          assert.ok(html.includes('data:image/png;base64,' + png.toString('base64')));
-          continue;
-        }
-        const entries = execFileSync('unzip', ['-Z1', output], { encoding: 'utf8' }).split('\n');
-        const read = (entry: string) => execFileSync('unzip', ['-p', output, entry], { maxBuffer: 8 * 1024 * 1024 });
-        const chapters = format === 'docx' ? ['word/document.xml'] : entries.filter(entry => entry.endsWith('.xhtml'));
-        assert.ok(chapters.some(entry => read(entry).includes('After update')));
-        assert.ok(entries.filter(entry => entry.endsWith('.png')).some(entry => read(entry).equals(png)));
-        if (format === 'epub') {
-          assert.equal(read('mimetype').toString(), 'application/epub+zip');
-          assert.match(read('OEBPS/style.css').toString(), /data:font\/woff2;base64,/);
+        const duplicate = path.join(folder, 'Example (1).' + format);
+        assert.equal(fsSync.existsSync(duplicate), false, `default overwrite must not create ${duplicate}`);
+        if (pass === 2) {
+          if (format === 'html') {
+            const html = await fs.readFile(output, 'utf8');
+            assert.match(html, /After update/);
+            assert.ok(html.includes('data:image/png;base64,' + png.toString('base64')));
+            continue;
+          }
+          const entries = execFileSync('unzip', ['-Z1', output], { encoding: 'utf8' }).split('\n');
+          const read = (entry: string) => execFileSync('unzip', ['-p', output, entry], { maxBuffer: 8 * 1024 * 1024 });
+          const chapters = format === 'docx' ? ['word/document.xml'] : entries.filter(entry => entry.endsWith('.xhtml'));
+          assert.ok(chapters.some(entry => read(entry).includes('After update')));
+          assert.ok(entries.filter(entry => entry.endsWith('.png')).some(entry => read(entry).equals(png)));
+          if (format === 'epub') {
+            assert.equal(read('mimetype').toString(), 'application/epub+zip');
+            assert.match(read('OEBPS/style.css').toString(), /data:font\/woff2;base64,/);
+          }
         }
       }
     }
@@ -1106,8 +1145,17 @@ test('Workbench Stages 1-3: deep git LIST_TREE, compact folders, breadcrumbs, st
   const server = startMcpServer(t, { ...process.env, DOCU_MD_STATE_DIR: state });
   await server.send('initialize', uiInit);
 
-  // Stage 1 acceptance: git repo LIST_TREE returns deep nested files (>3 levels) in this repository!
+  // Stage 1 acceptance: unregistered LIST_TREE is rejected, while registered git repo LIST_TREE returns deep nested files (>3 levels)!
   const repoPath = await fs.realpath(process.cwd());
+  const unregisteredTreeRes = (await server.send('tools/call', {
+    name: 'docu_app_rpc',
+    arguments: { type: 'LIST_TREE', payload: { root: repoPath, limit: 5000 } },
+  })).result as { isError?: boolean };
+  assert.equal(unregisteredTreeRes.isError, true, 'LIST_TREE must reject unregistered roots');
+  await server.send('tools/call', {
+    name: 'docu_app_rpc',
+    arguments: { type: 'ADD_WATCH_DIR', payload: { path: repoPath } },
+  });
   const gitTreeRes = (await server.send('tools/call', {
     name: 'docu_app_rpc',
     arguments: { type: 'LIST_TREE', payload: { root: repoPath, limit: 5000 } },
@@ -1118,6 +1166,10 @@ test('Workbench Stages 1-3: deep git LIST_TREE, compact folders, breadcrumbs, st
     repoFiles.some(f => f.rel === 'test/fixtures/book-nested/chapters/reference/06-identity.md'),
     `LIST_TREE on git repo should include 4-level deep file (got ${repoFiles.length} files)`,
   );
+  await server.send('tools/call', {
+    name: 'docu_app_rpc',
+    arguments: { type: 'REMOVE_WATCH_DIR', payload: { path: repoPath } },
+  });
 
   // Register our test project folder and open README.md.
   await server.send('tools/call', {
@@ -1261,13 +1313,19 @@ test('Workbench Stages 1-3: deep git LIST_TREE, compact folders, breadcrumbs, st
   await globalFrame.locator('.tree-folder', { hasText: 'archive' }).waitFor();
   assert.equal(await globalFrame.locator('.tree-file[data-doc-name="old.md"]').count(), 0);
   await globalFrame.locator('#doc-drawer').waitFor({ state: 'visible' });
-  assert.equal(await globalFrame.locator('#copy-path').isVisible(), true, 'Global view should show Copy Path button');
+  await globalFrame.locator('#more-btn').click();
+  assert.equal(await globalFrame.locator('#copy-path').isVisible(), true, 'Global view should show Copy Path in More menu');
 
-  // Stage 3: Opaque file mode -> click "Open in Workbench" upgrades seamlessly to full local preview with relative image!
+  // Stage 3: Opaque file mode two-tier trust — zero-click relative image + confirmation bar -> Confirm & Link binds workbench!
   const installContent = await fs.readFile(installFile, 'utf8');
   const opaqueBlob = Buffer.from(installContent, 'utf8').toString('base64');
+  const opaqueFileArg = { name: 'install.md', resourceUri: 'antigravity-file://opaque-99/install.md' };
+  const opaqueFileResult = (await server.send('tools/call', {
+    name: 'docu_file_viewer',
+    arguments: { file: opaqueFileArg },
+  })).result;
   await page.setContent(`<!doctype html><html><body style="margin:0;height:100vh"><iframe id="file-app" style="width:100%;height:100%;border:0"></iframe></body></html>`);
-  await evalJs(page, `({ html, blob }) => {
+  await evalJs(page, `({ html, blob, fileArg, fileResult }) => {
     const iframe = document.getElementById('file-app');
     window.addEventListener('message', async event => {
       if (event.source !== iframe.contentWindow) return;
@@ -1288,7 +1346,12 @@ test('Workbench Stages 1-3: deep git LIST_TREE, compact folders, breadcrumbs, st
         iframe.contentWindow.postMessage({
           jsonrpc: '2.0',
           method: 'ui/notifications/tool-input',
-          params: { arguments: { file: { name: 'install.md', resourceUri: 'antigravity-file://opaque-99/install.md' } } },
+          params: { arguments: { file: fileArg } },
+        }, '*');
+        iframe.contentWindow.postMessage({
+          jsonrpc: '2.0',
+          method: 'ui/notifications/tool-result',
+          params: fileResult,
         }, '*');
       } else if (msg.method === 'resources/read') {
         iframe.contentWindow.postMessage({
@@ -1302,16 +1365,22 @@ test('Workbench Stages 1-3: deep git LIST_TREE, compact folders, breadcrumbs, st
       }
     });
     iframe.srcdoc = html;
-  }`, { html: withHostCsp(fileHtml), blob: opaqueBlob });
+  }`, { html: withHostCsp(fileHtml), blob: opaqueBlob, fileArg: opaqueFileArg, fileResult: opaqueFileResult });
   const fFrame = page.frameLocator('#file-app');
   await fFrame.getByRole('heading', { name: 'Install Guide', exact: true }).waitFor({ timeout: 20000 });
-  await fFrame.locator('#upgrade-workbench').click();
-  await fFrame.locator('#doc-drawer').waitFor({ state: 'visible', timeout: 10000 });
   const fileSubFrame = page.frames().find(f => f !== page.mainFrame())!;
   await waitFor(fileSubFrame, `() => {
     const img = document.querySelector('img[alt="Badge"]');
     return img && img.naturalWidth === 48 && img.naturalHeight === 48;
-  }`, 10000);
+  }`, 15000);
+  await fFrame.locator('#opaque-confirm-bar').waitFor({ state: 'visible', timeout: 10000 });
+  assert.equal((await fFrame.locator('#status').innerText()).trim(), '', 'Two-tier opaque view suppresses degraded image banner');
+  await fFrame.locator('#opaque-confirm-btn').click();
+  await fFrame.locator('#opaque-confirm-bar').waitFor({ state: 'hidden', timeout: 10000 });
+  await fFrame.locator('#drawer-toggle').waitFor({ state: 'visible', timeout: 10000 });
+  assert.equal(await fFrame.locator('#doc-drawer').isHidden(), true, 'Confirm & Link keeps drawer collapsed until opened');
+  await fFrame.locator('#drawer-toggle').click();
+  await fFrame.locator('#doc-drawer').waitFor({ state: 'visible', timeout: 5000 });
   await page.close();
   assert.deepEqual(pageErrors, []);
 });
@@ -1375,4 +1444,46 @@ test('tree RPCs bound responses and enumerate every indexed file and exact match
   assert.equal(result.complete, true);
   t.diagnostic(`BOOT ${bootBytes} bytes, largest tree page ${maxPageBytes} bytes`);
   assert.deepEqual(result.matches.map(m => m.uri).sort(), ['00', '30'].map(dir => pathToFileURL(path.join(project, dir, 'README.md')).href));
+});
+
+test('safeFilename blocks traversal and reserved names, git LIST_TREE blocks symlink escapes, and ViewWatch throttles unavailable refreshes', async t => {
+  assert.equal(safeFilename('..', 'document.md'), 'document.md');
+  assert.equal(safeFilename('.', 'document.md'), 'document.md');
+  assert.equal(safeFilename('foo/..', 'document.md'), 'document.md');
+  assert.equal(safeFilename('CON.md', 'document.md'), 'document.md');
+  assert.equal(safeFilename('nul', 'document.md'), 'document.md');
+  assert.equal(safeFilename('Report.pdf', 'document.md'), 'Report.pdf');
+
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'docu-p0-sec-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const outsideFile = path.join(root, 'secret.md');
+  await fs.writeFile(outsideFile, '# Secret Outside');
+  const gitRepo = path.join(root, 'repo');
+  await fs.mkdir(gitRepo);
+  execFileSync('git', ['init', '-q'], { cwd: gitRepo });
+  await fs.writeFile(path.join(gitRepo, 'inside.md'), '# Inside');
+  await fs.symlink(outsideFile, path.join(gitRepo, 'escape.md'));
+
+  const server = startMcpServer(t, { ...process.env, DOCU_MD_STATE_DIR: path.join(root, 'state') });
+  await server.send('initialize', uiInit);
+  await server.send('tools/call', {
+    name: 'docu_app_rpc',
+    arguments: { type: 'ADD_WATCH_DIR', payload: { path: gitRepo } },
+  });
+  const treeRes = (await server.send('tools/call', {
+    name: 'docu_app_rpc',
+    arguments: { type: 'LIST_TREE', payload: { root: gitRepo } },
+  })).result as { isError?: boolean; structuredContent: { data: { files: Array<{ rel: string }> } } };
+  assert.ok(!treeRes.isError);
+  assert.deepEqual(treeRes.structuredContent.data.files.map(f => f.rel), ['inside.md']);
+
+  // ViewWatch unavailable fallback must throttle instead of returning listChanged: true on every poll.
+  const watchInstance = new ViewWatch({ waitMs: 25, unavailableRefreshMs: 5000 });
+  t.after(() => watchInstance.close());
+  // Trigger unavailable via ENOTDIR (watching a path under a regular file).
+  watchInstance.observe(path.join(outsideFile, 'child'), () => true, 'r1');
+  const firstPoll = await watchInstance.wait('', null);
+  const secondPoll = await watchInstance.wait('', null);
+  assert.equal(firstPoll.listChanged, true);
+  assert.equal(secondPoll.listChanged, false);
 });

@@ -217,11 +217,13 @@ jobs:
           test -f "$zip_file"
           names="$(unzip -Z1 "$zip_file")"
           if [[ "${{ matrix.platform }}" == "antigravity" ]]; then
-            for entry in LICENSE assets/logo.svg skills/docu-md/SKILL.md plugin.json mcp_config.json \
+            for entry in LICENSE README.md assets/logo.svg skills/docu-md/SKILL.md plugin.json mcp_config.json \
               mcp/server.mjs mcp/cli/documd.js mcp/cli/browser-renderer.js mcp/cli/node_modules/playwright-core/package.json \
-              sidecars/viewer/index.html sidecars/viewer/bootstrap.js sidecars/viewer/webview/iframe-render.html \
-              sidecars/viewer/sidecar.json sidecars/viewer/main.mjs sidecars/viewer/webview/bundle.js \
-              sidecars/viewer/webview/slidev-shell-inline.html sidecars/viewer/webview/slidev-theme-bundles.json; do
+              mcp/webview/app.html mcp/webview/viewer.js mcp/webview/viewer.js.gz \
+              mcp/webview/viewer.css mcp/webview/viewer.css.gz \
+              mcp/webview/mermaid.min.js mcp/webview/mermaid.min.js.gz \
+              mcp/webview/chunk-docx.js mcp/webview/chunk-epub.js mcp/webview/chunk-openapi.js mcp/webview/chunk-slidev.js \
+              mcp/webview/iframe-render.html mcp/webview/slidev-shell-inline.html mcp/webview/slidev-theme-bundles.json; do
               grep -qxF "$entry" <<< "$names"
             done
             exit 0

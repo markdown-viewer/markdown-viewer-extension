@@ -10,16 +10,40 @@ export function isYamlFilePath(path: string): boolean {
   return /\.ya?ml$/i.test(stripUrlQueryAndHash(path));
 }
 
+export function isJsonFilePath(path: string): boolean {
+  return /\.json$/i.test(stripUrlQueryAndHash(path));
+}
+
+export function isOpenapiJsonFilePath(path: string): boolean {
+  return /\.openapi\.json$/i.test(stripUrlQueryAndHash(path));
+}
+
+function isOpenapiSpecObject(spec: unknown): boolean {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return false;
+  const obj = spec as { openapi?: unknown; swagger?: unknown };
+  return (typeof obj.openapi === 'string' && /^3\.\d+(?:\.\d+)?$/.test(obj.openapi))
+    || obj.swagger === '2.0';
+}
+
 export function isOpenapiSource(content: string): boolean {
   try {
-    const spec = parse(content);
-    return (typeof spec?.openapi === 'string' && /^3\.\d+(?:\.\d+)?$/.test(spec.openapi))
-      || spec?.swagger === '2.0';
+    return isOpenapiSpecObject(parse(content));
+  } catch {
+    return false;
+  }
+}
+
+export function isOpenapiJsonSource(content: string): boolean {
+  try {
+    const cleaned = content.charCodeAt(0) === 0xfeff ? content.slice(1) : content;
+    return isOpenapiSpecObject(JSON.parse(cleaned));
   } catch {
     return false;
   }
 }
 
 export function isOpenapiFile(content: string, path: string): boolean {
-  return isYamlFilePath(path) && isOpenapiSource(content);
+  if (isYamlFilePath(path)) return isOpenapiSource(content);
+  if (isJsonFilePath(path)) return isOpenapiJsonSource(content);
+  return false;
 }

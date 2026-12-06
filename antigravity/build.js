@@ -34,6 +34,9 @@ for (const [src, dest] of [
   ['antigravity/README.md', 'README.md'],
   ['antigravity/manifest/logo.svg', 'assets/logo.svg'],
   ['antigravity/manifest/skills', 'skills'],
+  ['antigravity/manifest/rules', 'rules'],
+  ['antigravity/manifest/hooks.json', 'hooks.json'],
+  ['antigravity/manifest/hooks', 'hooks'],
   ['antigravity/manifest/mcp_config.json', 'mcp_config.json'],
 ]) {
   await cp(src, path.join(output, dest), { recursive: true });
@@ -204,10 +207,88 @@ await build({
   outfile: path.join(web, 'viewer.js'),
 });
 
+const standaloneChunkTargets = [
+  {
+    key: 'vega',
+    file: 'chunk-vega.js',
+    plugins: browser.plugins,
+    entry: `
+      import { VegaRenderer } from './src/renderers/vega-renderer.ts';
+      (globalThis.__DOCU_CHUNKS__ ||= {}).vega = { VegaRenderer };
+    `,
+  },
+  {
+    key: 'dot',
+    file: 'chunk-dot.js',
+    plugins: browser.plugins,
+    entry: `
+      import { DotRenderer } from './src/renderers/dot-renderer.ts';
+      (globalThis.__DOCU_CHUNKS__ ||= {}).dot = { DotRenderer };
+    `,
+  },
+  {
+    key: 'echarts',
+    file: 'chunk-echarts.js',
+    plugins: browser.plugins,
+    entry: `
+      import { EchartsRenderer } from './src/renderers/echarts-renderer.ts';
+      (globalThis.__DOCU_CHUNKS__ ||= {}).echarts = {
+        EChartsRenderer: EchartsRenderer,
+        EchartsRenderer,
+      };
+    `,
+  },
+  {
+    key: 'book',
+    file: 'chunk-book.js',
+    plugins: [...browser.plugins, antigravityLazyChunksPlugin, sharedSingletonsPlugin],
+    entry: `
+      import {
+        BOOK_PAGE_BREAK_MARKER,
+        absolutizeMarkdownUrls,
+        findFirstHeadingLevel,
+        shiftHeadingLevels,
+        preprocessPage,
+        buildMergedMarkdown,
+        buildBookDocumentMarkdown,
+        exportBookToDocx,
+        exportBookToEpub,
+      } from './src/exporters/book-exporter.ts';
+      import { renderBookForPrint } from './src/exporters/book-renderer.ts';
+      import { collectContentCss } from './src/exporters/export-styles.ts';
+      import { ResourceEmbedder } from './src/exporters/resource-embedder.ts';
+      (globalThis.__DOCU_CHUNKS__ ||= {}).book = {
+        BOOK_PAGE_BREAK_MARKER,
+        absolutizeMarkdownUrls,
+        findFirstHeadingLevel,
+        shiftHeadingLevels,
+        preprocessPage,
+        buildMergedMarkdown,
+        buildBookDocumentMarkdown,
+        exportBookToDocx,
+        exportBookToEpub,
+        renderBookForPrint,
+        collectContentCss,
+        ResourceEmbedder,
+      };
+    `,
+  },
+];
+
 for (const chunk of lazyChunkTargets) {
   await build({
     ...browser,
     plugins: chunk.key === 'docx' ? [...browser.plugins, sharedSingletonsPlugin] : browser.plugins,
+    define: { ...define, MV_RUNTIME: '"webview"' },
+    stdin: { contents: chunk.entry, resolveDir: repo, loader: 'ts' },
+    outfile: path.join(web, chunk.file),
+  });
+}
+
+for (const chunk of standaloneChunkTargets) {
+  await build({
+    ...browser,
+    plugins: chunk.plugins,
     define: { ...define, MV_RUNTIME: '"webview"' },
     stdin: { contents: chunk.entry, resolveDir: repo, loader: 'ts' },
     outfile: path.join(web, chunk.file),
@@ -260,6 +341,7 @@ const precompressFiles = [
   'slidev-shell-inline.html',
   'slidev-theme-bundles.json',
   ...lazyChunkTargets.map(t => t.file),
+  ...standaloneChunkTargets.map(t => t.file),
 ];
 for (const rel of precompressFiles) {
   const full = path.join(web, rel);

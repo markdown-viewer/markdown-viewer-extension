@@ -1,16 +1,29 @@
+import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
-import { mkdtemp, open, rm, writeFile } from 'node:fs/promises';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdtemp, open, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
-import { absolute, assetExtensions, checkFormat, confinedAsset, InputError } from './path-guard';
-import { boundaryRoots } from './context-discovery';
+import { dirname, join, relative } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { ALL_SUPPORTED_EXTENSIONS } from '../../../src/types/formats';
+import { hasHiddenPathSegment, isWithinRoot } from '../../../src/utils/local-asset-path';
+import {
+  absolute, assetExtensions, checkFormat, confinedAsset, InputError,
+  isOpenApiDocument, isOpenApiTreeCandidate, resolveBoundaryRoot, safeFilename, supported,
+} from './path-guard';
+import {
+  boundaryRoots, indexRootTree, isArtifactPath, isVisibleDocument, listTreeRoots,
+  VIRTUAL_ARTIFACTS_ROOT, VIRTUAL_RECENT_ROOT,
+  type DiscoverOptions, type TreeRootDescriptor,
+} from './context-discovery';
+import { register } from './doc-registry';
 import { readState, stateDir, writeState } from './state-store';
-import { exportHeadless, saveExport, themeFor } from './cli-runner';
+import { exportBookPdf, exportHeadless, saveExport, themeFor } from './cli-runner';
 import { reveal } from './reveal-file';
 import { DEFAULT_SETTINGS, normalizeSetting, type SettingKey } from '../../../src/config/settings.generated';
 
 const exportsById = new Map<string, string>();
+const LEGACY_REMARKS_KEY = 'docu_remarks_v1';
 type Params = Record<string, unknown>;
 
 function readSettingsState() {
@@ -28,18 +41,21 @@ export function saveViewerSetting(keyInput: unknown, value: unknown) {
 export function storageGet(keysInput: unknown) {
   const data = readSettingsState();
   const keys = Array.isArray(keysInput) ? keysInput : [keysInput];
-  return Object.fromEntries(keys.filter(k => Object.prototype.hasOwnProperty.call(data, k)).map(k => [k, data[k]]));
+  return Object.fromEntries(keys.filter(k => typeof k === 'string' && k !== LEGACY_REMARKS_KEY
+    && Object.prototype.hasOwnProperty.call(data, k)).map(k => [k, data[k]]));
 }
 
 export function storageSet(items: unknown) {
   if (!items || typeof items !== 'object' || Array.isArray(items)) throw new InputError('Invalid storage items');
   if ('markdownViewerSettings' in items) throw new InputError('Use SAVE_SETTING to change viewer settings');
+  if (LEGACY_REMARKS_KEY in items) throw new InputError('Use document-scoped remarks storage');
   writeState('settings', { ...readSettingsState(), ...(items as Params) });
 }
 
 export function storageRemove(keysInput: unknown) {
   const keys = (Array.isArray(keysInput) ? keysInput : [keysInput]).map(String);
   if (keys.includes('markdownViewerSettings')) throw new InputError('Use SAVE_SETTING to change viewer settings');
+  if (keys.includes(LEGACY_REMARKS_KEY)) throw new InputError('Use document-scoped remarks storage');
   const data = readSettingsState();
   for (const key of keys) delete data[key];
   writeState('settings', data);
@@ -143,17 +159,22 @@ function recordExport(target: string) {
   return { path: target, exportId };
 }
 
-function safeFilename(input: unknown, fallback: string) {
-  if (typeof input !== 'string' || !input.trim()) return fallback;
-  return basename(input.replace(/\\/g, '/')).replace(/[<>:"|?*\x00-\x1f]/g, '_') || fallback;
-}
-
 function fallbackExportDir() {
   const downloads = join(homedir(), 'Downloads');
   if (existsSync(downloads)) {
     try { if (statSync(downloads).isDirectory()) return downloads; } catch {}
   }
   return tmpdir();
+}
+
+function shouldOverwriteExport(type: 'DOWNLOAD_FILE' | 'SAVE_EXPORT' | 'EXPORT_PDF', p: Params): boolean {
+  if (type === 'DOWNLOAD_FILE') return p.overwrite === true;
+  if (typeof p.overwrite === 'boolean') return p.overwrite;
+  const data = readSettingsState();
+  if (data.exportOverwrite === false) return false;
+  const viewerSettings = data.markdownViewerSettings as Record<string, unknown> | undefined;
+  if (viewerSettings?.exportOverwrite === false) return false;
+  return true;
 }
 
 export async function exportFromSource(
@@ -168,18 +189,87 @@ export async function exportFromSource(
   const format = type === 'DOWNLOAD_FILE'
     ? assetExtensions[mime as keyof typeof assetExtensions]
     : checkFormat(type === 'EXPORT_PDF' ? 'pdf' : p.format);
+  const overwrite = shouldOverwriteExport(type, p);
   // The document selects the destination directory. A suggested name can
-  // only supply a basename; the MIME allowlist above selects the extension.
-  const filename = type === 'DOWNLOAD_FILE' ? safeFilename(p.filename, '') : '';
+  // only supply a basename; the MIME/format allowlist above selects the extension.
+  const filename = type !== 'EXPORT_PDF' ? safeFilename(p.filename, '') : '';
   const target = type === 'EXPORT_PDF'
-    ? await exportHeadless(source, dirname(source), 'pdf', themeFor(p.theme))
+    ? await exportHeadless(source, dirname(source), 'pdf', themeFor(p.theme), undefined, overwrite)
     : await saveExport(
       source,
       dirname(source),
       format,
       temp => writeFile(temp, Buffer.from(String(p.data), 'base64')),
       filename || source,
+      overwrite,
     );
+  return recordExport(target);
+}
+
+export interface DiscoveredBook {
+  summaryId: string;
+  summaryUri: string;
+  summaryDirUri: string;
+  summaryContent: string;
+  activeRelPath: string;
+}
+
+export function discoverBookForSource(source: string, ctx: DiscoverOptions): DiscoveredBook | null {
+  let dir: string;
+  let boundary: string;
+  try {
+    dir = realpathSync(dirname(source));
+    const boundaries = [...boundaryRoots(), ...(ctx.artifactDirs ?? [])];
+    boundary = resolveBoundaryRoot(dir, boundaries);
+  } catch {
+    return null;
+  }
+
+  for (let depth = 0; depth < 32; depth++) {
+    if (dir !== boundary && !isWithinRoot(boundary, dir)) break;
+    try {
+      const entries = readdirSync(dir, { withFileTypes: true });
+      const exact = entries.find(e => e.name === 'SUMMARY.md');
+      const ci = exact ?? entries.find(e => e.name.toLowerCase() === 'summary.md');
+      if (ci) {
+        const candidate = realpathSync(join(dir, ci.name));
+        const withinBoundary = candidate === boundary || isWithinRoot(boundary, candidate);
+        const relFromBoundary = relative(boundary, candidate);
+        if (
+          withinBoundary
+          && !hasHiddenPathSegment(relFromBoundary)
+          && statSync(candidate).isFile()
+          && isVisibleDocument(candidate, ctx)
+        ) {
+          const reg = register(candidate);
+          const summaryDir = dirname(candidate);
+          const summaryDirUri = pathToFileURL(summaryDir).href.replace(/\/?$/, '/');
+          const activeRelPath = toPosix(relative(summaryDir, source));
+          const summaryContent = readFileSync(candidate, 'utf8');
+          return {
+            summaryId: reg.id,
+            summaryUri: reg.uri,
+            summaryDirUri,
+            summaryContent,
+            activeRelPath,
+          };
+        }
+      }
+    } catch { /* ignore unreadable dir */ }
+    if (dir === boundary) break;
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
+export async function exportBookPdfFromSummary(summaryFile: string, p: Params) {
+  const html = typeof p.html === 'string' ? p.html : '';
+  const overwrite = shouldOverwriteExport('EXPORT_PDF', p);
+  const rawName = safeFilename(p.filename || p.title, 'book.pdf');
+  const pdfFilename = rawName.toLowerCase().endsWith('.pdf') ? rawName : `${rawName}.pdf`;
+  const target = await exportBookPdf(summaryFile, dirname(summaryFile), html, pdfFilename, overwrite);
   return recordExport(target);
 }
 
@@ -189,13 +279,15 @@ export async function exportFromContent(
 ) {
   const outDir = fallbackExportDir();
   const baseName = safeFilename(p.filename, 'document.md');
+  // Opaque file views save into Downloads; never overwrite existing Downloads files unless explicitly requested.
+  const overwrite = p.overwrite === true;
   if (type === 'EXPORT_PDF') {
     const content = typeof p.content === 'string' ? p.content : '';
     const tempDir = await mkdtemp(join(stateDir, 'content-pdf-'));
     try {
       const tempSource = join(tempDir, baseName);
       await writeFile(tempSource, content, 'utf8');
-      const target = await exportHeadless(tempSource, outDir, 'pdf', themeFor(p.theme), tempDir);
+      const target = await exportHeadless(tempSource, outDir, 'pdf', themeFor(p.theme), tempDir, overwrite);
       return recordExport(target);
     } finally {
       await rm(tempDir, { recursive: true, force: true });
@@ -214,6 +306,7 @@ export async function exportFromContent(
     format,
     temp => writeFile(temp, Buffer.from(String(p.data), 'base64')),
     baseName,
+    overwrite,
   );
   return recordExport(target);
 }
@@ -222,4 +315,376 @@ export async function revealExport(exportId: unknown) {
   const file = exportsById.get(String(exportId));
   if (!file) throw new InputError('Unknown export', 404);
   await reveal(file);
+}
+
+const MAX_REMARKS_PER_DOC = 5000;
+const HEX_SHA256_RE = /^[a-f0-9]{64}$/i;
+
+export interface RemarksContext extends DiscoverOptions {
+  contextId: string;
+}
+
+function remarksFilePath(file: string, ctx: RemarksContext): string {
+  const fileHash = createHash('sha256').update(file).digest('hex');
+  const base = join(stateDir, 'remarks');
+  if (isArtifactPath(file, ctx)) {
+    if (!ctx.contextId || !HEX_SHA256_RE.test(ctx.contextId)) {
+      throw new InputError('Artifact remarks require a bound session context', 403);
+    }
+    return join(base, `ctx-${ctx.contextId}`, `${fileHash}.json`);
+  }
+  return join(base, `doc-${fileHash}.json`);
+}
+
+export function getDocumentRemarks(file: string, ctx: RemarksContext): { annotations: unknown[] } {
+  const target = remarksFilePath(file, ctx);
+  try {
+    const raw = JSON.parse(readFileSync(target, 'utf8')) as unknown;
+    if (Array.isArray(raw)) return { annotations: raw };
+    if (raw && typeof raw === 'object' && Array.isArray((raw as { annotations?: unknown }).annotations)) {
+      return { annotations: (raw as { annotations: unknown[] }).annotations };
+    }
+    return { annotations: [] };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      const legacy = readSettingsState()[LEGACY_REMARKS_KEY] as Params | undefined;
+      const byUri = (legacy?.byUri ?? legacy) as Params | undefined;
+      const saved = byUri?.[`rmk:${pathToFileURL(file).href}`];
+      return { annotations: Array.isArray(saved) ? saved : [] };
+    }
+    throw error;
+  }
+}
+
+export function saveDocumentRemarks(
+  file: string,
+  ctx: RemarksContext,
+  annotationsInput: unknown,
+  append = false,
+): { ok: true; count: number } {
+  if (!Array.isArray(annotationsInput)) {
+    throw new InputError('Expected annotations array');
+  }
+  let annotations = annotationsInput;
+  if (append) {
+    const saved = getDocumentRemarks(file, ctx).annotations;
+    const ids = new Set(saved.map(a => (a as { id?: string } | null)?.id));
+    annotations = [...saved];
+    for (const note of annotationsInput) {
+      if (typeof note?.id !== 'string' || !note.id) throw new InputError('Missing annotation ID');
+      if (!ids.has(note.id)) annotations.push(note);
+      ids.add(note.id);
+    }
+  }
+  if (annotations.length > MAX_REMARKS_PER_DOC) {
+    throw new InputError('Too many annotations');
+  }
+  const target = remarksFilePath(file, ctx);
+  // An empty document entry also records deletion of any legacy annotations.
+  const dir = dirname(target);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const temp = join(dir, `.${randomUUID()}.tmp`);
+  try {
+    writeFileSync(temp, JSON.stringify(annotations), { mode: 0o600, flag: 'wx' });
+    renameSync(temp, target);
+  } finally {
+    rmSync(temp, { force: true });
+  }
+  return { ok: true, count: annotations.length };
+}
+
+export interface ContentSearchMatch {
+  id: string;
+  name: string;
+  uri: string;
+  root: string;
+  rel: string;
+  line: number;
+  snippet: string;
+}
+
+export interface ContentSearchResult {
+  query: string;
+  matches: ContentSearchMatch[];
+  truncated: boolean;
+}
+
+const DEFAULT_SEARCH_LIMIT = 100;
+const MAX_SEARCH_LIMIT = 500;
+const MAX_SEARCH_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_JS_SEARCH_FILES = 1000;
+const SEARCH_SNIPPET_LENGTH = 140;
+const GIT_GREP_TIMEOUT_MS = 10_000;
+const JS_SEARCH_BUDGET_MS = 5_000;
+
+const GIT_GREP_PATHSPECS = [
+  ...new Set([
+    ...ALL_SUPPORTED_EXTENSIONS.map(ext => `:(icase)*${ext}`),
+    ':(icase)*.yaml',
+    ':(icase)*.yml',
+    ':(icase)*.openapi.json',
+  ]),
+];
+
+function buildSnippet(lineText: string, queryLower: string, maxLen = SEARCH_SNIPPET_LENGTH): string {
+  const cleaned = lineText.replace(/\s+/g, ' ').trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  const idx = cleaned.toLowerCase().indexOf(queryLower);
+  if (idx < 0 || idx + queryLower.length <= maxLen - 1) {
+    return cleaned.slice(0, maxLen - 1).trimEnd() + '…';
+  }
+  const half = Math.floor((maxLen - queryLower.length) / 2);
+  let start = Math.max(0, idx - Math.max(20, half));
+  let end = Math.min(cleaned.length, start + maxLen - 2);
+  if (end === cleaned.length) {
+    start = Math.max(0, end - (maxLen - 1));
+  }
+  const prefix = start > 0 ? '…' : '';
+  const suffix = end < cleaned.length ? '…' : '';
+  return prefix + cleaned.slice(start, end).trim() + suffix;
+}
+
+function toPosix(value: string): string {
+  return value.replace(/\\/g, '/');
+}
+
+async function searchGitRoot(
+  root: TreeRootDescriptor,
+  query: string,
+  queryLower: string,
+  ctx: DiscoverOptions,
+  limit: number,
+  matches: ContentSearchMatch[],
+  seenKeys: Set<string>,
+): Promise<{ ok: boolean; truncated: boolean }> {
+  const rootDir = root.path;
+  if (!rootDir || !existsSync(join(rootDir, '.git'))) return { ok: false, truncated: false };
+
+  return new Promise(resolve => {
+    const maxPerFile = limit + 1;
+    const child = spawn(
+      'git',
+      [
+        '-C', rootDir, 'grep', '-nI', '-i', '-F', '--untracked', '-z',
+        `--max-count=${maxPerFile}`, '-e', query, '--', ...GIT_GREP_PATHSPECS,
+      ],
+      { stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+
+    let buffer = '';
+    let truncated = false;
+    let stoppedEarly = false;
+    let settled = false;
+    const validFileCache = new Map<string, string | null>();
+    const registeredCache = new Map<string, ReturnType<typeof register>>();
+
+    const finish = (ok: boolean, isTruncated: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ ok, truncated: isTruncated });
+    };
+
+    const timer = setTimeout(() => {
+      stoppedEarly = true;
+      truncated = true;
+      child.kill();
+    }, GIT_GREP_TIMEOUT_MS);
+    timer.unref();
+
+    const validateRel = (rawRel: string): string | null => {
+      const cached = validFileCache.get(rawRel);
+      if (cached !== undefined) return cached;
+      const isDirect = supported(rawRel);
+      if (!isDirect && !isOpenApiTreeCandidate(rawRel)) {
+        validFileCache.set(rawRel, null);
+        return null;
+      }
+      try {
+        const real = realpathSync(join(rootDir, rawRel));
+        if (!isWithinRoot(rootDir, real) || !isVisibleDocument(real, ctx)) {
+          validFileCache.set(rawRel, null);
+          return null;
+        }
+        if (!isDirect && !isOpenApiDocument(real, 1024)) {
+          validFileCache.set(rawRel, null);
+          return null;
+        }
+        validFileCache.set(rawRel, real);
+        return real;
+      } catch {
+        validFileCache.set(rawRel, null);
+        return null;
+      }
+    };
+
+    const processLine = (record: string) => {
+      if (!record || stoppedEarly) return;
+      const firstNul = record.indexOf('\0');
+      if (firstNul <= 0) return;
+      const secondNul = record.indexOf('\0', firstNul + 1);
+      if (secondNul <= firstNul + 1) return;
+      const rawRel = record.slice(0, firstNul);
+      const lineNum = Number(record.slice(firstNul + 1, secondNul));
+      if (!Number.isSafeInteger(lineNum) || lineNum <= 0) return;
+      const text = record.slice(secondNul + 1);
+      const real = validateRel(rawRel);
+      if (!real) return;
+      const dedupeKey = `${real}\0${lineNum}`;
+      if (seenKeys.has(dedupeKey)) return;
+      if (matches.length >= limit) {
+        truncated = true;
+        stoppedEarly = true;
+        child.kill();
+        return;
+      }
+      seenKeys.add(dedupeKey);
+      let doc = registeredCache.get(real);
+      if (!doc) {
+        doc = register(real);
+        registeredCache.set(real, doc);
+      }
+      matches.push({
+        id: doc.id,
+        name: doc.name,
+        uri: doc.uri,
+        root: root.label,
+        rel: toPosix(rawRel),
+        line: lineNum,
+        snippet: buildSnippet(text, queryLower),
+      });
+    };
+
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      if (stoppedEarly) return;
+      buffer += chunk;
+      let nl = buffer.indexOf('\n');
+      while (nl >= 0 && !stoppedEarly) {
+        const line = buffer.slice(0, nl);
+        buffer = buffer.slice(nl + 1);
+        processLine(line);
+        nl = buffer.indexOf('\n');
+      }
+    });
+
+    child.once('error', () => finish(false, false));
+    child.once('close', code => {
+      if (buffer && !stoppedEarly) processLine(buffer);
+      if (stoppedEarly) return finish(true, truncated);
+      if (code === 0 || code === 1) return finish(true, truncated);
+      return finish(false, false);
+    });
+  });
+}
+
+async function searchRootWithJs(
+  root: TreeRootDescriptor,
+  queryLower: string,
+  ctx: DiscoverOptions,
+  limit: number,
+  matches: ContentSearchMatch[],
+  seenKeys: Set<string>,
+  deadline: number,
+): Promise<boolean> {
+  const index = await indexRootTree(root.id, ctx);
+  let truncated = false;
+  let scannedFiles = 0;
+
+  for (const entry of index.files) {
+    if (scannedFiles >= MAX_JS_SEARCH_FILES || Date.now() > deadline) {
+      truncated = true;
+      break;
+    }
+    if (!isVisibleDocument(entry.file, ctx)) continue;
+    scannedFiles++;
+    let content: string;
+    try {
+      const s = await stat(entry.file);
+      if (!s.isFile() || s.size === 0 || s.size > MAX_SEARCH_FILE_BYTES) continue;
+      content = await readFile(entry.file, 'utf8');
+    } catch {
+      continue;
+    }
+    if (content.includes('\0')) continue;
+    const lines = content.split(/\r?\n/);
+    let doc: ReturnType<typeof register> | undefined;
+    for (let i = 0; i < lines.length; i++) {
+      const text = lines[i];
+      if (!text.toLowerCase().includes(queryLower)) continue;
+      const lineNum = i + 1;
+      const dedupeKey = `${entry.file}\0${lineNum}`;
+      if (seenKeys.has(dedupeKey)) continue;
+      if (matches.length >= limit) {
+        return true;
+      }
+      seenKeys.add(dedupeKey);
+      if (!doc) doc = register(entry.file);
+      matches.push({
+        id: doc.id,
+        name: doc.name,
+        uri: doc.uri,
+        root: root.label,
+        rel: entry.detail ? `${entry.detail}/${entry.rel}`.replace(/^\/+/, '') : entry.rel,
+        line: lineNum,
+        snippet: buildSnippet(text, queryLower),
+      });
+    }
+  }
+  return truncated;
+}
+
+export async function searchContent(
+  ctx: DiscoverOptions,
+  opts: { query?: unknown; root?: unknown; limit?: unknown } = {},
+): Promise<ContentSearchResult> {
+  const rawQuery = typeof opts.query === 'string' ? opts.query : '';
+  const query = rawQuery.replace(/\r?\n/g, ' ').trim();
+  if (!query) return { query: '', matches: [], truncated: false };
+
+  const limit = typeof opts.limit === 'number' && Number.isFinite(opts.limit)
+    ? Math.max(1, Math.min(MAX_SEARCH_LIMIT, Math.floor(opts.limit)))
+    : DEFAULT_SEARCH_LIMIT;
+
+  const { roots } = await listTreeRoots(ctx);
+  let targetRoots = roots;
+  if (typeof opts.root === 'string' && opts.root.trim()) {
+    const requested = opts.root.trim();
+    let matched: TreeRootDescriptor | undefined;
+    if (requested === VIRTUAL_ARTIFACTS_ROOT || requested === VIRTUAL_RECENT_ROOT) {
+      matched = roots.find(r => r.id === requested);
+    } else {
+      const canonical = absolute(requested);
+      matched = roots.find(r => r.id === canonical);
+    }
+    if (!matched) throw new InputError('Root directory is not registered', 403);
+    targetRoots = [matched];
+  }
+
+  const queryLower = query.toLowerCase();
+  const matches: ContentSearchMatch[] = [];
+  const seenKeys = new Set<string>();
+  const deadline = Date.now() + JS_SEARCH_BUDGET_MS;
+  let truncated = false;
+
+  for (const root of targetRoots) {
+    if (matches.length >= limit && truncated) break;
+    if (root.path && existsSync(join(root.path, '.git'))) {
+      const gitResult = await searchGitRoot(root, query, queryLower, ctx, limit, matches, seenKeys);
+      if (gitResult.ok) {
+        if (gitResult.truncated) {
+          truncated = true;
+          break;
+        }
+        continue;
+      }
+    }
+    const jsTruncated = await searchRootWithJs(root, queryLower, ctx, limit, matches, seenKeys, deadline);
+    if (jsTruncated) {
+      truncated = true;
+      break;
+    }
+  }
+
+  return { query, matches, truncated };
 }

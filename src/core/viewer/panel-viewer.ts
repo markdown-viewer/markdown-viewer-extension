@@ -18,7 +18,7 @@
  */
 
 import { wrapFileContent } from '../../utils/file-wrapper';
-import { isOpenapiFile, isYamlFilePath } from '../../utils/openapi';
+import { isOpenapiFile, isOpenapiJsonFilePath, isYamlFilePath } from '../../utils/openapi';
 import { mountOpenapiNotice } from './openapi-view';
 import { createMountedViewer, setCurrentFileKey } from './viewer-host';
 import type { TranslateFn } from './viewer-host';
@@ -222,7 +222,7 @@ export function createPanelViewer(options: PanelViewerOptions): PanelViewerContr
     // code block), and the OpenAPI capability says why it did not become a
     // reference. Panels only: in the browser a plain YAML file is a code
     // document whose source *is* the preview, so there is nothing to explain.
-    if (isYamlFilePath(newFilename)) {
+    if (isYamlFilePath(newFilename) || isOpenapiJsonFilePath(newFilename)) {
       mountOpenapiNotice(container, translate('plugin_openapi_not_spec'));
     }
   }

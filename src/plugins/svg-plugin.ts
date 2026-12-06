@@ -42,6 +42,14 @@ export class SvgPlugin extends BasePlugin {
       const isSvg = url.toLowerCase().endsWith('.svg') || 
                     url.toLowerCase().includes('image/svg+xml');
       if (isSvg) {
+        // Antigravity runs offline under strict CSP; keep remote http(s)://*.svg badges
+        // as plain <img> elements instead of cold-booting the diagram worker to fail.
+        if (
+          isNetworkUrl(url)
+          && (globalThis.platform as { platform?: string } | undefined)?.platform === 'antigravity'
+        ) {
+          return null;
+        }
         return url; // Return URL for later fetching
       }
     }

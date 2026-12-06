@@ -1,5 +1,5 @@
 import { getCurrentDocumentUrl } from '../core/document-utils';
-import { escapeHtml } from '../core/markdown-processor';
+import { escapeHtml } from '../core/markdown-utils';
 import type { TranslateFunction } from '../types/core';
 import {
   truncate, formatLineRef, getBlockRange, rangesOverlap, isMediaBlock,
@@ -42,13 +42,29 @@ const REMARK_ICONS = {
   close: `<svg ${ICON_ATTR}><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>`,
 };
 
+export interface RemarkStorageAdapter {
+  get: (keys: string[]) => Promise<Record<string, unknown>>;
+  set: (items: Record<string, unknown>) => Promise<void>;
+}
+
+export interface RemarkFooterAction {
+  id: string;
+  label: string;
+  title?: string;
+  iconSvg?: string;
+  primary?: boolean;
+  onClick: (annotations: RemarkAnnotation[], formattedPrompt: string) => void | Promise<void>;
+}
+
 export interface RemarkModeController {
   isActive(): boolean;
   enter(): void;
   exit(): void;
   getAnnotations(): RemarkAnnotation[];
+  flushPendingEdits(): void;
   removeAnnotation(id: string): void;
   updateAnnotationNote(id: string, note: string): void;
+  formatPrompt(): string;
   exportToClipboard(): Promise<{ ok: boolean; reason?: string }>;
   downloadAnnotations(): { ok: boolean; reason?: string };
   importAnnotations(): Promise<{ ok: boolean; added?: number; skipped?: number; reason?: string }>;
@@ -71,6 +87,14 @@ export interface RemarkModeOptions {
   onAnnotationCountChange?(count: number): void;
   /** Storage key for persistence (typically the page URL) */
   getStorageKey?(): string;
+  /** Optional platform storage adapter (replaces chrome.storage.local when provided) */
+  storageAdapter?: RemarkStorageAdapter;
+  /** Optional display/URI label for formatted prompts */
+  documentLabel?: () => string;
+  /** Optional host-provided footer action buttons rendered in the Remark sidebar */
+  customFooterActions?: RemarkFooterAction[];
+  /** Optional offset added when formatting line numbers for display/export (default 0; set 1 for 1-based line numbers) */
+  lineNumberOffset?: number;
 }
 
 // ─── i18n helper ─────────────────────────────────────────────────────────────
@@ -90,8 +114,22 @@ function defaultTranslate(key: string, substitutions?: string | string[]): strin
 // ─── Controller ──────────────────────────────────────────────────────────────
 
 export function createRemarkMode(options: RemarkModeOptions): RemarkModeController {
-  const { getContainer, getRawMarkdown, onModeChange, onAnnotationCountChange, getStorageKey } = options;
+  const {
+    getContainer,
+    getRawMarkdown,
+    onModeChange,
+    onAnnotationCountChange,
+    getStorageKey,
+    storageAdapter,
+    documentLabel,
+    customFooterActions,
+  } = options;
+  const lineNumberOffset = options.lineNumberOffset ?? 0;
   const translate = options.translate || defaultTranslate;
+
+  function getStyleNonce(): string {
+    return (document.querySelector('script[nonce], style[nonce]') as HTMLElement | null)?.nonce || '';
+  }
 
   function t(key: string, fallback: string): string {
     const translated = translate(key);
@@ -122,7 +160,12 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
 
   async function loadConfig(): Promise<void> {
     try {
-      if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      if (storageAdapter) {
+        const data = await storageAdapter.get([CONFIG_STORAGE_KEY]);
+        if (data[CONFIG_STORAGE_KEY] && typeof data[CONFIG_STORAGE_KEY] === 'object') {
+          Object.assign(config, data[CONFIG_STORAGE_KEY]);
+        }
+      } else if (typeof chrome !== 'undefined' && chrome.storage?.local) {
         const data = await chrome.storage.local.get(CONFIG_STORAGE_KEY);
         if (data[CONFIG_STORAGE_KEY]) {
           Object.assign(config, data[CONFIG_STORAGE_KEY]);
@@ -139,7 +182,9 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
 
   function saveConfig(): void {
     try {
-      if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      if (storageAdapter) {
+        void storageAdapter.set({ [CONFIG_STORAGE_KEY]: { ...config } });
+      } else if (typeof chrome !== 'undefined' && chrome.storage?.local) {
         void chrome.storage.local.set({ [CONFIG_STORAGE_KEY]: { ...config } });
       } else {
         localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(config));
@@ -153,7 +198,7 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
   }
 
   // Listen for config changes from popup settings page
-  if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
+  if (!storageAdapter && typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area === 'local' && changes[CONFIG_STORAGE_KEY]?.newValue) {
         Object.assign(config, changes[CONFIG_STORAGE_KEY].newValue);
@@ -175,6 +220,8 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
     if (!dynStyle) {
       dynStyle = document.createElement('style');
       dynStyle.id = 'remark-dynamic-styles';
+      const nonce = getStyleNonce();
+      if (nonce) dynStyle.nonce = nonce;
       document.head.appendChild(dynStyle);
     }
     dynStyle.textContent = generateHighlightCSS(config.highlightStyle as HighlightStyle);
@@ -184,12 +231,63 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
   let annotations: RemarkAnnotation[] = [];
   let softDeletedIds: Set<string> = new Set(); // IDs in 5s undo window — excluded from export
   let abortController: AbortController | null = null;
+  let boundContainer: HTMLElement | null = null;
   let sidebarEl: HTMLElement | null = null;
   let tooltipEl: HTMLElement | null = null;
   let pendingFocusId: string | null = null; // for focus chain across re-renders
   let sidebarHideCleanupTimer: ReturnType<typeof setTimeout> | null = null;
   let sidebarHideCleanupToken = 0;
+  let loadedStorageKey: string | null = null;
+  let loadGeneration = 0;
+  let inFlightLoadKey: string | null = null;
+  let inFlightLoadPromise: Promise<void> | null = null;
+  let configLoaded = false;
+  let pendingNoteSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingNoteSaveKey: string | null = null;
+  const activeObservers = new Set<MutationObserver>();
   const autoDeleteTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  const handlePageHide = (): void => {
+    flushPendingNoteSave();
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pagehide', handlePageHide);
+  }
+
+  function disconnectObservers(): void {
+    for (const obs of activeObservers) {
+      obs.disconnect();
+    }
+    activeObservers.clear();
+  }
+
+  function clearAutoDeleteTimers(): void {
+    for (const timer of autoDeleteTimers.values()) {
+      clearTimeout(timer);
+    }
+    autoDeleteTimers.clear();
+  }
+
+  function flushPendingNoteSave(explicitKey?: string): void {
+    if (!pendingNoteSaveTimer) return;
+    clearTimeout(pendingNoteSaveTimer);
+    pendingNoteSaveTimer = null;
+    const keyToSave = explicitKey ?? pendingNoteSaveKey ?? loadedStorageKey ?? storageKey();
+    pendingNoteSaveKey = null;
+    void saveAnnotations(keyToSave);
+  }
+
+  function ensureContainerListeners(): void {
+    if (!active || !abortController) return;
+    const container = getContainer();
+    if (!container || container === boundContainer) return;
+    if (boundContainer) {
+      boundContainer.classList.remove('remark-mode-active');
+    }
+    boundContainer = container;
+    container.classList.add('remark-mode-active');
+    container.addEventListener('mouseup', handleSelection, { signal: abortController.signal });
+  }
 
   function cancelPendingSidebarCleanup(): void {
     sidebarHideCleanupToken += 1;
@@ -222,11 +320,7 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
     abortController = new AbortController();
     const signal = abortController.signal;
 
-    const container = getContainer();
-    if (container) {
-      container.classList.add('remark-mode-active');
-      container.addEventListener('mouseup', handleSelection, { signal });
-    }
+    ensureContainerListeners();
 
     // Clamp table selection to single cell — prevents cross-cell selection visually
     document.addEventListener('selectionchange', clampTableSelection, { signal });
@@ -236,7 +330,8 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
     injectStyles();
 
     // Load config before rendering so sidebar reflects persisted values
-    void loadConfig().then(() => {
+    const ready = (storageAdapter && configLoaded) ? Promise.resolve() : loadConfig().then(() => { configLoaded = true; });
+    void ready.then(() => {
       if (!active) return; // exited during async load
       renderHighlights();
       showSidebar();
@@ -253,6 +348,8 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
   function exit(): void {
     if (!active) return;
     active = false;
+    flushPendingNoteSave();
+    disconnectObservers();
     abortController?.abort();
     abortController = null;
 
@@ -264,14 +361,15 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
     onModeChange?.(false); // toolbar state changes immediately
 
     // Choreographed exit: fade marks, then clear
-    const container = getContainer();
+    const container = boundContainer || getContainer();
+    boundContainer = null;
     if (container) {
       container.classList.remove('remark-mode-active');
       container.classList.add('remark-exiting');
       // Marks fade via CSS transition (120ms)
       setTimeout(() => {
         container.classList.remove('remark-exiting');
-        clearMarks();
+        if (!active) clearMarks();
       }, 160);
     }
     hideSidebar();
@@ -294,12 +392,15 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
     }
   }
 
-  async function saveAnnotations(): Promise<void> {
+  async function saveAnnotations(targetKey?: string): Promise<void> {
     try {
-      const key = storageKey();
+      const key = targetKey ?? loadedStorageKey ?? storageKey();
+      if (loadedStorageKey === null && !targetKey) loadedStorageKey = key;
       // Exclude soft-deleted annotations (in undo window) from persistence
       const toSave = annotations.filter(a => !softDeletedIds.has(a.id));
-      if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      if (storageAdapter) {
+        await storageAdapter.set({ [key]: toSave });
+      } else if (typeof chrome !== 'undefined' && chrome.storage?.local) {
         await chrome.storage.local.set({ [key]: toSave });
       } else {
         localStorage.setItem(key, JSON.stringify(toSave));
@@ -310,38 +411,135 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
   }
 
   async function loadAnnotations(): Promise<void> {
-    try {
-      const key = storageKey();
-      if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-        const result = await chrome.storage.local.get(key);
-        if (result[key] && Array.isArray(result[key])) {
-          annotations = result[key];
+    const key = storageKey();
+
+    // If a load for this exact document key is already in flight, await it first
+    // so callers (like onDocumentChanged) never resolve before annotations arrive.
+    if (inFlightLoadPromise && inFlightLoadKey === key) {
+      await inFlightLoadPromise;
+      if (active) {
+        ensureContainerListeners();
+        renderHighlights();
+        renderSidebarContent();
+      }
+      return;
+    }
+
+    const isSameDocument = loadedStorageKey !== null && loadedStorageKey === key;
+
+    if (loadedStorageKey !== null && loadedStorageKey !== key) {
+      // Switched to a different document: flush any pending note edit to the previous key,
+      // then clear in-memory state so the previous document's annotations never leak.
+      flushPendingNoteSave(loadedStorageKey);
+      if (undoTimer) { clearTimeout(undoTimer); undoTimer = null; }
+      undoQueue = [];
+      softDeletedIds.clear();
+      hideUndoToast();
+      clearAutoDeleteTimers();
+      clearMarks();
+      annotations = [];
+    }
+
+    if (isSameDocument && active) {
+      // Same document re-rendered (e.g. live file update) while Remark Mode is open:
+      // preserve in-progress edits, rebind container if needed, and restore highlights.
+      ensureContainerListeners();
+      renderHighlights();
+      const noteFocused = !!(sidebarEl && document.activeElement?.classList?.contains('remark-sidebar-note-editor')
+        && sidebarEl.contains(document.activeElement));
+      if (!noteFocused) {
+        renderSidebarContent();
+      } else {
+        if (sidebarEl) {
+          for (const ann of annotations) {
+            const pill = sidebarEl.querySelector<HTMLElement>(
+              `.remark-sidebar-item[data-ann-id="${ann.id}"] .remark-lineref-pill`,
+            );
+            if (pill) {
+              const orphaned = Boolean((ann as RemarkAnnotation & { _orphaned?: boolean })._orphaned);
+              const lineRef = formatLineRef(ann.startLine + lineNumberOffset, ann.endLine + lineNumberOffset);
+              pill.textContent = `${orphaned ? '⚠️ ' : ''}${lineRef}`;
+            }
+          }
+        }
+        updateSidebarCount();
+        updateExportBtnState();
+      }
+      const container = getContainer();
+      const hasOrphaned = annotations.some(a => (a as RemarkAnnotation & { _orphaned?: boolean })._orphaned);
+      if (!container?.querySelector('[data-line]') || hasOrphaned) {
+        scheduleHighlightsAfterRender();
+      }
+      return;
+    }
+
+    const gen = ++loadGeneration;
+    inFlightLoadKey = key;
+
+    const task = (async () => {
+      let loaded: RemarkAnnotation[] = [];
+
+      try {
+        if (storageAdapter) {
+          const result = await storageAdapter.get([key]);
+          if (result[key] && Array.isArray(result[key])) {
+            loaded = result[key] as RemarkAnnotation[];
+          }
+        } else if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+          const result = await chrome.storage.local.get(key);
+          if (result[key] && Array.isArray(result[key])) {
+            loaded = result[key];
+          }
+        } else {
+          const stored = localStorage.getItem(key);
+          if (stored) {
+            const parsed = JSON.parse(stored);
+            if (Array.isArray(parsed)) loaded = parsed;
+          }
+        }
+      } catch {
+        // Start with empty annotations
+      }
+
+      if (gen !== loadGeneration) return;
+
+      loadedStorageKey = key;
+      annotations = loaded;
+      // Clean up empty annotations that may have been persisted before auto-delete
+      const before = annotations.length;
+      annotations = annotations.filter(a => a.note && a.note.trim());
+      if (annotations.length !== before) {
+        await saveAnnotations(key);
+        if (gen !== loadGeneration) return;
+      }
+      if (active) {
+        ensureContainerListeners();
+        renderHighlights();
+        renderSidebarContent();
+        const container = getContainer();
+        const hasOrphaned = annotations.some(a => (a as RemarkAnnotation & { _orphaned?: boolean })._orphaned);
+        if (!container?.querySelector('[data-line]') || hasOrphaned) {
+          scheduleHighlightsAfterRender();
         }
       } else {
-        const stored = localStorage.getItem(key);
-        if (stored) {
-          const parsed = JSON.parse(stored);
-          if (Array.isArray(parsed)) annotations = parsed;
+        notifyCount();
+        // If URL contains ?remarker=true, always auto-enter after DOM is ready
+        if (typeof window !== 'undefined' && window.location.search.includes('remarker=true')) {
+          enter();
+        } else if (annotations.length > 0) {
+          // Not auto-entering, but schedule highlights so badge renders after DOM is ready
+          scheduleHighlightsAfterRender();
         }
       }
-    } catch {
-      // Start with empty annotations
-    }
-    // Clean up empty annotations that may have been persisted before auto-delete
-    const before = annotations.length;
-    annotations = annotations.filter(a => a.note && a.note.trim());
-    if (annotations.length !== before) await saveAnnotations();
-    if (active) {
-      renderHighlights();
-      renderSidebarContent();
-    } else {
-      notifyCount();
-      // If URL contains ?remarker=true, always auto-enter after DOM is ready
-      if (typeof window !== 'undefined' && window.location.search.includes('remarker=true')) {
-        enter();
-      } else if (annotations.length > 0) {
-        // Not auto-entering, but schedule highlights so badge renders after DOM is ready
-        scheduleHighlightsAfterRender();
+    })();
+
+    inFlightLoadPromise = task;
+    try {
+      await task;
+    } finally {
+      if (inFlightLoadPromise === task) {
+        inFlightLoadPromise = null;
+        inFlightLoadKey = null;
       }
     }
   }
@@ -354,7 +552,7 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
     function watchContainer(container: Element): void {
       // Immediate render if blocks already exist.
       if (container.querySelector('[data-line]')) {
-        if (active) { renderHighlights(); renderSidebarContent(); } else { notifyCount(); }
+        if (active) { ensureContainerListeners(); renderHighlights(); renderSidebarContent(); } else { notifyCount(); }
       }
 
       let debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -376,16 +574,17 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
 
         if (debounceTimer) clearTimeout(debounceTimer);
         debounceTimer = setTimeout(() => {
-          if (active) { renderHighlights(); renderSidebarContent(); } else { notifyCount(); }
+          if (active) { ensureContainerListeners(); renderHighlights(); renderSidebarContent(); } else { notifyCount(); }
         }, DEBOUNCE_MS);
 
         // Reset the stability timer so we disconnect only after a quiet period.
         if (stableTimer) clearTimeout(stableTimer);
-        stableTimer = setTimeout(() => obs.disconnect(), STABLE_MS);
+        stableTimer = setTimeout(() => { obs.disconnect(); activeObservers.delete(obs); }, STABLE_MS);
       });
 
+      activeObservers.add(obs);
       obs.observe(container, { childList: true, subtree: true });
-      setTimeout(() => obs.disconnect(), MAX_MS);
+      setTimeout(() => { obs.disconnect(); activeObservers.delete(obs); }, MAX_MS);
     }
 
     const container = getContainer();
@@ -400,9 +599,11 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
       const c = getContainer();
       if (c) {
         bodyObs.disconnect();
+        activeObservers.delete(bodyObs);
         watchContainer(c);
       }
     });
+    activeObservers.add(bodyObs);
     bodyObs.observe(document.body, { childList: true, subtree: true });
   }
 
@@ -802,33 +1003,103 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
 
   /**
    * Restore marks for all annotations by searching their selectedText in the DOM.
+   * When lines have shifted, uniquely relocate annotations whose selectedText
+   * matches exactly once across all rendered [data-line] blocks.
    */
   function restoreMarks(): void {
     const container = getContainer();
     if (!container) return;
 
+    const blocks = Array.from(container.querySelectorAll<HTMLElement>('[data-line]'));
     const visibleAnnotations = annotations.filter(a => !softDeletedIds.has(a.id));
+    let relocatedAny = false;
+
     for (const ann of visibleAnnotations) {
-      // Find the block this annotation belongs to
-      const blocks = container.querySelectorAll<HTMLElement>('[data-line]');
+      delete (ann as RemarkAnnotation & { _orphaned?: boolean })._orphaned;
       let marked = false;
+
+      // Pass 1: Fast path — look in block(s) overlapping the recorded [startLine, endLine]
       for (const block of blocks) {
         const { start: blockLine, end: blockEnd } = getBlockRange(block);
         if (!rangesOverlap(blockLine, blockEnd, ann.startLine, ann.endLine)) continue;
 
         const range = findTextRange(block, ann.selectedText);
         if (range) {
+          const narrowed = narrowLineInBlock(
+            range.startContainer,
+            range.startOffset,
+            range.endContainer,
+            range.endOffset,
+            block,
+          );
+          if (narrowed && (ann.startLine !== narrowed.startLine || ann.endLine !== narrowed.endLine)) {
+            ann.startLine = narrowed.startLine;
+            ann.endLine = narrowed.endLine;
+            relocatedAny = true;
+          }
           applyMark(range, ann.id, ann.color);
           marked = true;
           break;
         }
       }
-      // If text not found (document changed), annotation is "orphaned"
+
+      // Pass 2: Fallback relocation — scan all non-media [data-line] blocks for a unique exact match
+      if (!marked && ann.selectedText) {
+        let totalMatches = 0;
+        let uniqueBlock: HTMLElement | null = null;
+        let uniqueRange: Range | null = null;
+
+        for (const block of blocks) {
+          if (isMediaBlock(block)) continue;
+          const text = block.textContent || '';
+          const firstIdx = text.indexOf(ann.selectedText);
+          if (firstIdx === -1) continue;
+          totalMatches += 1;
+          if (text.indexOf(ann.selectedText, firstIdx + 1) !== -1) {
+            totalMatches += 1; // multiple occurrences inside the same block -> ambiguous
+          }
+          if (totalMatches > 1) break;
+          const candidateRange = findTextRange(block, ann.selectedText);
+          if (candidateRange) {
+            uniqueBlock = block;
+            uniqueRange = candidateRange;
+          }
+        }
+
+        if (totalMatches === 1 && uniqueBlock && uniqueRange) {
+          const { start: blockStart, end: blockEnd } = getBlockRange(uniqueBlock);
+          const narrowed = narrowLineInBlock(
+            uniqueRange.startContainer,
+            uniqueRange.startOffset,
+            uniqueRange.endContainer,
+            uniqueRange.endOffset,
+            uniqueBlock,
+          );
+          const nextStart = narrowed?.startLine ?? blockStart;
+          const nextEnd = narrowed?.endLine ?? blockEnd;
+          const nextBlockId = uniqueBlock.getAttribute('data-block-id') || undefined;
+          const changed = ann.startLine !== nextStart
+            || ann.endLine !== nextEnd
+            || (nextBlockId !== undefined && ann.blockId !== nextBlockId);
+          ann.startLine = nextStart;
+          ann.endLine = nextEnd;
+          if (nextBlockId) ann.blockId = nextBlockId;
+          applyMark(uniqueRange, ann.id, ann.color);
+          marked = true;
+          if (changed) relocatedAny = true;
+        }
+      }
+
+      // If text not found or ambiguous (document changed), annotation is "orphaned"
       // It still appears in sidebar with ⚠️ but no inline mark
       if (!marked) {
         // Tag for sidebar display
         (ann as RemarkAnnotation & { _orphaned?: boolean })._orphaned = true;
       }
+    }
+
+    if (relocatedAny) {
+      void saveAnnotations();
     }
   }
 
@@ -922,12 +1193,17 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
   }
 
   function updateExportBtnState(): void {
-    const exportBtn = sidebarEl?.querySelector<HTMLButtonElement>('.remark-sidebar-export');
-    if (!exportBtn) return;
     const hasVisible = annotations.some(a => !softDeletedIds.has(a.id));
-    exportBtn.disabled = !hasVisible;
-    exportBtn.style.opacity = hasVisible ? '' : '0.5';
-    exportBtn.style.cursor = hasVisible ? '' : 'not-allowed';
+    const exportBtn = sidebarEl?.querySelector<HTMLButtonElement>('.remark-sidebar-export');
+    if (exportBtn) {
+      exportBtn.disabled = !hasVisible;
+      exportBtn.style.opacity = hasVisible ? '' : '0.5';
+      exportBtn.style.cursor = hasVisible ? '' : 'not-allowed';
+    }
+    sidebarEl?.querySelectorAll<HTMLButtonElement>('.remark-footer-btn').forEach(btn => {
+      const isBusy = btn.classList.contains('remark-footer-btn-busy');
+      btn.disabled = isBusy || !hasVisible;
+    });
   }
 
   // ─── Undo Toast System ─────────────────────────────────────────────────────
@@ -946,7 +1222,9 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
       toast.className = 'remark-undo-toast';
       toast.setAttribute('role', 'status');
       toast.setAttribute('aria-live', 'polite');
-      sidebarEl.appendChild(toast);
+      const footer = sidebarEl.querySelector('.remark-sidebar-footer');
+      if (footer) sidebarEl.insertBefore(toast, footer);
+      else sidebarEl.appendChild(toast);
     }
     const count = undoQueue.length;
     const label = count > 1
@@ -1026,6 +1304,7 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
     const sidebarItem = sidebarEl?.querySelector<HTMLElement>(`.remark-sidebar-item[data-ann-id="${id}"]`);
     if (sidebarItem) sidebarItem.remove();
     updateSidebarCount();
+    updateExportBtnState();
     notifyCount();
     void saveAnnotations();
   }
@@ -1158,6 +1437,54 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
       });
     }
 
+    // Optional host-provided footer action buttons (e.g., Antigravity Agent closed loop)
+    if (customFooterActions && customFooterActions.length > 0) {
+      const footer = document.createElement('div');
+      footer.className = 'remark-sidebar-footer';
+      for (const action of customFooterActions) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = action.primary
+          ? 'remark-footer-btn remark-footer-btn-primary'
+          : 'remark-footer-btn';
+        btn.dataset.remarkAction = action.id;
+        const tooltip = action.title || action.label;
+        btn.title = tooltip;
+        btn.setAttribute('aria-label', tooltip);
+        if (action.iconSvg) {
+          const iconSpan = document.createElement('span');
+          iconSpan.className = 'remark-footer-btn-icon';
+          iconSpan.setAttribute('aria-hidden', 'true');
+          iconSpan.innerHTML = action.iconSvg;
+          btn.appendChild(iconSpan);
+        }
+        const labelSpan = document.createElement('span');
+        labelSpan.className = 'remark-footer-btn-label';
+        labelSpan.textContent = action.label;
+        btn.appendChild(labelSpan);
+
+        btn.addEventListener('click', async () => {
+          if (btn.disabled) return;
+          flushPendingNoteSave();
+          const visible = annotations.filter(a => !softDeletedIds.has(a.id));
+          if (visible.length === 0) return;
+          const prompt = formatExport();
+          btn.disabled = true;
+          btn.classList.add('remark-footer-btn-busy');
+          try {
+            await action.onClick(visible.map(a => ({ ...a })), prompt);
+          } catch {
+            // Host action handles its own error reporting
+          } finally {
+            btn.classList.remove('remark-footer-btn-busy');
+            updateExportBtnState();
+          }
+        });
+        footer.appendChild(btn);
+      }
+      el.appendChild(footer);
+    }
+
     renderSidebarContent();
   }
 
@@ -1203,12 +1530,13 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
 
     if (visibleAnnotations.length === 0) {
       list.innerHTML = `<div class="remark-sidebar-empty">${t('remark_empty_hint', 'Select text to add remarks')}</div>`;
+      updateExportBtnState();
       return;
     }
 
     const sorted = [...visibleAnnotations].sort((a, b) => a.startLine - b.startLine);
     list.innerHTML = sorted.map((ann, idx) => {
-      const lineRef = formatLineRef(ann.startLine, ann.endLine);
+      const lineRef = formatLineRef(ann.startLine + lineNumberOffset, ann.endLine + lineNumberOffset);
       const quote = escapeHtml(truncate(ann.selectedText, 50));
       const noteEscaped = escapeHtml(ann.note || '');
       const orphaned = (ann as RemarkAnnotation & { _orphaned?: boolean })._orphaned;
@@ -1243,7 +1571,8 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
         const mark = container.querySelector<HTMLElement>(`mark[data-ann-id="${id}"]`);
         if (mark) {
           const rect = mark.getBoundingClientRect();
-          const inViewport = rect.top >= 0 && rect.bottom <= window.innerHeight;
+          const topBound = document.body.classList.contains('mv-panel') ? 40 : 0;
+          const inViewport = rect.top >= topBound && rect.bottom <= window.innerHeight;
           if (!inViewport) {
             mark.scrollIntoView({ behavior: 'auto', block: 'center' });
           }
@@ -1358,19 +1687,22 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
       // Auto-resize on content
       requestAnimationFrame(autoResize);
 
-      let saveTimer: ReturnType<typeof setTimeout> | null = null;
       ta.addEventListener('input', () => {
         autoResize();
-        // Debounced save (300ms)
-        if (saveTimer) clearTimeout(saveTimer);
-        saveTimer = setTimeout(() => {
-          if (!id) return;
-          const ann = annotations.find(a => a.id === id);
-          if (ann) {
-            ann.note = ta.value.trim();
-            void saveAnnotations();
-          }
-        }, 300);
+        if (!id) return;
+        const ann = annotations.find(a => a.id === id);
+        if (!ann) return;
+        // Update in-memory note immediately so blur/export/send never sees stale empty text
+        ann.note = ta.value.trim();
+        // Debounced persistence (250ms)
+        if (pendingNoteSaveTimer) clearTimeout(pendingNoteSaveTimer);
+        pendingNoteSaveKey = loadedStorageKey ?? storageKey();
+        pendingNoteSaveTimer = setTimeout(() => {
+          pendingNoteSaveTimer = null;
+          const keyToSave = pendingNoteSaveKey ?? undefined;
+          pendingNoteSaveKey = null;
+          void saveAnnotations(keyToSave);
+        }, 250);
       });
 
       // Enter blurs (loses focus); Ctrl/Cmd+Enter inserts newline
@@ -1384,8 +1716,16 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
       });
       ta.addEventListener('keyup', (e) => { e.stopPropagation(); });
 
-      // Auto-delete empty: double-fade sidebar note only, then remove (3s total)
+      // Auto-delete empty: double-fade sidebar note only, then remove
       ta.addEventListener('blur', () => {
+        if (id) {
+          const current = annotations.find(a => a.id === id);
+          if (current) {
+            const trimmed = ta.value.trim();
+            if (current.note !== trimmed) current.note = trimmed;
+          }
+        }
+        flushPendingNoteSave();
         if (!id || !config.autoDeleteEmpty) return;
         const ann = annotations.find(a => a.id === id);
         if (!ann || ann.note.trim()) return; // Has note → keep
@@ -1449,26 +1789,39 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
   // ─── Export ────────────────────────────────────────────────────────────────
 
   function formatExport(): string {
-    if (annotations.length === 0) return '';
+    flushPendingNoteSave();
+    const visible = annotations.filter(a => !softDeletedIds.has(a.id));
+    if (visible.length === 0) return '';
 
-    const activeUrl = getCurrentDocumentUrl();
-    const viewerFilePath = document.documentElement.dataset.viewerFilePath;
-    let filePath = viewerFilePath
-      || document.title
-      || decodeURIComponent(window.location.pathname);
+    let filePath = documentLabel?.()?.trim() || '';
+    if (!filePath) {
+      const activeUrl = getCurrentDocumentUrl();
+      const viewerFilePath = document.documentElement.dataset.viewerFilePath;
+      filePath = viewerFilePath
+        || document.title
+        || decodeURIComponent(window.location.pathname);
 
-    try {
-      const url = new URL(activeUrl);
-      if (url.protocol === 'file:') {
-        filePath = viewerFilePath || decodeURIComponent(url.pathname);
-      } else {
-        filePath = document.title || decodeURIComponent(url.pathname);
+      try {
+        const url = new URL(activeUrl);
+        if (url.protocol === 'file:') {
+          filePath = viewerFilePath || decodeURIComponent(url.pathname);
+        } else {
+          filePath = document.title || decodeURIComponent(url.pathname);
+        }
+      } catch {
+        // Keep the best-effort fallback above.
       }
-    } catch {
-      // Keep the best-effort fallback above.
     }
 
-    return formatExportText(annotations.filter(a => !softDeletedIds.has(a.id)), filePath, {
+    const exported = lineNumberOffset === 0
+      ? visible
+      : visible.map(a => ({
+          ...a,
+          startLine: a.startLine + lineNumberOffset,
+          endLine: a.endLine + lineNumberOffset,
+        }));
+
+    return formatExportText(exported, filePath, {
       intro: tf('remark_export_intro', 'I reviewed **{0}** and have the following feedback:', filePath),
       noteLabel: t('remark_export_note', 'Note'),
       colorLabels: {
@@ -1508,8 +1861,9 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
 
   /** Best-effort source identifier + base filename for the current document. */
   function currentDocumentInfo(): { source: string; baseName: string } {
-    const activeUrl = getCurrentDocumentUrl();
-    const viewerFilePath = document.documentElement.dataset.viewerFilePath;
+    const customLabel = documentLabel?.()?.trim() || '';
+    const activeUrl = customLabel || getCurrentDocumentUrl();
+    const viewerFilePath = customLabel ? '' : document.documentElement.dataset.viewerFilePath;
     let source = activeUrl;
     let baseName = document.title || 'document';
     try {
@@ -1519,7 +1873,8 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
       const last = path.split(/[\\/]/).pop() || baseName;
       baseName = last.replace(/\.[^.]+$/, '') || baseName;
     } catch {
-      baseName = (viewerFilePath || document.title || 'document').split(/[\\/]/).pop() || baseName;
+      const rawName = (customLabel || viewerFilePath || document.title || 'document').split(/[\\/]/).pop() || baseName;
+      baseName = rawName.replace(/\.[^.]+$/, '') || baseName;
     }
     // Strip characters that are unsafe in filenames
     baseName = baseName.replace(/[^\w.\-\u4e00-\u9fff]+/g, '_').replace(/^_+|_+$/g, '') || 'document';
@@ -1602,6 +1957,12 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
   }
 
   function dispose(): void {
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pagehide', handlePageHide);
+    }
+    flushPendingNoteSave();
+    clearAutoDeleteTimers();
+    disconnectObservers();
     exit();
     annotations = [];
   }
@@ -1622,6 +1983,8 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
 
     const style = document.createElement('style');
     style.id = 'remark-mode-styles';
+    const nonce = getStyleNonce();
+    if (nonce) style.nonce = nonce;
     style.textContent = `
       .remark-mode-active {
         cursor: text;
@@ -1635,6 +1998,7 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
       /* ── Inline <mark> highlights ─────────────────────────────── */
       mark.remark-ann {
         background-color: rgba(250, 204, 21, 0.25) !important;
+        color: inherit;
         border-radius: 2px;
         cursor: pointer;
         padding: 1px 0;
@@ -1972,6 +2336,164 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
         }
       }
 
+      /* ── Host-provided sidebar footer actions ────────────────── */
+      .remark-sidebar-footer {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 10px 12px;
+        border-top: 1px solid var(--color-border, #e2e8f0);
+        background: var(--color-bg-surface, #fff);
+        flex-shrink: 0;
+      }
+      .remark-footer-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        width: 100%;
+        box-sizing: border-box;
+        padding: 7px 10px;
+        border-radius: 6px;
+        border: 1px solid var(--color-border, #e2e8f0);
+        background: transparent;
+        color: var(--color-text-primary, #1a1a1a);
+        font-family: inherit;
+        font-size: 12.5px;
+        font-weight: 500;
+        line-height: 1.3;
+        cursor: pointer;
+        transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+      }
+      .remark-footer-btn:hover:not(:disabled) {
+        background: color-mix(in srgb, currentColor 8%, transparent);
+      }
+      .remark-footer-btn:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+      .remark-footer-btn-icon {
+        display: inline-flex;
+        align-items: center;
+        flex-shrink: 0;
+      }
+      .remark-footer-btn-icon svg {
+        display: block;
+        width: 14px;
+        height: 14px;
+      }
+      .remark-footer-btn-primary {
+        background: var(--color-theme-accent, var(--color-primary, #2563eb));
+        border-color: transparent;
+        color: var(--color-text-on-primary, #ffffff);
+      }
+      .remark-footer-btn-primary:hover:not(:disabled) {
+        background: var(--color-theme-accent, var(--color-primary, #2563eb));
+        filter: brightness(1.08);
+      }
+
+      /* ── Antigravity / Panel host integration (body.mv-panel) ── */
+      body.mv-panel #remark-sidebar {
+        top: var(--docu-header-height, 37px);
+        right: 0;
+        left: auto;
+        width: 280px;
+        max-width: 86vw;
+        height: calc(100vh - var(--docu-header-height, 37px));
+        background: var(--color-bg-surface, Canvas);
+        color: var(--color-text-primary, CanvasText);
+        border-left: 1px solid var(--color-border, GrayText);
+        box-shadow: -4px 0 18px rgba(0, 0, 0, 0.16);
+        z-index: 1005;
+        font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif);
+        overflow: hidden;
+      }
+      body.mv-panel #remark-sidebar.remark-sidebar-closed {
+        transform: translateX(100%);
+        visibility: hidden;
+        pointer-events: none;
+      }
+      body.mv-panel #remark-sidebar .remark-sidebar-header {
+        padding: 10px 12px;
+        border-bottom: 1px solid var(--color-border);
+      }
+      body.mv-panel #remark-sidebar .remark-sidebar-title,
+      body.mv-panel #remark-sidebar .remark-sidebar-note-editor,
+      body.mv-panel #remark-sidebar .remark-footer-btn {
+        color: var(--color-text-primary);
+      }
+      body.mv-panel #remark-sidebar .remark-footer-btn-primary {
+        color: var(--color-text-on-primary, #ffffff);
+      }
+      body.mv-panel #remark-sidebar .remark-sidebar-count,
+      body.mv-panel #remark-sidebar .remark-sidebar-empty,
+      body.mv-panel #remark-sidebar .remark-sidebar-quote,
+      body.mv-panel #remark-sidebar .remark-ann-seq,
+      body.mv-panel #remark-sidebar .remark-sidebar-delete,
+      body.mv-panel #remark-sidebar .remark-sidebar-actions button {
+        color: color-mix(in srgb, var(--color-text-primary) 68%, transparent);
+      }
+      body.mv-panel #remark-sidebar .remark-sidebar-actions button:hover:not(:disabled),
+      body.mv-panel #remark-sidebar .remark-sidebar-item:hover,
+      body.mv-panel #remark-sidebar .remark-color-opt:hover {
+        background: color-mix(in srgb, var(--color-text-primary) 8%, transparent);
+      }
+      body.mv-panel #remark-sidebar .remark-color-opt.active {
+        background: color-mix(in srgb, var(--color-text-primary) 15%, transparent);
+      }
+      body.mv-panel #remark-sidebar .remark-sidebar-item {
+        border-color: var(--color-border);
+        background: transparent;
+      }
+      body.mv-panel #remark-sidebar .remark-lineref-pill {
+        background: color-mix(in srgb, var(--color-text-primary) 10%, transparent);
+        color: color-mix(in srgb, var(--color-text-primary) 82%, transparent);
+      }
+      body.mv-panel #remark-sidebar .remark-sidebar-note-editor {
+        background: color-mix(in srgb, var(--color-text-primary) 5%, transparent);
+        border-color: var(--color-border);
+      }
+      body.mv-panel #remark-sidebar .remark-sidebar-note-editor:focus {
+        background: var(--color-bg-surface);
+        border-color: var(--color-theme-accent, var(--color-primary, #2563eb));
+        box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-theme-accent, var(--color-primary, #2563eb)) 22%, transparent);
+      }
+      body.mv-panel #remark-sidebar .remark-sidebar-note-editor::placeholder {
+        color: color-mix(in srgb, var(--color-text-primary) 48%, transparent);
+      }
+      body.mv-panel #remark-sidebar .remark-undo-toast {
+        background: color-mix(in srgb, var(--color-text-primary) 7%, var(--color-bg-surface));
+        color: var(--color-text-primary);
+        border-top-color: var(--color-border);
+      }
+      body.mv-panel #remark-sidebar .remark-undo-toast .remark-undo-btn {
+        background: var(--color-bg-surface);
+        border-color: var(--color-border);
+      }
+      body.mv-panel #remark-sidebar .remark-sidebar-footer {
+        background: var(--color-bg-surface);
+        border-top-color: var(--color-border);
+      }
+      body.mv-panel .remark-tooltip {
+        background: var(--color-bg-surface);
+        color: var(--color-text-primary);
+        border-color: var(--color-border);
+      }
+      @media (min-width: 760px) {
+        body.mv-panel.remark-panel-open #workspace-shell {
+          padding-right: 280px;
+          box-sizing: border-box;
+        }
+        body.mv-panel #remark-sidebar {
+          box-shadow: none;
+        }
+      }
+      @media (max-width: 759px) {
+        body.mv-panel #remark-sidebar {
+          width: min(300px, 86vw);
+        }
+      }
+
     `;
     document.head.appendChild(style);
   }
@@ -2009,17 +2531,21 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
     setTooltip('.remark-sidebar-download', t('remark_download_tooltip', 'Download remarks as a file'));
     setTooltip('.remark-sidebar-import', t('remark_import_tooltip', 'Import & merge remarks from a file'));
     setTooltip('.remark-sidebar-clear', t('remark_clear_all', 'Clear all remarks'));
-    setTooltip('.remark-sidebar-delete', t('remark_delete', 'Delete'));
+    const deleteLabel = t('remark_delete', 'Delete');
+    sidebarEl.querySelectorAll<HTMLElement>('.remark-sidebar-delete').forEach(btn => {
+      btn.setAttribute('title', deleteLabel);
+      btn.setAttribute('aria-label', deleteLabel);
+    });
 
     const empty = sidebarEl.querySelector('.remark-sidebar-empty');
     if (empty) {
       empty.textContent = t('remark_empty_hint', 'Select text to add remarks');
     }
 
-    const noteEditor = sidebarEl.querySelector<HTMLTextAreaElement>('.remark-sidebar-note-editor');
-    if (noteEditor) {
-      noteEditor.placeholder = t('remark_add_note', 'Add a note…');
-    }
+    const notePlaceholder = t('remark_add_note', 'Add a note…');
+    sidebarEl.querySelectorAll<HTMLTextAreaElement>('.remark-sidebar-note-editor').forEach(noteEditor => {
+      noteEditor.placeholder = notePlaceholder;
+    });
   }
 
   return {
@@ -2027,8 +2553,10 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
     enter,
     exit,
     getAnnotations,
+    flushPendingEdits: flushPendingNoteSave,
     removeAnnotation,
     updateAnnotationNote,
+    formatPrompt: formatExport,
     exportToClipboard,
     downloadAnnotations,
     importAnnotations,

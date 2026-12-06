@@ -40,13 +40,37 @@ export interface DocumentBreadcrumb {
   uri: string;
 }
 
+export type DrawerSearchMode = 'files' | 'content';
+
+export interface ContentSearchMatch {
+  id: string;
+  name: string;
+  uri: string;
+  root: string;
+  rel: string;
+  line: number;
+  snippet: string;
+}
+
+export interface ContentSearchResult {
+  query: string;
+  matches: ContentSearchMatch[];
+  truncated: boolean;
+}
+
 export interface FileTreeOptions {
   container: HTMLElement;
   filterInput: HTMLInputElement;
+  modeButtons?: {
+    files: HTMLButtonElement;
+    content: HTMLButtonElement;
+  };
   translate: (key: string) => string;
   canConverse: boolean;
   initialExpanded?: Record<string, string[]>;
   onSelect: (file: TreeFileItem) => void;
+  onSelectContentMatch?: (match: ContentSearchMatch) => void;
+  onSearchContent?: (query: string) => Promise<ContentSearchResult>;
   onOpenDirectPath?: (path: string) => void;
   onAddFolder: () => void;
   onRefreshRoot: (rootId: string) => void;
@@ -76,11 +100,12 @@ interface CompactFolder {
 
 interface VisibleRow {
   rowKey: string;
-  kind: 'root' | 'folder' | 'file' | 'more' | 'direct';
+  kind: 'root' | 'folder' | 'file' | 'more' | 'direct' | 'content-match';
   rootId: string;
   folderKey?: string;
   parentRowKey?: string;
   file?: TreeFileItem;
+  contentMatch?: ContentSearchMatch;
   expanded?: boolean;
   el: HTMLElement;
 }
@@ -203,6 +228,13 @@ export class FileTree {
   private modifiedUris = new Set<string>();
   private expandPersistTimer: number | null = null;
   private contextMenuEl: HTMLElement | null = null;
+  private searchMode: DrawerSearchMode = 'files';
+  private contentSearchTimer: number | null = null;
+  private contentSearchSeq = 0;
+  private contentSearchLoading = false;
+  private contentSearchError = '';
+  private contentSearchQuery = '';
+  private contentSearchResult: ContentSearchResult | null = null;
 
   constructor(private readonly opts: FileTreeOptions) {
     if (opts.initialExpanded) {
@@ -214,9 +246,24 @@ export class FileTree {
       }
     }
 
+    if (opts.modeButtons) {
+      opts.modeButtons.files.addEventListener('click', () => {
+        this.setSearchMode('files');
+        opts.filterInput.focus();
+      });
+      opts.modeButtons.content.addEventListener('click', () => {
+        this.setSearchMode('content');
+        opts.filterInput.focus();
+      });
+    }
+
     opts.filterInput.addEventListener('input', () => {
       this.focusedRowKey = '';
-      this.render();
+      if (this.searchMode === 'content') {
+        this.scheduleContentSearch();
+      } else {
+        this.render();
+      }
     });
     opts.filterInput.addEventListener('keydown', event => this.onFilterKeydown(event));
 
@@ -534,10 +581,103 @@ export class FileTree {
     this.render();
   }
 
+  getSearchMode(): DrawerSearchMode {
+    return this.searchMode;
+  }
+
+  setSearchMode(mode: DrawerSearchMode) {
+    if (this.searchMode === mode) return;
+    this.searchMode = mode;
+    if (this.contentSearchTimer !== null) {
+      clearTimeout(this.contentSearchTimer);
+      this.contentSearchTimer = null;
+    }
+    this.focusedRowKey = '';
+    if (this.opts.modeButtons) {
+      const isFiles = mode === 'files';
+      this.opts.modeButtons.files.classList.toggle('is-active', isFiles);
+      this.opts.modeButtons.files.setAttribute('aria-selected', isFiles ? 'true' : 'false');
+      this.opts.modeButtons.content.classList.toggle('is-active', !isFiles);
+      this.opts.modeButtons.content.setAttribute('aria-selected', !isFiles ? 'true' : 'false');
+    }
+    this.opts.filterInput.placeholder = mode === 'content' ? 'Search in documents…' : 'Filter files… (/)';
+    if (mode === 'content') {
+      const query = this.opts.filterInput.value.trim();
+      if (query) {
+        void this.runContentSearch(query);
+      } else {
+        this.contentSearchLoading = false;
+        this.contentSearchError = '';
+        this.contentSearchQuery = '';
+        this.contentSearchResult = null;
+        this.render();
+      }
+    } else {
+      this.render();
+    }
+  }
+
+  private scheduleContentSearch() {
+    if (this.contentSearchTimer !== null) {
+      clearTimeout(this.contentSearchTimer);
+      this.contentSearchTimer = null;
+    }
+    const query = this.opts.filterInput.value.trim();
+    if (!query) {
+      this.contentSearchSeq++;
+      this.contentSearchLoading = false;
+      this.contentSearchError = '';
+      this.contentSearchQuery = '';
+      this.contentSearchResult = null;
+      this.render();
+      return;
+    }
+    this.contentSearchLoading = true;
+    this.contentSearchError = '';
+    this.render();
+    this.contentSearchTimer = window.setTimeout(() => {
+      this.contentSearchTimer = null;
+      void this.runContentSearch(query);
+    }, 200);
+  }
+
+  private async runContentSearch(query: string) {
+    if (!this.opts.onSearchContent) return;
+    const seq = ++this.contentSearchSeq;
+    this.contentSearchLoading = true;
+    this.contentSearchError = '';
+    this.contentSearchQuery = query;
+    this.render();
+    try {
+      const result = await this.opts.onSearchContent(query);
+      if (seq !== this.contentSearchSeq || this.searchMode !== 'content') return;
+      this.contentSearchLoading = false;
+      this.contentSearchResult = result;
+      this.render();
+    } catch (error) {
+      if (seq !== this.contentSearchSeq || this.searchMode !== 'content') return;
+      this.contentSearchLoading = false;
+      this.contentSearchError = error instanceof Error ? error.message : String(error);
+      this.contentSearchResult = null;
+      this.render();
+    }
+  }
+
   render() {
     const query = this.opts.filterInput.value.trim();
     const fragment = document.createDocumentFragment();
     const rows: VisibleRow[] = [];
+
+    if (this.searchMode === 'content') {
+      this.renderContentSearch(query, fragment, rows);
+      this.visibleRows = rows;
+      this.opts.container.replaceChildren(fragment);
+      if (rows.length > 0 && !rows.some(r => r.rowKey === this.focusedRowKey)) {
+        this.focusedRowKey = rows[0].rowKey;
+      }
+      this.syncFocusClass();
+      return;
+    }
 
     if (query) {
       this.renderFiltered(query, fragment, rows);
@@ -582,6 +722,147 @@ export class FileTree {
       this.focusedRowKey = firstFile.rowKey;
     }
     this.syncFocusClass();
+  }
+
+  private appendHighlightedSnippet(target: HTMLElement, snippet: string, query: string) {
+    if (!query) {
+      target.textContent = snippet;
+      return;
+    }
+    const lowerSnippet = snippet.toLowerCase();
+    const lowerQuery = query.toLowerCase();
+    let offset = 0;
+    let idx = lowerSnippet.indexOf(lowerQuery, offset);
+    if (idx < 0) {
+      target.textContent = snippet;
+      return;
+    }
+    while (idx >= 0) {
+      if (idx > offset) {
+        target.appendChild(document.createTextNode(snippet.slice(offset, idx)));
+      }
+      const mark = document.createElement('mark');
+      mark.className = 'content-match-hl';
+      mark.textContent = snippet.slice(idx, idx + query.length);
+      target.appendChild(mark);
+      offset = idx + query.length;
+      idx = lowerSnippet.indexOf(lowerQuery, offset);
+    }
+    if (offset < snippet.length) {
+      target.appendChild(document.createTextNode(snippet.slice(offset)));
+    }
+  }
+
+  private renderContentSearch(query: string, fragment: DocumentFragment, rows: VisibleRow[]) {
+    if (!query) {
+      const empty = document.createElement('div');
+      empty.className = 'doc-empty';
+      empty.textContent = 'Type to search across document text…';
+      fragment.appendChild(empty);
+      return;
+    }
+    if (this.contentSearchLoading) {
+      const loading = document.createElement('div');
+      loading.className = 'doc-empty';
+      loading.textContent = 'Searching…';
+      fragment.appendChild(loading);
+      return;
+    }
+    if (this.contentSearchError) {
+      const err = document.createElement('div');
+      err.className = 'doc-empty';
+      err.textContent = this.contentSearchError;
+      fragment.appendChild(err);
+      return;
+    }
+    const result = this.contentSearchResult;
+    if (!result || result.matches.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'doc-empty';
+      empty.textContent = this.opts.translate('workspace_search_no_results') || 'No matches found';
+      fragment.appendChild(empty);
+      return;
+    }
+
+    const grouped = new Map<string, ContentSearchMatch[]>();
+    for (const match of result.matches) {
+      const list = grouped.get(match.uri) || [];
+      list.push(match);
+      grouped.set(match.uri, list);
+    }
+
+    const activeQuery = this.contentSearchQuery || query;
+    for (const [uri, matches] of grouped.entries()) {
+      const first = matches[0];
+      const header = document.createElement('div');
+      header.className = 'content-group-header';
+      header.title = first.rel || first.name;
+
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'content-group-name';
+      nameSpan.textContent = first.name;
+
+      const relDir = first.rel.includes('/') ? first.rel.slice(0, first.rel.lastIndexOf('/')) : '';
+      if (relDir) {
+        const pathSpan = document.createElement('span');
+        pathSpan.className = 'content-group-path';
+        pathSpan.textContent = relDir;
+        header.append(nameSpan, pathSpan);
+      } else {
+        header.append(nameSpan);
+      }
+
+      const countSpan = document.createElement('span');
+      countSpan.className = 'tree-count';
+      countSpan.textContent = String(matches.length);
+      header.appendChild(countSpan);
+      fragment.appendChild(header);
+
+      for (let i = 0; i < matches.length; i++) {
+        const match = matches[i];
+        const rowKey = `content:${uri}:${match.line}:${i}`;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'doc-option content-match-row';
+        btn.setAttribute('role', 'option');
+        btn.dataset.docId = match.id;
+        btn.dataset.docName = match.name;
+        btn.dataset.docUri = match.uri;
+        btn.dataset.line = String(match.line);
+        btn.title = `${match.rel || match.name}:${match.line}`;
+
+        const lineBadge = document.createElement('span');
+        lineBadge.className = 'content-match-line';
+        lineBadge.textContent = `L${match.line}`;
+
+        const snippetEl = document.createElement('span');
+        snippetEl.className = 'content-match-snippet';
+        this.appendHighlightedSnippet(snippetEl, match.snippet, activeQuery);
+
+        btn.append(lineBadge, snippetEl);
+        btn.onclick = () => {
+          this.focusedRowKey = rowKey;
+          this.syncFocusClass();
+          this.opts.onSelectContentMatch?.(match);
+        };
+
+        rows.push({
+          rowKey,
+          kind: 'content-match',
+          rootId: match.root,
+          contentMatch: match,
+          el: btn,
+        });
+        fragment.appendChild(btn);
+      }
+    }
+
+    if (result.truncated) {
+      const note = document.createElement('div');
+      note.className = 'content-truncated-note';
+      note.textContent = `Showing first ${result.matches.length} matches…`;
+      fragment.appendChild(note);
+    }
   }
 
   private renderFiltered(query: string, fragment: DocumentFragment, rows: VisibleRow[]) {
@@ -917,9 +1198,11 @@ export class FileTree {
 
   private activateFocused() {
     const row = this.visibleRows.find(r => r.rowKey === this.focusedRowKey)
-      || this.visibleRows.find(r => r.kind === 'file');
+      || this.visibleRows.find(r => r.kind === 'content-match' || r.kind === 'file');
     if (!row) return;
-    if (row.kind === 'file' && row.file) {
+    if (row.kind === 'content-match' && row.contentMatch) {
+      this.opts.onSelectContentMatch?.(row.contentMatch);
+    } else if (row.kind === 'file' && row.file) {
       this.opts.onSelect(row.file);
     } else if (row.kind === 'folder' && row.folderKey) {
       this.toggleKey(row.rootId, row.folderKey);
@@ -928,6 +1211,21 @@ export class FileTree {
     } else {
       row.el.click();
     }
+  }
+
+  private clearFilterInput() {
+    if (this.contentSearchTimer !== null) {
+      clearTimeout(this.contentSearchTimer);
+      this.contentSearchTimer = null;
+    }
+    this.contentSearchSeq++;
+    this.contentSearchLoading = false;
+    this.contentSearchError = '';
+    this.contentSearchQuery = '';
+    this.contentSearchResult = null;
+    this.opts.filterInput.value = '';
+    this.focusedRowKey = '';
+    this.render();
   }
 
   private onFilterKeydown(event: KeyboardEvent) {
@@ -943,9 +1241,7 @@ export class FileTree {
     } else if (event.key === 'Escape') {
       event.preventDefault();
       if (this.opts.filterInput.value) {
-        this.opts.filterInput.value = '';
-        this.focusedRowKey = '';
-        this.render();
+        this.clearFilterInput();
       } else {
         this.opts.filterInput.blur();
       }
@@ -990,8 +1286,7 @@ export class FileTree {
     } else if (event.key === 'Escape') {
       if (this.opts.filterInput.value) {
         event.preventDefault();
-        this.opts.filterInput.value = '';
-        this.render();
+        this.clearFilterInput();
       }
     }
   }

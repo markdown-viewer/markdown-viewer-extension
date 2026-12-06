@@ -24,6 +24,11 @@ body.mv-panel {
   --vscode-input-border:var(--color-border);
   --vscode-editorWidget-border:var(--color-border);
 }
+html[data-theme="dark"] body.mv-panel {
+  --color-bg-surface:var(--color-background-primary,#1e1e1e);
+  --color-text-primary:var(--color-text-primary-host,#e6edf3);
+  --color-border:var(--color-border-primary,#3c3c3c);
+}
 #context {
   position:relative; display:flex; align-items:center; gap:4px; min-height:36px; padding:0 8px; flex:none;
   background:var(--color-bg-surface); color:var(--color-text-primary);
@@ -33,6 +38,9 @@ body.mv-panel {
   font:inherit; color:inherit; background:transparent;
   border:1px solid var(--color-border); border-radius:5px;
 }
+#doc-location {
+  display:flex; align-items:center; flex:1; min-width:0; overflow:hidden;
+}
 #doc-switcher-btn {
   display:flex; align-items:center; gap:6px; flex:1; min-width:0; max-width:100%;
   padding:4px 8px; text-align:left; cursor:pointer;
@@ -40,26 +48,84 @@ body.mv-panel {
 .doc-trigger-name { font-weight:500; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .doc-trigger-detail { opacity:.68; font-size:11.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .doc-trigger-chevron { margin-left:auto; opacity:.7; flex:none; }
+#doc-location.has-crumbs #doc-switcher-btn { display:none; }
+#doc-location.has-crumbs #breadcrumbs { display:flex; }
+#doc-location:not(.has-crumbs) #breadcrumbs { display:none; }
+#doc-location:not(.has-crumbs) #doc-switcher-btn { display:flex; }
 #file-title {
   flex:1; min-width:0; font-weight:500; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
-  opacity:.85; font-size:12.5px;
+  opacity:.88; font-size:12.5px; padding:0 4px;
 }
 .icon-btn {
   display:inline-flex; align-items:center; justify-content:center; width:28px; height:28px; padding:0;
-  cursor:pointer; flex:none;
+  cursor:pointer; flex:none; position:relative;
 }
-.icon-btn[aria-pressed="true"] { background:color-mix(in srgb, currentColor 14%, transparent); }
-.icon-btn:disabled { opacity:.4; cursor:default; }
-.icon-btn:hover:not(:disabled),#doc-switcher-btn:hover,.zoom-btn:hover:not(:disabled) {
+.icon-btn[aria-pressed="true"],.icon-btn.is-active-toggle {
+  background:color-mix(in srgb, var(--color-theme-accent, currentColor) 16%, transparent);
+  border-color:color-mix(in srgb, var(--color-theme-accent, currentColor) 45%, var(--color-border));
+}
+.icon-btn:disabled { opacity:.38; cursor:default; }
+.icon-btn:hover:not(:disabled),#doc-switcher-btn:hover,.zoom-btn:hover:not(:disabled),.crumb-file-trigger:hover {
   background:color-mix(in srgb, currentColor 8%, transparent);
 }
 .icon-btn svg { width:15px; height:15px; stroke:currentColor; fill:none; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; }
+@keyframes docu-spin { to { transform:rotate(360deg); } }
+.icon-btn.is-exporting { opacity:1 !important; cursor:progress; }
+.icon-btn.is-exporting.is-indeterminate svg { animation:docu-spin .9s linear infinite; }
+.nav-history-group { display:inline-flex; align-items:center; gap:2px; flex:none; }
+.nav-history-btn { width:24px; }
+.remark-badge {
+  position:absolute; top:-4px; right:-4px; min-width:15px; height:15px; padding:0 3px;
+  border-radius:999px; font-size:10px; font-weight:600; line-height:15px; text-align:center;
+  background:var(--color-theme-accent, #2563eb); color:#fff; pointer-events:none; box-sizing:border-box;
+}
 .zoom-group { display:inline-flex; align-items:center; gap:2px; flex:none; }
 .zoom-btn {
   display:inline-flex; align-items:center; justify-content:center; height:28px; min-width:24px; padding:0 5px;
   cursor:pointer; flex:none; font-size:11.5px;
 }
 #zoom-reset { min-width:40px; font-variant-numeric:tabular-nums; }
+#more-popover {
+  position:fixed; top:40px; right:8px; width:244px; max-width:calc(100vw - 16px); z-index:1020;
+  display:flex; flex-direction:column; gap:3px; padding:6px; box-sizing:border-box;
+  background:var(--color-bg-surface); color:var(--color-text-primary);
+  border:1px solid var(--color-border); border-radius:8px;
+  box-shadow:0 8px 24px rgba(0,0,0,.24); font:12.5px var(--font-sans, system-ui, sans-serif);
+}
+.more-section {
+  display:flex; align-items:center; justify-content:space-between; gap:8px; padding:4px 6px;
+}
+.more-label { font-size:12px; opacity:.8; white-space:nowrap; }
+.more-segmented {
+  display:inline-flex; align-items:center; border:1px solid var(--color-border); border-radius:5px; overflow:hidden;
+}
+.more-seg-btn {
+  border:0; background:transparent; color:inherit; font:inherit; font-size:11.5px;
+  padding:3px 7px; cursor:pointer; line-height:1.3;
+}
+.more-seg-btn + .more-seg-btn { border-left:1px solid var(--color-border); }
+.more-seg-btn:hover { background:color-mix(in srgb, currentColor 9%, transparent); }
+.more-seg-btn[aria-pressed="true"],.more-seg-btn.is-active {
+  background:color-mix(in srgb, var(--color-theme-accent, currentColor) 16%, transparent); font-weight:600;
+}
+.more-zoom-val { min-width:42px; text-align:center; font-variant-numeric:tabular-nums; }
+.more-divider { height:1px; background:var(--color-border); margin:3px 0; opacity:.65; }
+.more-item {
+  display:flex; align-items:center; justify-content:space-between; gap:8px; width:100%;
+  border:0; border-radius:5px; padding:6px 8px; background:transparent; color:inherit;
+  font:inherit; text-align:left; cursor:pointer;
+}
+.more-item:hover:not(:disabled) { background:color-mix(in srgb, currentColor 10%, transparent); }
+.more-item:disabled { opacity:.4; cursor:default; }
+.more-pill {
+  font-size:10.5px; font-weight:600; padding:1px 6px; border-radius:999px;
+  border:1px solid var(--color-border); opacity:.85;
+}
+.more-item[aria-checked="true"] .more-pill,.more-item[aria-pressed="true"] .more-pill {
+  background:color-mix(in srgb, var(--color-theme-accent, #2563eb) 18%, transparent);
+  border-color:color-mix(in srgb, var(--color-theme-accent, #2563eb) 50%, var(--color-border));
+}
+.more-narrow-only { display:none; }
 #workspace-shell { display:flex; flex:1; min-height:0; position:relative; }
 #doc-drawer {
   width:250px; min-width:180px; max-width:480px; flex:none; display:flex; flex-direction:column; gap:6px; padding:8px;
@@ -73,7 +139,22 @@ body.mv-panel {
 #drawer-resizer:hover,#drawer-resizer.is-dragging { background:color-mix(in srgb, currentColor 22%, transparent); }
 #drawer-header { display:flex; align-items:center; gap:6px; }
 #drawer-filter { flex:1; min-width:0; padding:5px 8px; }
-#drawer-list { flex:1; min-height:0; overflow:auto; display:flex; flex-direction:column; gap:1px; outline:none; }
+.drawer-mode-tabs {
+  display:flex; gap:2px; padding:2px;
+  border:1px solid var(--color-border); border-radius:6px;
+  background:color-mix(in srgb, currentColor 4%, transparent);
+}
+.drawer-mode-tab {
+  flex:1; min-width:0;
+  border:0; border-radius:4px; padding:3px 6px; background:transparent; color:inherit;
+  font:500 11.5px var(--font-sans, system-ui, sans-serif); cursor:pointer; opacity:.75;
+}
+.drawer-mode-tab:hover { opacity:1; }
+.drawer-mode-tab.is-active {
+  background:var(--color-bg-surface); opacity:1;
+  box-shadow:0 1px 2px rgba(0,0,0,.12);
+}
+#drawer-list,#drawer-book { flex:1; min-height:0; overflow:auto; display:flex; flex-direction:column; gap:1px; outline:none; }
 .tree-root {
   display:flex; align-items:center; gap:2px; margin-top:4px; border-radius:5px;
 }
@@ -85,7 +166,7 @@ body.mv-panel {
   text-transform:uppercase; letter-spacing:.03em; opacity:.82;
 }
 .tree-root-label { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.tree-count { margin-left:auto; font-weight:500; font-size:10.5px; opacity:.65; padding-left:4px; }
+.tree-count { margin-left:auto; font-weight:500; font-size:10.5px; opacity:.65; padding-left:4px; flex:none; }
 .tree-root-actions { display:inline-flex; align-items:center; opacity:0; transition:opacity .12s; padding-right:2px; }
 .tree-root:hover .tree-root-actions,.tree-root:focus-within .tree-root-actions { opacity:1; }
 .tree-root-action {
@@ -116,6 +197,27 @@ body.mv-panel {
   color:inherit; cursor:pointer; font:inherit; font-size:12.5px; text-align:center;
 }
 .tree-empty-cta:hover { background:color-mix(in srgb, currentColor 10%, transparent); }
+.content-group-header {
+  display:flex; align-items:baseline; gap:6px; padding:6px 6px 2px; margin-top:4px;
+  font-size:11.5px; border-top:1px solid color-mix(in srgb, var(--color-border) 50%, transparent);
+}
+.content-group-header:first-child { margin-top:0; border-top:0; }
+.content-group-name { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:none; max-width:65%; }
+.content-group-path { font-size:10.5px; opacity:.62; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
+.content-match-row {
+  padding:4px 6px; font-size:12px; align-items:flex-start !important; justify-content:flex-start !important; gap:6px !important;
+}
+.content-match-line {
+  flex:none; font:500 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; opacity:.72;
+  padding:1px 4px; border-radius:3px; background:color-mix(in srgb, currentColor 8%, transparent);
+}
+.content-match-snippet {
+  flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; opacity:.9;
+}
+.content-match-hl {
+  background:color-mix(in srgb, #f59e0b 36%, transparent); color:inherit; border-radius:2px; padding:0 1px;
+}
+.content-truncated-note { padding:6px 8px; font-size:11px; opacity:.68; text-align:center; }
 .tree-context-menu {
   position:fixed; z-index:1200; min-width:168px; padding:4px; border-radius:7px;
   background:var(--color-bg-surface); color:var(--color-text-primary);
@@ -129,28 +231,100 @@ body.mv-panel {
 .tree-context-item:hover { background:color-mix(in srgb, currentColor 11%, transparent); }
 #breadcrumbs {
   display:flex; align-items:center; gap:2px; min-width:0; overflow:hidden; flex:1;
-  font-size:12px; opacity:.85;
+  font-size:12px; opacity:.9;
 }
-#breadcrumbs[hidden] { display:none; }
 .crumb-btn {
   border:0 !important; background:transparent; color:inherit; padding:2px 4px; border-radius:4px; cursor:pointer;
-  font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:150px;
+  font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:130px; opacity:.78;
 }
-.crumb-btn:hover { background:color-mix(in srgb, currentColor 10%, transparent); }
+.crumb-btn:hover { opacity:1; background:color-mix(in srgb, currentColor 10%, transparent); }
 .crumb-sep { opacity:.45; flex:none; user-select:none; }
-.crumb-file { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; padding:0 4px; }
+.crumb-file-trigger {
+  display:inline-flex; align-items:center; gap:4px; min-width:0; max-width:260px;
+  border:1px solid transparent !important; border-radius:5px; padding:3px 6px; cursor:pointer;
+  background:transparent; color:inherit; font-weight:600; font-size:12.5px;
+}
+.crumb-file-trigger:hover { border-color:var(--color-border) !important; }
+.crumb-file-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.crumb-file-caret { opacity:.65; font-size:11px; flex:none; }
 #upgrade-workbench {
   padding:4px 8px; cursor:pointer; flex:none; font-size:12px; white-space:nowrap;
 }
 #upgrade-picker {
   display:flex; flex-direction:column; gap:4px; padding:6px 8px; flex:none;
-  background:var(--color-bg-surface); border-bottom:1px solid var(--color-border);
+  background:var(--color-bg-surface); color:var(--color-text-primary);
+  border-bottom:1px solid var(--color-border);
   font:12.5px var(--font-sans, system-ui, sans-serif);
 }
 #upgrade-picker[hidden] { display:none; }
+#agent-toast {
+  display:flex; align-items:center; gap:8px; padding:6px 10px; flex:none;
+  background:var(--color-background-secondary, color-mix(in srgb, CanvasText 6%, Canvas));
+  color:var(--color-text-primary);
+  border-bottom:1px solid var(--color-border);
+  border-left:3px solid var(--color-theme-accent, #3b82f6);
+  font:12.5px var(--font-sans, system-ui, sans-serif);
+}
+.agent-toast-text { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.agent-toast-action {
+  font:500 12px var(--font-sans, system-ui, sans-serif); color:inherit; cursor:pointer;
+  padding:3px 9px; border-radius:5px; border:1px solid var(--color-theme-accent, #3b82f6);
+  background:color-mix(in srgb, var(--color-theme-accent, #3b82f6) 16%, transparent); flex:none;
+}
+.agent-toast-action:hover { background:color-mix(in srgb, var(--color-theme-accent, #3b82f6) 26%, transparent); }
+.agent-toast-dismiss {
+  border:0; background:transparent; color:inherit; cursor:pointer; font-size:14px; opacity:.7; padding:2px 5px; flex:none;
+}
+.agent-toast-dismiss:hover { opacity:1; }
+#opaque-confirm-bar {
+  display:flex; align-items:center; flex-wrap:wrap; gap:5px 8px; padding:6px 10px; flex:none;
+  background:var(--color-background-secondary, color-mix(in srgb, CanvasText 6%, Canvas));
+  color:var(--color-text-primary);
+  border-bottom:1px solid var(--color-border);
+  border-left:3px solid var(--color-theme-accent, #3b82f6);
+  font:12.5px var(--font-sans, system-ui, sans-serif);
+}
+#opaque-confirm-bar.is-emphasized {
+  border-left-color:#f59e0b;
+  background:color-mix(in srgb, #f59e0b 12%, var(--color-bg-surface));
+}
+.opaque-confirm-text { flex:1 1 140px; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.opaque-confirm-actions { display:inline-flex; align-items:center; flex-wrap:wrap; gap:4px 6px; flex:none; max-width:100%; margin-left:auto; }
+.opaque-confirm-primary {
+  font:500 12px var(--font-sans, system-ui, sans-serif); color:inherit; cursor:pointer;
+  padding:3px 9px; border-radius:5px; border:1px solid var(--color-theme-accent, #3b82f6);
+  background:color-mix(in srgb, var(--color-theme-accent, #3b82f6) 18%, transparent); flex:none;
+}
+.opaque-confirm-primary:hover { background:color-mix(in srgb, var(--color-theme-accent, #3b82f6) 28%, transparent); }
+.opaque-confirm-secondary {
+  font:12px var(--font-sans, system-ui, sans-serif); color:inherit; cursor:pointer;
+  padding:3px 8px; border-radius:5px; border:1px solid var(--color-border);
+  background:transparent; opacity:.86; flex:none;
+}
+.opaque-confirm-secondary:hover { opacity:1; background:color-mix(in srgb, currentColor 9%, transparent); }
+#remote-images-bar {
+  display:flex; align-items:center; flex-wrap:wrap; gap:5px 8px; padding:6px 10px; flex:none;
+  background:var(--color-background-secondary, color-mix(in srgb, CanvasText 6%, Canvas));
+  color:var(--color-text-primary);
+  border-bottom:1px solid var(--color-border);
+  border-left:3px solid var(--color-theme-accent, #3b82f6);
+  font:12.5px var(--font-sans, system-ui, sans-serif);
+}
+.remote-images-text { flex:1 1 140px; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.remote-images-actions { display:inline-flex; align-items:center; flex-wrap:wrap; gap:4px 6px; flex:none; max-width:100%; margin-left:auto; }
+img[data-docu-remote-blocked="true"] { display:none !important; }
+.docu-remote-img-pill {
+  display:inline-flex; align-items:center; gap:4px; max-width:260px;
+  padding:1px 7px; margin:0 2px; border-radius:4px; vertical-align:middle;
+  border:1px dashed var(--color-border);
+  background:color-mix(in srgb, currentColor 6%, transparent);
+  color:inherit; opacity:.78; font:11.5px/1.5 var(--font-sans, system-ui, sans-serif);
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+}
 #doc-loading-skeleton {
   position:absolute; inset:0; z-index:40; padding:28px 32px; pointer-events:none;
   background:color-mix(in srgb, var(--color-bg-surface) 82%, transparent);
+  color:var(--color-text-primary);
   display:flex; flex-direction:column; gap:12px;
 }
 #doc-loading-skeleton[hidden] { display:none; }
@@ -159,9 +333,44 @@ body.mv-panel {
 }
 .skel-title { width:45%; height:22px; margin-bottom:6px; }
 #viewer-column { flex:1; min-width:0; display:flex; flex-direction:column; position:relative; }
+#toc-sidebar {
+  width:240px; min-width:200px; max-width:300px; flex:none;
+  display:flex; flex-direction:column; overflow:hidden;
+  border-left:1px solid var(--color-border); background:var(--color-bg-surface);
+  color:var(--color-text-primary); font:12.5px var(--font-sans, system-ui, sans-serif);
+  box-sizing:border-box;
+}
+.docu-toc-header {
+  display:flex; align-items:center; justify-content:space-between; gap:8px;
+  padding:8px 10px; border-bottom:1px solid var(--color-border); flex:none;
+}
+.docu-toc-title { font-size:11.5px; font-weight:600; text-transform:uppercase; letter-spacing:.03em; opacity:.78; }
+.docu-toc-close {
+  border:0; background:transparent; color:inherit; cursor:pointer; font-size:16px; line-height:1;
+  width:22px; height:22px; border-radius:4px; opacity:.72;
+}
+.docu-toc-close:hover { opacity:1; background:color-mix(in srgb, currentColor 10%, transparent); }
+.docu-toc-body { flex:1; min-height:0; overflow-y:auto; padding:6px; }
+.docu-toc-list { list-style:none; margin:0; padding:0; }
+.docu-toc-item { margin:0; padding:0; }
+.docu-toc-link {
+  width:100%; display:block; border:0; border-left:2px solid transparent; border-radius:0 4px 4px 0;
+  background:transparent; color:inherit; text-align:left; cursor:pointer;
+  padding:5px 8px 5px calc(8px + var(--toc-indent, 0px));
+  font:inherit; font-size:12px; line-height:1.4; opacity:.82;
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+}
+.docu-toc-link:hover { opacity:1; background:color-mix(in srgb, currentColor 8%, transparent); }
+.docu-toc-link.active {
+  opacity:1; font-weight:600;
+  border-left-color:var(--color-nav-active-border, #2563eb);
+  background:var(--color-nav-active-bg, color-mix(in srgb, #2563eb 12%, transparent));
+  color:var(--color-nav-active-text, inherit);
+}
+.docu-toc-empty { padding:12px 8px; opacity:.62; font-size:12px; text-align:center; }
 #doc-popover {
   position:fixed; top:40px; left:8px; right:8px; max-width:460px; max-height:70vh;
-  display:flex; flex-direction:column; gap:6px; padding:8px; z-index:900;
+  display:flex; flex-direction:column; gap:6px; padding:8px; z-index:1020;
   background:var(--color-bg-surface); color:var(--color-text-primary);
   border:1px solid var(--color-border); border-radius:8px;
   box-shadow:0 8px 24px rgba(0,0,0,.22); font:13px var(--font-sans, system-ui, sans-serif);
@@ -187,7 +396,8 @@ body.mv-panel {
 .doc-watch-remove:hover { opacity:1; }
 #path-form,#ask-form {
   display:flex; align-items:center; gap:6px; padding:6px 8px; flex:none;
-  background:var(--color-bg-surface); border-bottom:1px solid var(--color-border);
+  background:var(--color-bg-surface); color:var(--color-text-primary);
+  border-bottom:1px solid var(--color-border);
   font:13px var(--font-sans, system-ui, sans-serif);
 }
 #path-form input,#ask-form input { flex:1; min-width:0; padding:4px 8px; }
@@ -196,53 +406,125 @@ body.mv-panel {
   display:flex; align-items:center; gap:8px; padding:4px 10px; flex:none;
   font:12.5px var(--font-sans, system-ui, sans-serif); overflow-wrap:anywhere;
   background:var(--color-background-secondary, color-mix(in srgb, CanvasText 6%, Canvas));
+  color:var(--color-text-primary);
   border-bottom:1px solid var(--color-border);
 }
-#status button { font:inherit; color:inherit; background:transparent; border:1px solid var(--color-border); border-radius:4px; padding:2px 6px; cursor:pointer; }
+#status button { font:inherit; color:inherit; background:transparent; border:1px solid var(--color-border); border-radius:4px; padding:2px 7px; cursor:pointer; flex:none; }
+#status button:hover { background:color-mix(in srgb, currentColor 9%, transparent); }
 #status .status-dismiss { margin-left:auto; border:0; opacity:.7; }
 #vscode-root { flex:1; min-height:0; position:relative; }
+#book-nav-footer {
+  flex:none; background:var(--color-bg-surface); color:var(--color-text-primary);
+  border-top:1px solid var(--color-border); font:12.5px var(--font-sans, system-ui, sans-serif);
+}
 #vscode-content,body.mv-panel #markdown-wrapper { height:100%; }
 body.mv-panel #markdown-wrapper { overflow:auto; margin:0; }
+body.mv-embed.mv-panel #markdown-content { padding:20px 28px; }
+html[data-source-view] #markdown-page { display:none !important; }
+#mv-source-view {
+  min-height:100%; box-sizing:border-box;
+  background:var(--md-page-bg, var(--color-bg-surface));
+  color:var(--color-text-primary);
+}
+#mv-source-view .mv-source-pre {
+  font:13px/1.6 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  background:transparent; color:inherit;
+}
+body.mv-panel .vscode-toc-fab { display:none !important; }
 body.mv-panel .vscode-toc-overlay,body.mv-panel .vscode-toc-drawer { top:37px; height:calc(100vh - 37px); }
 body.mv-panel .vscode-settings-panel { top:40px !important; }
 body.mv-panel .vscode-search-panel { top:37px !important; }
+@media (max-width: 1079px) {
+  #toc-sidebar { display:none !important; }
+}
 @media (max-width: 959px) {
   .zoom-group { display:none; }
-  #breadcrumbs { display:none !important; }
 }
 @media (max-width: 719px) {
+  #context { gap:2px; padding:0 4px; }
+  .icon-btn { width:26px; height:26px; }
+  .nav-history-btn { width:22px; }
+  #doc-location #breadcrumbs { display:none !important; }
+  #doc-location #doc-switcher-btn { display:flex !important; }
   .doc-trigger-detail { display:none; }
+  #cite,#ask { display:none !important; }
+  .more-narrow-only { display:flex; }
   #drawer-resizer { display:none !important; }
   #doc-drawer {
     position:absolute; inset:0 auto 0 0; width:min(280px, 84vw) !important; max-width:none; z-index:850;
     box-shadow:0 8px 24px rgba(0,0,0,.3);
   }
+  body.mv-embed.mv-panel #markdown-content { padding:14px 16px; }
+}
+@media (max-width: 520px) {
+  #opaque-confirm-bar,#remote-images-bar { padding:5px 8px; gap:4px 6px; }
+  .opaque-confirm-primary,.opaque-confirm-secondary { padding:2px 7px; font-size:11.5px; }
 }
 </style>
 </head>
 <body class="mv-embed mv-panel" data-mode="__DOCU_APP_MODE__">
 <header id="context" hidden>
   <button id="drawer-toggle" class="icon-btn" type="button" hidden aria-pressed="false" title="Toggle Documents" aria-label="Toggle Documents"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg></button>
-  <button id="doc-switcher-btn" type="button" hidden></button>
-  <nav id="breadcrumbs" aria-label="Document Path" hidden></nav>
+  <div id="nav-history-group" class="nav-history-group" role="group" aria-label="History navigation" hidden>
+    <button id="nav-back" class="icon-btn nav-history-btn" type="button" disabled data-i18n-attr="title:workspace_history_back,aria-label:workspace_history_back"><svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg></button>
+    <button id="nav-forward" class="icon-btn nav-history-btn" type="button" disabled data-i18n-attr="title:workspace_history_forward,aria-label:workspace_history_forward"><svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg></button>
+  </div>
+  <div id="doc-location" hidden>
+    <nav id="breadcrumbs" aria-label="Document Path"></nav>
+    <button id="doc-switcher-btn" type="button"></button>
+  </div>
   <span id="file-title" hidden></span>
   <button id="upgrade-workbench" type="button" hidden title="Locate local file and open in full Workbench">Open in Workbench</button>
-  <button id="toc" class="icon-btn" type="button" data-i18n-attr="title:toolbar_toggle_toc_title,aria-label:toolbar_toggle_toc_title"><svg viewBox="0 0 24 24"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg></button>
-  <button id="open" class="icon-btn" type="button" data-i18n-attr="title:open_file,aria-label:open_file" hidden><svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></button>
-  <button id="folder" class="icon-btn" type="button" data-i18n-attr="title:local_file_access_pick,aria-label:local_file_access_pick" hidden><svg viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg></button>
+  <button id="toc" class="icon-btn" type="button" aria-pressed="false" data-i18n-attr="title:toolbar_toggle_toc_title,aria-label:toolbar_toggle_toc_title"><svg viewBox="0 0 24 24"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg></button>
+  <button id="layout-mode" class="icon-btn" type="button" data-layout-mode="normal" data-i18n-attr="title:toolbar_layout_title_normal,aria-label:toolbar_layout_title_normal"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><line x1="4" y1="9" x2="20" y2="9"/></svg></button>
+  <button id="source" class="icon-btn" type="button" aria-pressed="false" data-i18n-attr="title:contextMenu_viewAsRaw,aria-label:contextMenu_viewAsRaw"><svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></button>
+  <button id="remark" class="icon-btn" type="button" aria-pressed="false" data-i18n-attr="title:remark_mode,aria-label:remark_mode"><svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg><span id="remark-count-badge" class="remark-badge" hidden></span></button>
   <button id="cite" class="icon-btn" type="button" hidden title="Attach section to Agent context" aria-label="Attach section to Agent context"><svg viewBox="0 0 24 24"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button>
   <button id="ask" class="icon-btn" type="button" hidden title="Ask Agent about this document" aria-label="Ask Agent about this document"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></button>
-  <button id="source" class="icon-btn" type="button" data-i18n-attr="title:contextMenu_viewAsRaw,aria-label:contextMenu_viewAsRaw" hidden><svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></button>
-  <button id="copy-path" class="icon-btn" type="button" hidden title="Copy file path" aria-label="Copy file path"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
   <div class="zoom-group" role="group" aria-label="Zoom">
-    <button id="zoom-out" class="zoom-btn" type="button" title="Zoom Out" aria-label="Zoom Out">−</button>
+    <button id="zoom-out" class="zoom-btn" type="button" data-i18n-attr="title:toolbar_zoom_out_title,aria-label:toolbar_zoom_out_title">−</button>
     <button id="zoom-reset" class="zoom-btn" type="button" title="Reset Zoom" aria-label="Reset Zoom">100%</button>
-    <button id="zoom-in" class="zoom-btn" type="button" title="Zoom In" aria-label="Zoom In">+</button>
+    <button id="zoom-in" class="zoom-btn" type="button" data-i18n-attr="title:toolbar_zoom_in_title,aria-label:toolbar_zoom_in_title">+</button>
   </div>
   <button id="search" class="icon-btn" type="button" data-i18n-attr="title:search_placeholder,aria-label:search_placeholder"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg></button>
   <button id="export" class="icon-btn" type="button" data-i18n-attr="title:toolbar_download_title,aria-label:toolbar_download_title"><svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></button>
+  <button id="more-btn" class="icon-btn" type="button" aria-haspopup="menu" aria-expanded="false" title="More actions" aria-label="More actions"><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg></button>
   <button id="settings" class="icon-btn" type="button" data-i18n-attr="title:settings_general_title,aria-label:settings_general_title"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
 </header>
+<div id="more-popover" role="menu" aria-label="More actions" hidden>
+  <div class="more-section more-zoom-row">
+    <span class="more-label" data-i18n="zoom">Zoom</span>
+    <div class="more-segmented" role="group" aria-label="Zoom">
+      <button id="more-zoom-out" class="more-seg-btn" type="button" data-i18n-attr="title:toolbar_zoom_out_title,aria-label:toolbar_zoom_out_title">−</button>
+      <button id="more-zoom-reset" class="more-seg-btn more-zoom-val" type="button" title="Reset Zoom" aria-label="Reset Zoom">100%</button>
+      <button id="more-zoom-in" class="more-seg-btn" type="button" data-i18n-attr="title:toolbar_zoom_in_title,aria-label:toolbar_zoom_in_title">+</button>
+    </div>
+  </div>
+  <div class="more-section more-layout-row">
+    <span class="more-label">Width</span>
+    <div class="more-segmented" role="group" aria-label="Layout width">
+      <button id="layout-preset-normal" class="more-seg-btn is-active" type="button" data-layout-preset="normal" aria-pressed="true">Normal</button>
+      <button id="layout-preset-narrow" class="more-seg-btn" type="button" data-layout-preset="narrow" aria-pressed="false">Narrow</button>
+      <button id="layout-preset-fullscreen" class="more-seg-btn" type="button" data-layout-preset="fullscreen" aria-pressed="false">Full</button>
+    </div>
+  </div>
+  <div class="more-divider"></div>
+  <button id="smart-follow-toggle" class="more-item" type="button" role="menuitemcheckbox" aria-checked="true">
+    <span>Smart Agent Follow</span>
+    <span id="smart-follow-state" class="more-pill">ON</span>
+  </button>
+  <button id="remote-images-toggle" class="more-item" type="button" role="menuitemcheckbox" aria-checked="false" aria-pressed="false">
+    <span id="remote-images-toggle-label">Remote Images: Off</span>
+    <span id="remote-images-state" class="more-pill">OFF</span>
+  </button>
+  <div class="more-divider"></div>
+  <button id="open" class="more-item" type="button" role="menuitem" hidden><span data-i18n="open_file">Open File</span></button>
+  <button id="folder" class="more-item" type="button" role="menuitem" hidden><span data-i18n="local_file_access_pick">Add Folder</span></button>
+  <button id="host-source" class="more-item" type="button" role="menuitem" hidden><span>Open in Host File View</span></button>
+  <button id="copy-path" class="more-item" type="button" role="menuitem" hidden><span>Copy Path</span></button>
+  <button id="more-cite" class="more-item more-narrow-only" type="button" role="menuitem" hidden><span>Attach Section to Agent</span></button>
+  <button id="more-ask" class="more-item more-narrow-only" type="button" role="menuitem" hidden><span>Ask Agent…</span></button>
+</div>
 <div id="doc-popover" hidden>
   <input id="doc-filter" type="search" autocomplete="off">
   <div id="doc-list" role="listbox"></div>
@@ -253,10 +535,26 @@ body.mv-panel .vscode-search-panel { top:37px !important; }
       <input id="drawer-filter" type="search" autocomplete="off" placeholder="Filter files… (/)">
       <button id="drawer-add-folder" class="icon-btn" type="button" data-i18n-attr="title:local_file_access_pick,aria-label:local_file_access_pick"><svg viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg></button>
     </div>
+    <div id="drawer-search-mode" class="drawer-mode-tabs" role="tablist" aria-label="Search Mode">
+      <button id="drawer-mode-files" class="drawer-mode-tab is-active" type="button" role="tab" aria-selected="true" data-search-mode="files" data-i18n-attr="title:workspace_search_mode_filename_title">Files</button>
+      <button id="drawer-mode-content" class="drawer-mode-tab" type="button" role="tab" aria-selected="false" data-search-mode="content" data-i18n-attr="title:workspace_search_mode_content_title">Content</button>
+      <button id="drawer-mode-book" class="drawer-mode-tab" type="button" role="tab" aria-selected="false" data-search-mode="book" title="Book chapters" hidden>Book</button>
+    </div>
     <div id="drawer-list" role="listbox"></div>
+    <div id="drawer-book" role="navigation" aria-label="Book chapters" hidden></div>
   </aside>
   <div id="drawer-resizer" hidden aria-hidden="true"></div>
   <div id="viewer-column">
+    <div id="agent-toast" hidden role="status" aria-live="polite"></div>
+    <div id="opaque-confirm-bar" hidden role="status" aria-live="polite"></div>
+    <div id="remote-images-bar" hidden role="status" aria-live="polite">
+      <span id="remote-images-text" class="remote-images-text"></span>
+      <span class="remote-images-actions">
+        <button id="remote-images-load-once" class="opaque-confirm-primary" type="button">Load for this doc</button>
+        <button id="remote-images-always" class="opaque-confirm-secondary" type="button">Always allow</button>
+        <button id="remote-images-dismiss" class="agent-toast-dismiss" type="button" aria-label="Close">×</button>
+      </span>
+    </div>
     <form id="path-form" hidden>
       <input id="path" required placeholder="~/… or /…">
       <button id="submit-path" type="submit"></button>
@@ -278,7 +576,9 @@ body.mv-panel .vscode-search-panel { top:37px !important; }
       </div>
       <div id="vscode-content"><div id="markdown-wrapper"><div id="markdown-page"><article id="markdown-content"></article></div></div></div>
     </main>
+    <nav id="book-nav-footer" aria-label="Chapter navigation" hidden></nav>
   </div>
+  <aside id="toc-sidebar" aria-label="Table of Contents" hidden></aside>
 </div>
 <script>/*__DOCU_SCRIPT__*/</script>
 </body>

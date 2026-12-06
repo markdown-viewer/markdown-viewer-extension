@@ -21,10 +21,17 @@ export interface DocuBootstrapHandlers {
   onToolCancelled?: NonNullable<App['ontoolcancelled']>;
 }
 
+export type RpcLane = 'foreground' | 'watch';
+
 export interface DocuBootstrapBridge {
   app: App;
   applyDocumentTheme: typeof applyDocumentTheme;
   applyHostStyleVariables: typeof applyHostStyleVariables;
+  callServerTool: (
+    params: Parameters<App['callServerTool']>[0],
+    opts?: Parameters<App['callServerTool']>[1],
+    lane?: RpcLane,
+  ) => ReturnType<App['callServerTool']>;
   fetchAsset: (
     assetPath: string,
     rpcChunk: (payload: Record<string, unknown>) => Promise<AssetChunkResponse>,
@@ -115,6 +122,60 @@ function applyContextBasic(ctx: McpUiHostContext | undefined) {
 
 const app = new App({ name: `docu-md-${MODE}`, version: '1.0.0' }, {}, { autoResize: true });
 
+// Antigravity hosts enforce at most 4 simultaneous tools/call requests per view.
+// Reserve at most 1 slot for background WAIT_FOR_CHANGE long-poll ('watch') so
+// foreground actions always have 3 guaranteed slots (and can use the 4th when idle).
+const MAX_TOTAL_CONCURRENT_RPCS = 4;
+const MAX_WATCH_CONCURRENT_RPCS = 1;
+let activeTotalRpcs = 0;
+let activeWatchRpcs = 0;
+const foregroundRpcQueue: Array<() => void> = [];
+const watchRpcQueue: Array<() => void> = [];
+
+function drainRpcQueues() {
+  while (activeTotalRpcs < MAX_TOTAL_CONCURRENT_RPCS) {
+    const canRunWatch = activeWatchRpcs < MAX_WATCH_CONCURRENT_RPCS && watchRpcQueue.length > 0;
+    const foregroundCap = canRunWatch
+      ? (MAX_TOTAL_CONCURRENT_RPCS - MAX_WATCH_CONCURRENT_RPCS)
+      : MAX_TOTAL_CONCURRENT_RPCS;
+    if (foregroundRpcQueue.length > 0 && (activeTotalRpcs - activeWatchRpcs) < foregroundCap) {
+      const next = foregroundRpcQueue.shift()!;
+      activeTotalRpcs++;
+      next();
+    } else if (canRunWatch) {
+      const next = watchRpcQueue.shift()!;
+      activeTotalRpcs++;
+      activeWatchRpcs++;
+      next();
+    } else if (foregroundRpcQueue.length > 0) {
+      const next = foregroundRpcQueue.shift()!;
+      activeTotalRpcs++;
+      next();
+    } else {
+      break;
+    }
+  }
+}
+
+async function callServerTool(
+  params: Parameters<App['callServerTool']>[0],
+  opts?: Parameters<App['callServerTool']>[1],
+  lane: RpcLane = 'foreground',
+): ReturnType<App['callServerTool']> {
+  await new Promise<void>(resolve => {
+    if (lane === 'watch') watchRpcQueue.push(resolve);
+    else foregroundRpcQueue.push(resolve);
+    drainRpcQueues();
+  });
+  try {
+    return await app.callServerTool(params, opts);
+  } finally {
+    activeTotalRpcs--;
+    if (lane === 'watch') activeWatchRpcs--;
+    drainRpcQueues();
+  }
+}
+
 let liveHandlers: DocuBootstrapHandlers | null = null;
 const pendingHostContexts: McpUiHostContext[] = [];
 const pendingToolInputs: Parameters<NonNullable<App['ontoolinput']>>[0][] = [];
@@ -125,6 +186,7 @@ const bridge: DocuBootstrapBridge = {
   app,
   applyDocumentTheme,
   applyHostStyleVariables,
+  callServerTool,
   fetchAsset,
   attachHandlers(handlers) {
     liveHandlers = handlers;
@@ -166,33 +228,20 @@ async function boot() {
   applyContextBasic(app.getHostContext());
   showBootstrapStatus('Loading docu.md…');
 
-  const waiting: Array<() => void> = [];
-  let active = 0;
-  const MAX_CONCURRENT_RPCS = 16;
   const rpcChunk = async (payload: Record<string, unknown>): Promise<AssetChunkResponse> => {
-    if (active >= MAX_CONCURRENT_RPCS) {
-      await new Promise<void>(resolve => waiting.push(resolve));
-    } else {
-      active++;
+    const res = await callServerTool(
+      { name: 'docu_app_rpc', arguments: { type: 'READ_ASSET_CHUNK', docId: '', payload, contextId: '' } },
+      { timeout: 120_000 },
+      'foreground',
+    );
+    if (res.isError) {
+      const first = res.content?.[0];
+      const text = first && 'text' in first && typeof first.text === 'string' ? first.text : 'Failed to load asset';
+      throw new Error(text);
     }
-    try {
-      const res = await app.callServerTool(
-        { name: 'docu_app_rpc', arguments: { type: 'READ_ASSET_CHUNK', docId: '', payload, contextId: '' } },
-        { timeout: 120_000 },
-      );
-      if (res.isError) {
-        const first = res.content?.[0];
-        const text = first && 'text' in first && typeof first.text === 'string' ? first.text : 'Failed to load asset';
-        throw new Error(text);
-      }
-      const sc = res.structuredContent as { data?: AssetChunkResponse } | undefined;
-      if (!sc?.data) throw new Error('Empty asset chunk response');
-      return sc.data;
-    } finally {
-      const next = waiting.shift();
-      if (next) next();
-      else active--;
-    }
+    const sc = res.structuredContent as { data?: AssetChunkResponse } | undefined;
+    if (!sc?.data) throw new Error('Empty asset chunk response');
+    return sc.data;
   };
 
   const [css, js] = await Promise.all([

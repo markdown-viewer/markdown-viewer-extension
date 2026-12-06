@@ -18,8 +18,22 @@ import Localization from '../../../src/utils/localization';
 import themeManager, { type FontConfigFile, type ThemeRegistry } from '../../../src/utils/theme-manager';
 import { loadAndApplyTheme } from '../../../src/utils/theme-to-css';
 import { initSlidevViewer } from '../../../src/slidev/slidev-viewer';
-import { resolveTocPresentation, type ViewerContainerMode } from '../../../src/core/viewer/viewer-session-contract';
+import {
+  resolveTocPresentation,
+  type ViewerContainerMode,
+  type ViewerLayoutMode,
+} from '../../../src/core/viewer/viewer-session-contract';
 import { normalizeSetting, DEFAULT_SETTINGS } from '../../../src/config/settings.generated';
+import { LAYOUT_MAX_WIDTHS } from '../../../src/ui/layout-presets';
+import {
+  renderSourceView,
+  setSourceViewActive,
+  clearSourceView,
+  SOURCE_VIEW_ID,
+} from '../../../src/core/viewer/source-view';
+import { getCodeFenceLanguageForPath } from '../../../src/utils/code-preview';
+import { getFileType } from '../../../src/utils/file-wrapper';
+import { isYamlFilePath } from '../../../src/utils/openapi';
 
 // Shared utilities from viewer-host
 import {
@@ -83,6 +97,8 @@ const currentDocument: CurrentDocumentState = {
 
 let currentThemeId = 'default';
 let currentZoomLevel = 1;
+let currentLayoutMode: ViewerLayoutMode = 'normal';
+let sourceModeActive = false;
 let isSlidevMode = false;  // Whether currently showing a Slidev presentation
 let panelViewer: PanelViewerController | null = null;
 
@@ -93,6 +109,11 @@ let renderQueue: Promise<void> = Promise.resolve();
 let settingsPanel: SettingsPanel | null = null;
 let searchPanel: SearchPanel | null = null;
 let tocPanel: TocPanel | null = null;
+let tocContainerEl: HTMLElement | null = null;
+let tocDockBreakpoint = 1080;
+let dockedTocOpen = false;
+let currentHeadings: HeadingInfo[] = [];
+let currentActiveHeadingId: string | null = null;
 let exportMenu: ExportMenu | null = null;
 let currentHighlights: Map<HTMLElement, HTMLElement> = new Map(); // Original element → wrapper
 const VIEWER_CONTAINER_MODE: ViewerContainerMode = 'panel';
@@ -100,6 +121,9 @@ const VIEWER_CONTAINER_MODE: ViewerContainerMode = 'panel';
 // Create plugin renderer using shared utility
 let pluginRenderer: ReturnType<typeof createPluginRenderer>;
 let afterDocumentRender: (() => Promise<void>) | undefined;
+let onTocVisibilityChange: ((visible: boolean, docked: boolean) => void) | undefined;
+let onSourceModeChange: ((enabled: boolean) => void) | undefined;
+let onLayoutModeChange: ((mode: ViewerLayoutMode) => void) | undefined;
 let settingsThemesLoaded = false;
 let settingsThemesLoading: Promise<void> | null = null;
 let settingsLocalesLoaded = false;
@@ -115,11 +139,21 @@ export async function initializePanel(api: PanelPlatform, host: PlatformBridgeAP
   setHostLine?: (key: string, line: number) => void;
   deferSettingsWarmup?: boolean;
   initialThemeId?: string;
+  tocContainer?: HTMLElement | null;
+  tocDockBreakpoint?: number;
+  onTocVisibilityChange?: (visible: boolean, docked: boolean) => void;
+  onSourceModeChange?: (enabled: boolean) => void;
+  onLayoutModeChange?: (mode: ViewerLayoutMode) => void;
 }): Promise<void> {
   globalThis.platform = platform = api;
   bridge = host;
   setHostLine = options.setHostLine;
   afterDocumentRender = options.afterDocumentRender;
+  tocContainerEl = options.tocContainer ?? null;
+  tocDockBreakpoint = options.tocDockBreakpoint ?? 1080;
+  onTocVisibilityChange = options.onTocVisibilityChange;
+  onSourceModeChange = options.onSourceModeChange;
+  onLayoutModeChange = options.onLayoutModeChange;
   pluginRenderer = createPluginRenderer(platform);
   initScrollSyncController();
 
@@ -162,7 +196,9 @@ export async function initializePanel(api: PanelPlatform, host: PlatformBridgeAP
       scrollController: scrollSyncController,
       deferAsyncRenderUntilFirstPaint: window.VSCODE_CONFIG?.deferAsyncRenderUntilFirstPaint === true,
       onHeadings: (headings) => {
-        tocPanel?.setHeadings(headings as HeadingInfo[]);
+        currentHeadings = headings as HeadingInfo[];
+        tocPanel?.setHeadings(currentHeadings);
+        renderDockedToc();
         updateActiveTocHeading();
         bridge.postMessage('HEADINGS_UPDATED', headings);
       },
@@ -277,6 +313,27 @@ async function rerenderCurrentDocument(overrides: {
 }
 
 function getCurrentScrollLine(): number {
+  if (sourceModeActive) {
+    const wrapper = document.getElementById('markdown-wrapper');
+    const sourceRoot = document.getElementById(SOURCE_VIEW_ID);
+    if (wrapper && sourceRoot) {
+      const lines = sourceRoot.querySelectorAll<HTMLElement>('.mv-source-line');
+      if (lines.length > 0) {
+        const wrapperRect = wrapper.getBoundingClientRect();
+        let current = 0;
+        for (const el of lines) {
+          const top = el.getBoundingClientRect().top - wrapperRect.top;
+          if (top <= 16) {
+            const n = Number(el.dataset.lineNumber);
+            if (!Number.isNaN(n) && n > 0) current = n - 1;
+          } else {
+            break;
+          }
+        }
+        return current;
+      }
+    }
+  }
   return scrollSyncController?.getCurrentLine() ?? 0;
 }
 
@@ -363,12 +420,28 @@ async function handleDocumentUpdate(
   }
 
   // Check if file changed
+  const prevDocumentKey = currentDocument.documentKey;
   const newFilename = filename || 'document.md';
   const newDocumentKey = payload.documentKey || newFilename;
 
   currentDocument.sourceContent = content;
   currentDocument.filename = newFilename;
   currentDocument.documentKey = newDocumentKey;
+
+  if (!content && !filename) {
+    clearSourceView();
+  }
+
+  // Exit inline source view when switching to a different document; preserve it on live updates of the same document.
+  if (forceOpenDocument && prevDocumentKey && newDocumentKey !== prevDocumentKey && sourceModeActive) {
+    sourceModeActive = false;
+    setSourceViewActive(false);
+    onSourceModeChange?.(false);
+  }
+  const restoreSourceAfterUpdate = sourceModeActive;
+  const savedSourceScrollTop = restoreSourceAfterUpdate
+    ? (document.getElementById('markdown-wrapper')?.scrollTop ?? 0)
+    : 0;
 
   // Restore normal layout if switching from slidev mode (preserve host CSS variables!)
   if (isSlidevMode) {
@@ -412,6 +485,11 @@ async function handleDocumentUpdate(
   } else {
     await panelViewer.updateContent(content, newFilename, updateOptions);
   }
+  if (restoreSourceAfterUpdate) {
+    renderInlineSourceSurface();
+    const wrapper = document.getElementById('markdown-wrapper');
+    if (wrapper) wrapper.scrollTop = savedSourceScrollTop;
+  }
   await afterDocumentRender?.();
 }
 
@@ -422,7 +500,9 @@ async function handleDocumentUpdate(
 async function handleSlidevFile(_filename: string, content: string): Promise<boolean> {
   try {
     isSlidevMode = true;
+    currentHeadings = [];
     tocPanel?.setHeadings([]);
+    renderDockedToc();
 
     // Hide normal markdown wrapper and content container,
     // use vscode-root directly as the slidev viewport
@@ -523,21 +603,251 @@ async function handleSlidevFile(_filename: string, content: string): Promise<boo
   }
 }
 
-function updateActiveTocHeading(): void {
-  if (!tocPanel) {
+function isTocDockedViewport(): boolean {
+  return Boolean(tocContainerEl && window.innerWidth >= tocDockBreakpoint);
+}
+
+function syncDockedTocActive(activeId: string | null): void {
+  if (!tocContainerEl) return;
+  tocContainerEl.querySelectorAll<HTMLButtonElement>('.docu-toc-link').forEach((link) => {
+    const isActive = activeId !== null && link.dataset.headingId === activeId;
+    link.classList.toggle('active', isActive);
+    if (isActive && !tocContainerEl!.hidden) {
+      link.scrollIntoView({ block: 'nearest' });
+    }
+  });
+}
+
+function renderDockedToc(): void {
+  if (!tocContainerEl) return;
+  const header = document.createElement('div');
+  header.className = 'docu-toc-header';
+
+  const title = document.createElement('span');
+  title.className = 'docu-toc-title';
+  title.textContent = Localization.translate('toc') || 'Table of Contents';
+
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'docu-toc-close';
+  closeBtn.textContent = '×';
+  const closeLabel = Localization.translate('close') || 'Close';
+  closeBtn.title = closeLabel;
+  closeBtn.setAttribute('aria-label', closeLabel);
+  closeBtn.addEventListener('click', () => setTocVisible(false));
+
+  header.append(title, closeBtn);
+
+  const body = document.createElement('div');
+  body.className = 'docu-toc-body';
+
+  if (currentHeadings.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'docu-toc-empty';
+    empty.textContent = 'No headings';
+    body.appendChild(empty);
+  } else {
+    const ul = document.createElement('ul');
+    ul.className = 'docu-toc-list';
+    for (const heading of currentHeadings) {
+      const li = document.createElement('li');
+      li.className = 'docu-toc-item';
+      li.style.setProperty('--toc-indent', `${Math.max(0, heading.level - 1) * 10}px`);
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'docu-toc-link';
+      btn.dataset.headingId = heading.id;
+      btn.textContent = heading.text || heading.id;
+      btn.title = heading.text || heading.id;
+      if (currentActiveHeadingId === heading.id) {
+        btn.classList.add('active');
+      }
+      btn.addEventListener('click', () => {
+        scrollToHeadingById(heading.id);
+      });
+
+      li.appendChild(btn);
+      ul.appendChild(li);
+    }
+    body.appendChild(ul);
+  }
+
+  tocContainerEl.replaceChildren(header, body);
+  syncDockedTocActive(currentActiveHeadingId);
+}
+
+function setTocVisible(visible: boolean): void {
+  if (isTocDockedViewport()) {
+    dockedTocOpen = visible;
+    tocPanel?.hide();
+    if (tocContainerEl) {
+      tocContainerEl.hidden = !visible;
+      if (visible) {
+        renderDockedToc();
+        updateActiveTocHeading();
+      }
+    }
+    onTocVisibilityChange?.(visible, true);
     return;
   }
 
+  if (tocContainerEl) {
+    tocContainerEl.hidden = true;
+  }
+  if (visible) {
+    tocPanel?.show();
+  } else {
+    tocPanel?.hide();
+  }
+  onTocVisibilityChange?.(Boolean(tocPanel?.isVisible()), false);
+}
+
+function toggleToc(): void {
+  if (isTocDockedViewport()) {
+    setTocVisible(!dockedTocOpen);
+  } else {
+    setTocVisible(!tocPanel?.isVisible());
+  }
+}
+
+function isTocVisible(): boolean {
+  return isTocDockedViewport() ? dockedTocOpen : Boolean(tocPanel?.isVisible());
+}
+
+function syncTocViewportMode(): void {
+  if (!tocContainerEl) return;
+  if (isTocDockedViewport()) {
+    if (tocPanel?.isVisible()) {
+      dockedTocOpen = true;
+      tocPanel.hide();
+    }
+    tocContainerEl.hidden = !dockedTocOpen;
+    if (dockedTocOpen) {
+      renderDockedToc();
+      updateActiveTocHeading();
+    }
+    onTocVisibilityChange?.(dockedTocOpen, true);
+  } else {
+    tocContainerEl.hidden = true;
+    onTocVisibilityChange?.(Boolean(tocPanel?.isVisible()), false);
+  }
+}
+
+function applyLayoutMode(mode: ViewerLayoutMode): void {
+  const valid: ViewerLayoutMode = mode === 'narrow' || mode === 'fullscreen' ? mode : 'normal';
+  currentLayoutMode = valid;
+  document.body.dataset.layoutMode = valid;
+  const page = document.getElementById('markdown-page') as HTMLElement | null;
+  if (page) {
+    const maxWidth = LAYOUT_MAX_WIDTHS[valid] || LAYOUT_MAX_WIDTHS.normal;
+    if (valid === 'fullscreen') {
+      page.style.setProperty('max-width', '100%', 'important');
+      page.style.setProperty('margin-left', '0', 'important');
+      page.style.setProperty('margin-right', '0', 'important');
+    } else {
+      page.style.setProperty('max-width', maxWidth, 'important');
+      page.style.setProperty('margin-left', 'auto', 'important');
+      page.style.setProperty('margin-right', 'auto', 'important');
+    }
+  }
+  onLayoutModeChange?.(valid);
+}
+
+function detectSourceLanguage(filename: string): string {
+  const codeLang = getCodeFenceLanguageForPath(filename);
+  if (codeLang) return codeLang;
+  if (isYamlFilePath(filename)) return 'yaml';
+  const lower = (filename || '').toLowerCase();
+  if (lower.endsWith('.md') || lower.endsWith('.markdown') || lower.endsWith('.mdx')) return 'markdown';
+  if (
+    lower.endsWith('.json') || lower.endsWith('.canvas') || lower.endsWith('.vega')
+    || lower.endsWith('.vl') || lower.endsWith('.vega-lite') || lower.endsWith('.echarts')
+  ) {
+    return 'json';
+  }
+  if (lower.endsWith('.svg') || lower.endsWith('.drawio') || lower.endsWith('.xml')) return 'xml';
+  const ft = getFileType(filename);
+  return ft === 'markdown' ? 'markdown' : ft;
+}
+
+function renderInlineSourceSurface(): void {
+  renderSourceView({
+    content: currentDocument.sourceContent,
+    language: detectSourceLanguage(currentDocument.filename),
+  });
+  setSourceViewActive(true);
+  const srcEl = document.getElementById(SOURCE_VIEW_ID) as HTMLElement | null;
+  if (srcEl) {
+    srcEl.style.zoom = currentZoomLevel === 1 ? '' : String(currentZoomLevel);
+  }
+}
+
+function setSourceMode(enabled: boolean): void {
+  if (enabled && !hasCurrentDocument()) {
+    return;
+  }
+  if (sourceModeActive === enabled) {
+    if (enabled) renderInlineSourceSurface();
+    return;
+  }
+
+  const savedLine0 = getCurrentScrollLine();
+  sourceModeActive = enabled;
+
+  if (enabled) {
+    if (isSlidevMode) {
+      const slidevContainer = document.getElementById('slidev-container');
+      if (slidevContainer) slidevContainer.style.display = 'none';
+      const contentArea = document.getElementById('vscode-content');
+      if (contentArea) contentArea.style.display = '';
+      const wrapper = document.getElementById('markdown-wrapper');
+      if (wrapper) wrapper.style.display = '';
+    }
+    renderInlineSourceSurface();
+    requestAnimationFrame(() => {
+      scrollToLineImpl(Math.max(1, Math.round(savedLine0) + 1));
+    });
+  } else {
+    setSourceViewActive(false);
+    if (isSlidevMode) {
+      const wrapper = document.getElementById('markdown-wrapper');
+      if (wrapper) wrapper.style.display = 'none';
+      const contentArea = document.getElementById('vscode-content');
+      if (contentArea) contentArea.style.display = 'none';
+      const slidevContainer = document.getElementById('slidev-container');
+      if (slidevContainer) slidevContainer.style.display = '';
+    } else {
+      requestAnimationFrame(() => {
+        if (savedLine0 > 0 && scrollSyncController) {
+          scrollSyncController.setTargetLine(savedLine0);
+        } else {
+          const wrapper = document.getElementById('markdown-wrapper');
+          wrapper?.scrollTo({ top: 0, behavior: 'auto' });
+        }
+        updateActiveTocHeading();
+      });
+    }
+  }
+
+  onSourceModeChange?.(sourceModeActive);
+}
+
+function updateActiveTocHeading(): void {
   const contentDiv = document.getElementById('markdown-content');
   const wrapper = document.getElementById('markdown-wrapper');
   if (!contentDiv || !wrapper) {
-    tocPanel.setActiveHeading(null);
+    currentActiveHeadingId = null;
+    tocPanel?.setActiveHeading(null);
+    syncDockedTocActive(null);
     return;
   }
 
   const headings = contentDiv.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6');
   if (headings.length === 0) {
-    tocPanel.setActiveHeading(null);
+    currentActiveHeadingId = null;
+    tocPanel?.setActiveHeading(null);
+    syncDockedTocActive(null);
     return;
   }
 
@@ -547,7 +857,7 @@ function updateActiveTocHeading(): void {
 
   for (const heading of headings) {
     const top = heading.getBoundingClientRect().top - wrapperRect.top + scrollTop;
-    if (top <= scrollTop + 10) {
+    if (top <= scrollTop + 16) {
       activeId = heading.id || null;
     } else {
       break;
@@ -558,23 +868,142 @@ function updateActiveTocHeading(): void {
     activeId = headings[0].id || null;
   }
 
-  tocPanel.setActiveHeading(activeId);
+  currentActiveHeadingId = activeId;
+  tocPanel?.setActiveHeading(activeId);
+  syncDockedTocActive(activeId);
 }
 
-function scrollToHeadingById(headingId: string): void {
+function slugifyHeading(text: string): string {
+  return text
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s_-]+/gu, '')
+    .replace(/\s+/g, '-');
+}
+
+function findHeadingElement(fragment: string): HTMLElement | null {
+  const raw = fragment.replace(/^#/, '').trim();
+  if (!raw) return null;
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    decoded = raw;
+  }
+
+  const direct = document.getElementById(decoded) || document.getElementById(raw);
+  if (direct) return direct;
+
+  const contentDiv = document.getElementById('markdown-content');
+  if (!contentDiv) return null;
+
+  const targetLower = decoded.toLowerCase();
+  const targetSlug = slugifyHeading(decoded);
+
+  const named = contentDiv.querySelectorAll<HTMLElement>('[id], a[name]');
+  for (const el of named) {
+    const id = (el.id || el.getAttribute('name') || '').trim();
+    if (!id) continue;
+    if (id.toLowerCase() === targetLower || slugifyHeading(id) === targetSlug) {
+      return el;
+    }
+  }
+
+  const headings = contentDiv.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6');
+  for (const h of headings) {
+    const text = (h.textContent || '').replace(/^#/, '').trim();
+    if (slugifyHeading(text) === targetSlug) {
+      return h;
+    }
+  }
+
+  return null;
+}
+
+function scrollToHeadingById(headingId: string): boolean {
   const wrapper = document.getElementById('markdown-wrapper') as HTMLElement | null;
-  const target = document.getElementById(headingId) as HTMLElement | null;
+  const target = findHeadingElement(headingId);
   if (!wrapper || !target) {
-    return;
+    return false;
   }
 
   const wrapperRect = wrapper.getBoundingClientRect();
   const targetRect = target.getBoundingClientRect();
-  const targetTop = targetRect.top - wrapperRect.top + wrapper.scrollTop;
+  const targetTop = targetRect.top - wrapperRect.top + wrapper.scrollTop - 12;
   wrapper.scrollTo({
     top: Math.max(0, targetTop),
     behavior: 'auto'
   });
+  updateActiveTocHeading();
+  return true;
+}
+
+function scrollToHeadingImpl(fragment: string): boolean {
+  if (sourceModeActive) {
+    setSourceMode(false);
+  }
+  const hit = scrollToHeadingById(fragment);
+  if (!hit) {
+    requestAnimationFrame(() => {
+      if (!scrollToHeadingById(fragment)) {
+        window.setTimeout(() => { scrollToHeadingById(fragment); }, 120);
+      }
+    });
+  }
+  return hit;
+}
+
+function scrollToLineImpl(line: number): void {
+  const safeLine = Number.isFinite(line) ? Math.max(0, line) : 0;
+  const wrapper = document.getElementById('markdown-wrapper') as HTMLElement | null;
+  if (!wrapper) return;
+
+  if (sourceModeActive) {
+    const targetNum = Math.max(1, Math.round(safeLine));
+    const sourceRoot = document.getElementById(SOURCE_VIEW_ID);
+    const lineEl = sourceRoot?.querySelector<HTMLElement>(`.mv-source-line[data-line-number="${targetNum}"]`)
+      ?? sourceRoot?.querySelector<HTMLElement>('.mv-source-line:last-child');
+    if (lineEl) {
+      const wRect = wrapper.getBoundingClientRect();
+      const eRect = lineEl.getBoundingClientRect();
+      wrapper.scrollTo({ top: Math.max(0, eRect.top - wRect.top + wrapper.scrollTop - 12), behavior: 'auto' });
+    } else if (safeLine <= 1) {
+      wrapper.scrollTo({ top: 0, behavior: 'auto' });
+    }
+    return;
+  }
+
+  if (safeLine <= 1) {
+    scrollSyncController?.setTargetLine(0);
+    wrapper.scrollTo({ top: 0, behavior: 'auto' });
+    updateActiveTocHeading();
+    return;
+  }
+
+  const target0 = Math.max(0, safeLine - 1);
+  const tryScroll = (): void => {
+    scrollSyncController?.setTargetLine(target0);
+    const contentDiv = document.getElementById('markdown-content');
+    if (!contentDiv) return;
+    if (wrapper.scrollTop === 0) {
+      const blocks = Array.from(contentDiv.querySelectorAll<HTMLElement>('[data-line]'));
+      let best: HTMLElement | null = null;
+      for (const b of blocks) {
+        const dl = Number(b.getAttribute('data-line'));
+        if (!Number.isNaN(dl) && dl <= target0) best = b;
+        else if (!Number.isNaN(dl) && dl > target0) break;
+      }
+      if (best) {
+        const wRect = wrapper.getBoundingClientRect();
+        const bRect = best.getBoundingClientRect();
+        wrapper.scrollTo({ top: Math.max(0, bRect.top - wRect.top + wrapper.scrollTop - 12), behavior: 'auto' });
+      }
+    }
+    updateActiveTocHeading();
+  };
+
+  tryScroll();
+  requestAnimationFrame(() => tryScroll());
 }
 
 // ============================================================================
@@ -717,6 +1146,10 @@ function handleSetZoom(payload: SetZoomPayload): void {
   if (container) {
     (container as HTMLElement).style.zoom = String(currentZoomLevel);
   }
+  const sourceContainer = document.getElementById(SOURCE_VIEW_ID);
+  if (sourceContainer) {
+    (sourceContainer as HTMLElement).style.zoom = currentZoomLevel === 1 ? '' : String(currentZoomLevel);
+  }
 }
 
 // ============================================================================
@@ -770,13 +1203,13 @@ function initializeUI(onDownload: ImageContextMenuOptions['onDownload'] = file =
     }
   });
 
-  // Setup keyboard shortcut for TOC drawer (Cmd/Ctrl+B)
+  // Setup keyboard shortcut for TOC drawer/sidebar (Cmd/Ctrl+B)
   document.addEventListener('keydown', (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') {
       e.preventDefault();
       e.stopPropagation();
-      if (usesFloatingToc) {
-        tocPanel?.toggle();
+      if (usesFloatingToc || tocContainerEl) {
+        toggleToc();
       }
     }
   });
@@ -800,11 +1233,7 @@ function initializeUI(onDownload: ImageContextMenuOptions['onDownload'] = file =
       }
       // Anchor links
       else if (href.startsWith('#')) {
-        const targetId = decodeURIComponent(href.slice(1));
-        const targetEl = document.getElementById(targetId);
-        if (targetEl) {
-          targetEl.scrollIntoView({ behavior: 'auto' });
-        }
+        scrollToHeadingImpl(href.slice(1));
       }
       // Relative links (including .md files)
       else {
@@ -849,6 +1278,7 @@ function initializeUI(onDownload: ImageContextMenuOptions['onDownload'] = file =
 
       // Update TOC panel localization
       tocPanel?.updateLocalization();
+      renderDockedToc();
       
       // Reload themes with new locale names
       await loadThemesForSettings();
@@ -941,6 +1371,13 @@ function initializeUI(onDownload: ImageContextMenuOptions['onDownload'] = file =
       }
     });
     document.body.appendChild(tocPanel.getElement());
+  }
+
+  if (tocContainerEl) {
+    renderDockedToc();
+    window.addEventListener('resize', () => {
+      syncTocViewportMode();
+    });
   }
 
   const wrapper = document.getElementById('markdown-wrapper');
@@ -1124,7 +1561,9 @@ function performSearch(query: string, options: SearchOptions): HighlightMatch[] 
     return [];
   }
 
-  const container = document.getElementById('markdown-content');
+  const container = sourceModeActive
+    ? document.getElementById(SOURCE_VIEW_ID)
+    : document.getElementById('markdown-content');
   if (!container) {
     return [];
   }
@@ -1351,6 +1790,19 @@ export const panelActions = {
   getThemeId: () => currentThemeId,
   getZoom: () => Math.round(currentZoomLevel * 100),
   getScrollLine: () => getCurrentScrollLine(),
+  setLayoutMode: (mode: ViewerLayoutMode) => applyLayoutMode(mode),
+  getLayoutMode: () => currentLayoutMode,
+  setSourceMode: (enabled: boolean) => setSourceMode(enabled),
+  toggleSourceMode: () => setSourceMode(!sourceModeActive),
+  isSourceMode: () => sourceModeActive,
+  scrollToLine: (line: number) => scrollToLineImpl(line),
+  scrollToHeading: (fragment: string) => scrollToHeadingImpl(fragment),
+  getRawContent: () => currentDocument.sourceContent,
+  getContentContainer: () => document.getElementById('markdown-content'),
+  setTocVisible: (visible: boolean) => setTocVisible(visible),
+  isTocVisible: () => isTocVisible(),
+  isTocDocked: () => isTocDockedViewport() && dockedTocOpen,
+  isSearchVisible: () => Boolean(searchPanel?.isVisible()),
   getActiveHeading: () => {
     const contentDiv = document.getElementById('markdown-content');
     const wrapper = document.getElementById('markdown-wrapper');
@@ -1370,7 +1822,7 @@ export const panelActions = {
   },
   settings: handleOpenSettings,
   search: handleOpenSearch,
-  toc: () => tocPanel?.toggle(),
+  toc: () => toggleToc(),
   docx: handleExportDocx,
   epub: handleExportEpub,
   html: handleExportHtml,

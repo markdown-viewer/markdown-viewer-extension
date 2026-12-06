@@ -1,34 +1,58 @@
-import { watch, type FSWatcher } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { mkdirSync, watch, type FSWatcher } from 'node:fs';
+import { basename, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { documentRevision, lookup } from '../shared/doc-registry';
 
 const views = new Map<string, ViewWatch>();
+const DEFAULT_WAIT_MS = 2000;
+const DEFAULT_UNAVAILABLE_REFRESH_MS = 30_000;
+
+interface ObservedHandler {
+  changed: (name: string, event: string) => boolean;
+  onModified?: (relName: string) => string | null;
+}
 
 interface ObservedEntry {
   watcher: FSWatcher;
-  matches: Array<(name: string, event: string) => boolean>;
-  roots: Set<string>;
+  handlers: Map<string, ObservedHandler>;
 }
 
 // A token belongs to one listing/workbench view. Replacing a listing wakes any
 // waiting request. Disconnected and hidden views release their subscriptions.
 export class ViewWatch {
   readonly id = randomUUID();
+  private readonly contextId?: string;
   private changes = new AbortController();
   private readonly directories = new Map<string, ObservedEntry>();
   private readonly changedRoots = new Set<string>();
   private readonly modifiedUris = new Set<string>();
+  private agentActivityChanged = false;
+  private agentWatcher?: FSWatcher;
+  private agentWatcherKey = '';
+  private readonly waitMs: number;
+  private readonly unavailableRefreshMs: number;
   private expiry?: NodeJS.Timeout;
   private unavailable = false;
+  private unavailableNotifiedAt = 0;
 
-  constructor() {
+  constructor(options: { contextId?: string; waitMs?: number; unavailableRefreshMs?: number } = {}) {
+    this.contextId = options.contextId;
+    this.waitMs = options.waitMs ?? DEFAULT_WAIT_MS;
+    this.unavailableRefreshMs = options.unavailableRefreshMs ?? DEFAULT_UNAVAILABLE_REFRESH_MS;
     views.set(this.id, this);
     this.touch();
   }
 
-  static get(id: unknown) { return typeof id === 'string' ? views.get(id) : undefined; }
+  static get(id: unknown, contextId: string) {
+    const view = typeof id === 'string' ? views.get(id) : undefined;
+    return view?.contextId === contextId ? view : undefined;
+  }
+
+  static hasForContext(contextId: string) {
+    for (const view of views.values()) if (view.contextId === contextId) return true;
+    return false;
+  }
 
   private touch() {
     clearTimeout(this.expiry);
@@ -38,12 +62,37 @@ export class ViewWatch {
 
   close() {
     clearTimeout(this.expiry);
+    this.agentActivityChanged = false;
+    this.agentWatcher?.close();
+    this.agentWatcher = undefined;
+    this.agentWatcherKey = '';
     this.changes.abort();
     for (const { watcher } of this.directories.values()) watcher.close();
     this.directories.clear();
     this.changedRoots.clear();
     this.modifiedUris.clear();
     views.delete(this.id);
+  }
+
+  observeAgentActivity(dir: string, filename?: string) {
+    const key = `${dir}\0${filename || '*'}`;
+    if (this.agentWatcher && this.agentWatcherKey === key) return;
+    this.agentWatcher?.close();
+    this.agentWatcher = undefined;
+    this.agentWatcherKey = '';
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const watcher = watch(dir, { persistent: false }, (_event, name) => {
+        const strName = typeof name === 'string' ? name : '';
+        if (!strName || (filename ? strName === filename : strName.endsWith('.json'))) {
+          this.agentActivityChanged = true;
+          this.changes.abort();
+        }
+      });
+      watcher.on('error', () => { /* ignore */ });
+      this.agentWatcher = watcher;
+      this.agentWatcherKey = key;
+    } catch { /* ignore */ }
   }
 
   private markChanged(roots?: Set<string>) {
@@ -63,8 +112,8 @@ export class ViewWatch {
   clearRoot(rootId: string) {
     this.changedRoots.delete(rootId);
     for (const [key, entry] of this.directories.entries()) {
-      entry.roots.delete(rootId);
-      if (entry.roots.size === 0) {
+      entry.handlers.delete(rootId);
+      if (entry.handlers.size === 0) {
         entry.watcher.close();
         this.directories.delete(key);
       }
@@ -81,30 +130,30 @@ export class ViewWatch {
     const key = recursive ? `rec:${dir}` : dir;
     const existing = this.directories.get(key);
     if (existing) {
-      existing.matches.push(changed);
-      existing.roots.add(rootId);
+      existing.handlers.set(rootId, { changed, onModified });
       return;
     }
-    const matches = [changed];
-    const roots = new Set([rootId]);
+    const handlers = new Map<string, ObservedHandler>([[rootId, { changed, onModified }]]);
     try {
       const watcher = watch(dir, { persistent: false, recursive }, (event, name) => {
         const strName = typeof name === 'string' ? name : '';
         if (!strName) {
-          if (event === 'rename') this.markChanged(roots);
+          if (event === 'rename') this.markChanged(new Set(handlers.keys()));
           return;
         }
-        if (matches.some(match => match(strName, event))) {
-          this.markChanged(roots);
-          return;
+        const triggeredRoots = new Set<string>();
+        for (const [id, handler] of handlers) {
+          if (handler.changed(strName, event)) {
+            triggeredRoots.add(id);
+          } else if (handler.onModified) {
+            const modifiedAbs = handler.onModified(strName);
+            if (modifiedAbs) this.recordModified(modifiedAbs);
+          }
         }
-        if (onModified) {
-          const modifiedAbs = onModified(strName);
-          if (modifiedAbs) this.recordModified(modifiedAbs);
-        }
+        if (triggeredRoots.size > 0) this.markChanged(triggeredRoots);
       });
       watcher.on('error', () => { this.unavailable = true; });
-      this.directories.set(key, { watcher, matches, roots });
+      this.directories.set(key, { watcher, handlers });
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (recursive && code === 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM') {
@@ -119,7 +168,7 @@ export class ViewWatch {
     }
   };
 
-  async wait(id: string, previous: unknown) {
+  async wait(id: string, previous: unknown, hasPendingUpdate?: () => boolean) {
     this.touch();
     const revision = () => id ? documentRevision(id) : null;
     const signal = this.changes.signal;
@@ -139,16 +188,28 @@ export class ViewWatch {
         } catch { /* timeout below also checks the revision on unwatchable filesystems */ }
       }
       // Subscribe before comparing revisions so an atomic replacement cannot be missed.
-      if (!signal.aborted && revision() === previous) {
-        timer = setTimeout(wake, 2000);
+      if (!signal.aborted && revision() === previous && !hasPendingUpdate?.()) {
+        timer = setTimeout(wake, this.waitMs);
         await change;
       }
       const roots = [...this.changedRoots];
       const modified = [...this.modifiedUris];
-      const listChanged = (roots.length > 0) || (signal.aborted && modified.length === 0) || this.unavailable;
+      const agentChanged = this.agentActivityChanged;
+      let unavailableRefresh = false;
+      if (this.unavailable) {
+        const now = Date.now();
+        if (this.unavailableNotifiedAt === 0 || now - this.unavailableNotifiedAt >= this.unavailableRefreshMs) {
+          this.unavailableNotifiedAt = now;
+          unavailableRefresh = true;
+        }
+      }
+      const listChanged = (roots.length > 0)
+        || (signal.aborted && modified.length === 0 && !agentChanged)
+        || unavailableRefresh;
       if (signal.aborted) {
         this.changedRoots.clear();
         this.modifiedUris.clear();
+        this.agentActivityChanged = false;
         this.changes = new AbortController();
       }
       return { rev: revision(), listChanged, changedRoots: roots, modifiedUris: modified };
@@ -158,8 +219,4 @@ export class ViewWatch {
       fileWatcher?.close();
     }
   }
-}
-
-export function resolveWatchedFile(dir: string, relName: string) {
-  return join(dir, relName);
 }

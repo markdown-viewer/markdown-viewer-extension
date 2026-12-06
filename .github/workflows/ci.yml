@@ -91,11 +91,12 @@ jobs:
       - name: Install PDF text extraction for Antigravity export assertions
         run: command -v pdftotext || (sudo apt-get update -qq && sudo apt-get install -y poppler-utils)
 
-      - name: Build and test Antigravity sidecar
+      - name: Build and test Antigravity plugin
         env:
           MV_E2E_ARTIFACT_DIR: test-results/antigravity-e2e
         run: |
           npm run build:slidev
+          npx tsx slidev-shell/build-themes.ts
           npm run build:antigravity
           npm run test:e2e:antigravity
 

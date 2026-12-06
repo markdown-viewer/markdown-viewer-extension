@@ -1,23 +1,25 @@
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { createInterface } from 'node:readline';
-import { dirname } from 'node:path';
-import { statSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { readFileSync, statSync } from 'node:fs';
 import { ALL_SUPPORTED_EXTENSIONS } from '../../../src/types/formats';
 import { absolute, confined, documentPath, exportFormats, checkFormat, InputError } from '../shared/path-guard';
 import {
-  boundaryRoots, discover, indexRootTree, isArtifactPath, isVisibleDocument, listTreeRoots, matchOpaqueFileInRoots,
+  boundaryRoots, discover, documentDetail, indexRootTree, isArtifactPath, isVisibleDocument, listTreeRoots, matchOpaqueFileInRoots,
   type RootTreeIndex,
   recordArtifactDirectory, remember, rememberWorkspaceForFile, removeWorkspace,
 } from '../shared/context-discovery';
-import { readOrCreateSecret, readState, writeState } from '../shared/state-store';
+import { readOrCreateSecret, readState, stateDir, writeState } from '../shared/state-store';
 import { reveal } from '../shared/reveal-file';
 import { exportHeadlessBatch, themeFor } from '../shared/cli-runner';
 import {
-  addWatchDir, cacheOperation, exportFromContent, exportFromSource,
-  readConfinedLocalFile, readLocalImageChunk, removeWatchDir, revealExport, saveViewerSetting,
-  storageGet, storageRemove, storageSet,
+  addWatchDir, cacheOperation, discoverBookForSource, exportBookPdfFromSummary,
+  exportFromContent, exportFromSource, getDocumentRemarks, readConfinedLocalFile,
+  readLocalImageChunk, removeWatchDir, revealExport, saveDocumentRemarks,
+  saveViewerSetting, searchContent, storageGet, storageRemove, storageSet,
 } from '../shared/viewer-ops';
 import { documentRevision, lookup, register, snapshot } from '../shared/doc-registry';
+import { fetchRemoteImageChunk } from '../shared/remote-image';
 import { readAppHtml, readStaticAsset, readStaticAssetChunk } from './asset-store';
 import { closeDiagramWorker, renderDiagramOnServer } from './diagram-worker';
 import { ViewWatch } from './view-watch';
@@ -27,6 +29,7 @@ const AUX_URI = 'ui://docu-md/aux.html';
 const FILE_URI = 'ui://docu-md/file.html';
 
 // Single-dot extensions supported by Antigravity custom file viewers (.md covers .slides.md).
+// Intentionally excludes .yaml/.yml/.json so generic config files stay in Antigravity's native file view.
 const FILE_VIEWER_EXTENSIONS = [...new Set(
   ALL_SUPPORTED_EXTENSIONS.filter(ext => ext.indexOf('.', 1) === -1),
 )].sort();
@@ -45,10 +48,13 @@ const theme = {
 const tools = [
   {
     name: 'docu_preview',
-    description: 'Open or update a Markdown or diagram document in the interactive docu.md auxiliary pane (auto-opens side pane). Works on both desktop and mobile remote.',
+    description: 'Open or update a Markdown, diagram, Slidev, or OpenAPI document in the interactive docu.md auxiliary pane (auto-opens side pane). Works on both desktop and mobile remote.',
     inputSchema: {
       type: 'object',
-      properties: { file_path, theme, workspace_root },
+      properties: {
+        file_path, theme, workspace_root,
+        user_requested: { type: 'boolean', description: 'Set true only when the user explicitly asks to navigate to this document, including while reading or annotating another file.' },
+      },
       additionalProperties: false,
     },
     _meta: {
@@ -155,6 +161,20 @@ function activeDocument(ctx: SessionContext) {
   return visibleDocument(activeDocByContext.get(ctx.contextId || '__default__'), ctx);
 }
 
+function lookupForContext(id: string, ctx: SessionContext): string {
+  const file = lookup(id);
+  if (!isVisibleDocument(file, ctx)) throw new InputError('Unknown document', 404);
+  return file;
+}
+
+function isVisibleDocId(id: string, ctx: SessionContext): boolean {
+  try {
+    return isVisibleDocument(lookup(id), ctx);
+  } catch {
+    return false;
+  }
+}
+
 function resumeDocument(ctx: SessionContext) {
   if (ctx.contextId) return activeDocument(ctx);
   return visibleDocument(lastActiveDocPath || readState<string>('lastActiveDoc', ''), ctx);
@@ -162,7 +182,65 @@ function resumeDocument(ctx: SessionContext) {
 
 // Later pages share the listing's snapshot until the root refreshes or its watch expires.
 const treeIndexes = new WeakMap<ViewWatch, Map<string, RootTreeIndex>>();
+const watchAgentBaseline = new WeakMap<ViewWatch, number>();
 const TREE_PAGE_BYTES = 768 * 1024;
+
+interface AgentActivityRecord {
+  path: string;
+  conversationId: string;
+  at: number;
+}
+
+interface AgentUpdatedDoc {
+  id: string;
+  name: string;
+  uri: string;
+  detail?: string;
+  at: number;
+}
+
+const agentActivityDir = join(stateDir, 'agent-activity');
+
+function agentActivityFilename(ctx: SessionContext): string {
+  return ctx.conversation
+    ? `conv-${createHash('sha256').update(ctx.conversation).digest('hex')}.json`
+    : 'global.json';
+}
+
+function readAgentActivity(ctx: SessionContext): AgentActivityRecord | null {
+  try {
+    const file = join(agentActivityDir, agentActivityFilename(ctx));
+    const raw = JSON.parse(readFileSync(file, 'utf8')) as unknown;
+    if (!raw || typeof raw !== 'object') return null;
+    const rec = raw as Record<string, unknown>;
+    if (typeof rec.path !== 'string' || !rec.path.trim()) return null;
+    if (typeof rec.at !== 'number' || !Number.isFinite(rec.at) || rec.at <= 0) return null;
+    const conversationId = typeof rec.conversationId === 'string' ? rec.conversationId.trim() : '';
+    return { path: rec.path, conversationId, at: rec.at };
+  } catch {
+    return null;
+  }
+}
+
+function resolveAgentUpdatedDoc(ctx: SessionContext, afterAt: number): AgentUpdatedDoc | null {
+  const activity = readAgentActivity(ctx);
+  if (!activity || activity.at <= afterAt) return null;
+  if (ctx.conversation && activity.conversationId && activity.conversationId !== ctx.conversation) {
+    return null;
+  }
+  const file = visibleDocument(activity.path, ctx);
+  if (!file) return null;
+  const doc = register(file);
+  const detail = documentDetail(file, ctx);
+  return { ...doc, ...(detail ? { detail } : {}), at: activity.at };
+}
+
+function createViewWatch(ctx: SessionContext): ViewWatch {
+  const watch = new ViewWatch({ contextId: ctx.contextId });
+  watch.observeAgentActivity(agentActivityDir, agentActivityFilename(ctx));
+  watchAgentBaseline.set(watch, readAgentActivity(ctx)?.at ?? 0);
+  return watch;
+}
 async function listRootTreeRpc(
   rootId: string,
   ctx: SessionContext,
@@ -208,11 +286,14 @@ function hydrateContexts() {
       && typeof entry.conversation === 'string'
       && Array.isArray(entry.artifactDirs)
     ) {
-      for (const dir of entry.artifactDirs) if (typeof dir === 'string') recordArtifactDirectory(dir);
+      const dirs = entry.artifactDirs.filter((d): d is string => typeof d === 'string' && d.trim().length > 0);
+      for (const dir of dirs) recordArtifactDirectory(dir);
+      const existing = contexts.get(entry.contextId);
+      if (existing && existing.artifactDirs.length > 0 && dirs.length === 0) continue;
       contexts.set(entry.contextId, {
         contextId: entry.contextId,
         conversation: entry.conversation,
-        artifactDirs: entry.artifactDirs.filter((d): d is string => typeof d === 'string'),
+        artifactDirs: dirs,
       });
     }
   }
@@ -236,16 +317,24 @@ function sessionContext(meta: RequestMeta, viewContextId?: unknown): SessionCont
     const lookupId = String(viewContextId ?? '');
     if (!lookupId) return emptyContext;
     const cached = contexts.get(lookupId);
-    if (cached) return cached;
+    if (cached && cached.artifactDirs.length > 0) return cached;
     hydrateContexts();
-    return contexts.get(lookupId) ?? emptyContext;
+    return contexts.get(lookupId) ?? cached ?? emptyContext;
   }
   // Only host metadata can create a binding. A view with no metadata can replay its own handle.
   const key = conversation ? 'conversation:' + conversation : 'directory:' + explicitDir;
   const contextId = createHmac('sha256', contextSecret).update(key).digest('hex');
-  const previous = contexts.get(contextId);
+  let previous = contexts.get(contextId);
+  if (!previous || (!explicitDir && previous.artifactDirs.length === 0)) {
+    hydrateContexts();
+    previous = contexts.get(contextId);
+  }
   if (previous && (!explicitDir || previous.artifactDirs[0] === explicitDir)) return previous;
-  const context = { contextId, conversation, artifactDirs: explicitDir ? [explicitDir] : [] };
+  const context = {
+    contextId,
+    conversation,
+    artifactDirs: explicitDir ? [explicitDir] : (previous?.artifactDirs ?? []),
+  };
   contexts.set(contextId, context);
   if (explicitDir) recordArtifactDirectory(explicitDir);
   persistContext(context);
@@ -283,6 +372,10 @@ async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext):
         'docu_tree_width',
         'docu_tree_expanded',
         'docu_scroll_positions',
+        'docu_smart_follow',
+        'docu_layout_mode',
+        'docu_allow_remote_images',
+        'exportOverwrite',
       ]);
       const savedSettings = (storageData.markdownViewerSettings && typeof storageData.markdownViewerSettings === 'object'
         ? storageData.markdownViewerSettings
@@ -319,13 +412,20 @@ async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext):
 
       let workbench;
       if (mode === 'aux_pane') {
-        ViewWatch.get(p.watchId)?.close();
-        const watch = p.watch === true ? new ViewWatch() : undefined;
+        ViewWatch.get(p.watchId, ctx.contextId)?.close();
+        const watch = p.watch === true ? createViewWatch(ctx) : undefined;
         try {
           const preferred = typeof p.preferDocUri === 'string' ? visibleDocument(p.preferDocUri, ctx) : null;
           const target = preferred || resumeDocument(ctx);
           const { roots, workspaces, watchDirs } = await listTreeRoots(ctx, watch?.observe);
-          workbench = { roots, workspaces, watchDirs, watchId: watch?.id, doc: target ? register(target) : null };
+          workbench = {
+            roots,
+            workspaces,
+            watchDirs,
+            watchId: watch?.id,
+            doc: target ? register(target) : null,
+            agentActivityAt: readAgentActivity(ctx)?.at ?? 0,
+          };
         } catch (error) {
           watch?.close();
           throw error;
@@ -336,16 +436,17 @@ async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext):
     }
     case 'LIST_ROOTS': {
       const watch = p.watch === true
-        ? (ViewWatch.get(p.watchId) || new ViewWatch())
+        ? (ViewWatch.get(p.watchId, ctx.contextId) || createViewWatch(ctx))
         : undefined;
+      watch?.observeAgentActivity(agentActivityDir, agentActivityFilename(ctx));
       const rootInfo = await listTreeRoots(ctx, watch?.observe);
-      data = { ...rootInfo, watchId: watch?.id };
+      data = { ...rootInfo, watchId: watch?.id, agentActivityAt: readAgentActivity(ctx)?.at ?? 0 };
       break;
     }
     case 'LIST_TREE': {
       const rootId = typeof p.root === 'string' ? p.root : '';
       if (!rootId) throw new InputError('Missing root parameter');
-      const watch = p.watchId ? ViewWatch.get(p.watchId) : undefined;
+      const watch = p.watchId ? ViewWatch.get(p.watchId, ctx.contextId) : undefined;
       const cursor = typeof p.cursor === 'string' ? p.cursor : undefined;
       const limit = typeof p.limit === 'number' && Number.isFinite(p.limit) ? Math.floor(p.limit) : undefined;
       const page = await listRootTreeRpc(rootId, ctx, { cursor, limit, watch });
@@ -363,8 +464,8 @@ async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext):
       break;
     }
     case 'LIST_DOCS': {
-      ViewWatch.get(p.watchId)?.close();
-      const watch = p.watch === true ? new ViewWatch() : undefined;
+      ViewWatch.get(p.watchId, ctx.contextId)?.close();
+      const watch = p.watch === true ? createViewWatch(ctx) : undefined;
       try {
         data = { ...await listAppDocs(ctx, watch), watchId: watch?.id };
       } catch (error) {
@@ -374,17 +475,64 @@ async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext):
       break;
     }
     case 'WAIT_FOR_CHANGE': {
-      const watch = ViewWatch.get(p.watchId);
-      data = watch
-        ? await watch.wait(id, p.rev)
-        : { rev: id ? documentRevision(id) : null, listChanged: true, expired: true };
+      const watch = ViewWatch.get(p.watchId, ctx.contextId);
+      watch?.observeAgentActivity(agentActivityDir, agentActivityFilename(ctx));
+      const allowedId = id && isVisibleDocId(id, ctx) ? id : '';
+      const explicitLastAgentAt = typeof p.lastAgentAt === 'number' && Number.isFinite(p.lastAgentAt)
+        ? p.lastAgentAt
+        : undefined;
+      const agentThreshold = explicitLastAgentAt ?? (watch ? (watchAgentBaseline.get(watch) ?? 0) : undefined);
+      const waitRes = watch
+        ? await watch.wait(
+          allowedId,
+          p.rev,
+          agentThreshold !== undefined ? () => resolveAgentUpdatedDoc(ctx, agentThreshold) !== null : undefined,
+        )
+        : { rev: allowedId ? documentRevision(allowedId) : null, listChanged: true, expired: true };
+      const agentUpdatedDoc = agentThreshold !== undefined ? resolveAgentUpdatedDoc(ctx, agentThreshold) : null;
+      if (explicitLastAgentAt === undefined && watch && agentUpdatedDoc) {
+        watchAgentBaseline.set(watch, agentUpdatedDoc.at);
+      }
+      data = { ...waitRes, agentUpdatedDoc };
+      break;
+    }
+    case 'SEARCH_CONTENT': {
+      data = await searchContent(ctx, p);
+      break;
+    }
+    case 'GET_REMARKS': {
+      if (!id) {
+        data = { annotations: [] };
+        break;
+      }
+      const file = lookupForContext(id, ctx);
+      data = getDocumentRemarks(file, ctx);
+      break;
+    }
+    case 'SAVE_REMARKS': {
+      if (!id) throw new InputError('Missing document ID');
+      const file = lookupForContext(id, ctx);
+      data = saveDocumentRemarks(file, ctx, p.annotations, p.append === true);
+      break;
+    }
+    case 'DISCOVER_BOOK': {
+      if (!id) {
+        data = null;
+        break;
+      }
+      data = discoverBookForSource(lookupForContext(id, ctx), ctx);
+      break;
+    }
+    case 'EXPORT_BOOK_PDF': {
+      if (!id) throw new InputError('Missing book summary document ID');
+      data = await exportBookPdfFromSummary(lookupForContext(id, ctx), p);
       break;
     }
     case 'READ_DOC': {
       if (!id) throw new InputError('Missing document ID');
+      const file = lookupForContext(id, ctx);
       const snap = snapshot(id);
       if (p.open) {
-        const file = lookup(id);
         remember(file, ctx);
         recordActiveDoc(ctx, file);
       }
@@ -393,7 +541,7 @@ async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext):
     }
     case 'CHECK_REV': {
       if (!id) throw new InputError('Missing document ID');
-      data = { rev: documentRevision(id) };
+      data = { rev: isVisibleDocId(id, ctx) ? documentRevision(id) : null };
       break;
     }
     case 'READ_ASSET': {
@@ -414,6 +562,7 @@ async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext):
     }
     case 'OPEN_PATH': {
       const file = documentPath(String(p.path || ''));
+      if (!isVisibleDocument(file, ctx)) throw new InputError('Document is not accessible in this session', 403);
       remember(file, ctx);
       recordActiveDoc(ctx, file);
       if (!isArtifactPath(file, ctx)) rememberWorkspaceForFile(file);
@@ -422,7 +571,9 @@ async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext):
     }
     case 'OPEN_RELATIVE': {
       if (!id) throw new InputError('Missing document ID');
-      const target = documentPath(confined(dirname(lookup(id)), String(p.path || ''), boundaryRoots()));
+      const source = lookupForContext(id, ctx);
+      const target = documentPath(confined(dirname(source), String(p.path || ''), boundaryRoots()));
+      if (!isVisibleDocument(target, ctx)) throw new InputError('Document is not accessible in this session', 403);
       remember(target, ctx);
       recordActiveDoc(ctx, target);
       data = register(target);
@@ -456,18 +607,29 @@ async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext):
       data = cacheOperation(p);
       break;
     case 'READ_LOCAL_IMAGE_CHUNK':
-      data = await readLocalImageChunk(lookup(id), p);
+      data = await readLocalImageChunk(lookupForContext(id, ctx), p);
       break;
+    case 'FETCH_REMOTE_IMAGE_CHUNK': {
+      const allowed = storageGet(['docu_allow_remote_images']).docu_allow_remote_images === true
+        || p.userApproved === true;
+      if (!allowed) throw new InputError('Remote image loading is disabled', 403);
+      data = await fetchRemoteImageChunk(String(p.url || ''), {
+        offset: p.offset,
+        maxBytes: p.maxBytes,
+        revision: p.revision,
+      });
+      break;
+    }
     case 'READ_LOCAL_FILE': {
       if (!id) throw new InputError('No backing file path for relative resource', 400);
-      data = readConfinedLocalFile(lookup(id), p.path, p.binary);
+      data = readConfinedLocalFile(lookupForContext(id, ctx), p.path, p.binary);
       break;
     }
     case 'DOWNLOAD_FILE':
     case 'SAVE_EXPORT':
     case 'EXPORT_PDF':
       data = id
-        ? await exportFromSource(type, lookup(id), p)
+        ? await exportFromSource(type, lookupForContext(id, ctx), p)
         : await exportFromContent(type, p);
       break;
     case 'REVEAL':
@@ -503,6 +665,7 @@ async function callTool(name: string, raw: unknown, meta?: RequestMeta): Promise
     return {
       content: [{ type: 'text', text: `Opened ${label} in docu.md` }],
       structuredContent: { mode: 'file', file },
+      _meta: { 'docu-md/contextId': ctx.contextId },
     };
   }
 
@@ -512,6 +675,7 @@ async function callTool(name: string, raw: unknown, meta?: RequestMeta): Promise
   if (args.theme !== undefined && typeof args.theme !== 'string') throw new Error('Invalid theme');
 
   if (name === 'docu_preview') {
+    if (args.user_requested !== undefined && typeof args.user_requested !== 'boolean') throw new Error('Invalid user_requested flag');
     const effectiveTheme = themeFor(args.theme);
     if (args.workspace_root !== undefined && typeof args.workspace_root !== 'string') {
       throw new Error('Invalid workspace_root');
@@ -522,7 +686,6 @@ async function callTool(name: string, raw: unknown, meta?: RequestMeta): Promise
       if (typeof args.file_path !== 'string') throw new Error('Invalid file path');
       const file = documentPath(args.file_path);
       remember(file, ctx);
-      recordActiveDoc(ctx, file);
       if (args.workspace_root || !isArtifactPath(file, ctx)) {
         rememberWorkspaceForFile(file, args.workspace_root as string | undefined);
       }
@@ -539,10 +702,13 @@ async function callTool(name: string, raw: unknown, meta?: RequestMeta): Promise
         docCount = listed.docs.length;
         doc = listed.docs[0] || null;
       }
-      if (doc) recordActiveDoc(ctx, lookup(doc.id));
     }
+    // A mounted viewer acknowledges navigation with READ_DOC(open). A suggested
+    // preview may be declined while the reader is annotating the current file.
+    const deferSelection = ViewWatch.hasForContext(ctx.contextId) && Boolean(activeDocument(ctx));
+    if (doc && !deferSelection) recordActiveDoc(ctx, lookup(doc.id));
     const text = doc
-      ? `Opened ${doc.name} in docu.md.`
+      ? `${deferSelection ? 'Requested preview of' : 'Opened'} ${doc.name} in docu.md.`
       : 'Opened docu.md (no recent documents yet).';
     return {
       content: [{ type: 'text', text }],
@@ -551,6 +717,7 @@ async function callTool(name: string, raw: unknown, meta?: RequestMeta): Promise
         doc,
         theme: args.theme,
         effectiveTheme,
+        ...(args.user_requested === true ? { userRequested: true } : {}),
         ...(docCount !== undefined ? { docCount } : {}),
       },
       _meta: { 'docu-md/contextId': ctx.contextId },
@@ -710,7 +877,7 @@ async function main() {
           }
         };
         const isHeavyExport = toolName === 'docu_export'
-          || (toolName === 'docu_app_rpc' && toolArgs?.type === 'EXPORT_PDF');
+          || (toolName === 'docu_app_rpc' && (toolArgs?.type === 'EXPORT_PDF' || toolArgs?.type === 'EXPORT_BOOK_PDF'));
         if (isHeavyExport) {
           const queued = exportsQueue.then(invoke, invoke);
           exportsQueue = queued;

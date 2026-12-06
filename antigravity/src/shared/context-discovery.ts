@@ -6,7 +6,7 @@ import { homedir } from 'node:os';
 import { promisify } from 'node:util';
 import { isWithinRoot } from '../../../src/utils/local-asset-path';
 import { createHash, randomUUID } from 'node:crypto';
-import { absolute, documentPath, findGitRoot, supported } from './path-guard';
+import { absolute, documentPath, findGitRoot, InputError, isOpenApiDocument, isOpenApiTreeCandidate, supported } from './path-guard';
 import { stateDir, readState, writeState } from './state-store';
 
 const execFileAsync = promisify(execFile);
@@ -164,6 +164,11 @@ function shouldSkipDir(name: string, ignoreGenerated: boolean) {
   return ignoreGenerated && IGNORED_DIRS.has(name);
 }
 
+function isSupportedTreeFile(filePath: string, name: string): boolean {
+  if (supported(name)) return true;
+  return isOpenApiTreeCandidate(name) && isOpenApiDocument(filePath, 1024);
+}
+
 async function scan(dir: string, depth: number, root: string, budget: ScanBudget): Promise<Candidate[]> {
   if (budget.filesFound >= budget.maxFiles || !budget.visible(dir)) return [];
   const files: Candidate[] = [];
@@ -175,13 +180,15 @@ async function scan(dir: string, depth: number, root: string, budget: ScanBudget
       if (!listed) return true;
       const file = join(dir, name);
       if (known.has(name)) return !existsSync(file);
-      if (!name.startsWith('.') && supported(name)) return true;
+      if (!name.startsWith('.') && isSupportedTreeFile(file, name)) return true;
       if (!depth || shouldSkipDir(name, budget.ignoreGenerated)) return false;
       try { return statSync(file).isDirectory(); } catch { return false; }
     });
     const entries = await readdir(dir, { withFileTypes: true });
     for (const entry of entries) {
-      if (entry.isDirectory() || (entry.isFile() && supported(entry.name))) known.add(entry.name);
+      if (entry.isDirectory() || (entry.isFile() && isSupportedTreeFile(join(dir, entry.name), entry.name))) {
+        known.add(entry.name);
+      }
     }
     listed = true;
     for (const entry of entries) {
@@ -194,8 +201,9 @@ async function scan(dir: string, depth: number, root: string, budget: ScanBudget
         continue;
       }
       if (isHidden) continue;
-      if (entry.isFile() && supported(entry.name)) {
+      if (entry.isFile()) {
         const file = join(dir, entry.name);
+        if (!isSupportedTreeFile(file, entry.name)) continue;
         try {
           files.push({ file: await realpath(file), at: (await stat(file)).mtimeMs, root });
           budget.filesFound++;
@@ -273,6 +281,24 @@ function standaloneDetail(file: string, includeGrandparent = false) {
   if (!includeGrandparent) return parent;
   const grand = basename(dirname(dir));
   return grand && grand !== parent ? `${grand}/${parent}` : parent;
+}
+
+export function documentDetail(file: string, options: DiscoverOptions = {}): string {
+  const ownArtifacts = canonicalDirectories(artifactDirectories(options));
+  for (const root of ownArtifacts) {
+    if (isWithinRoot(root, file)) return relativeDetail(root, '', file) || 'Artifacts';
+  }
+  const workspaces = canonicalDirectories(options.workspaceRoots?.length ? options.workspaceRoots : listWorkspaces());
+  const wsLabels = buildRootLabels(workspaces);
+  for (const root of workspaces) {
+    if (isWithinRoot(root, file)) return relativeDetail(root, wsLabels.get(root) || basename(root), file);
+  }
+  const watchedDirs = canonicalDirectories(readState<string[]>('watchDirs', []));
+  const watchLabels = buildRootLabels(watchedDirs);
+  for (const root of watchedDirs) {
+    if (isWithinRoot(root, file)) return relativeDetail(root, watchLabels.get(root) || basename(root), file);
+  }
+  return standaloneDetail(file);
 }
 
 export interface DiscoverOptions {
@@ -455,13 +481,16 @@ async function listGitFiles(rootDir: string, visible: (file: string) => boolean)
     const results: TreeFileEntry[] = [];
     let incomplete = false;
     for (const rawRel of rawEntries) {
-      if (!supported(rawRel)) continue;
+      const isDirect = supported(rawRel);
+      if (!isDirect && !isOpenApiTreeCandidate(rawRel)) continue;
       const abs = join(rootDir, rawRel);
       try {
         const s = await stat(abs);
         if (!s.isFile()) continue;
         const real = await realpath(abs);
+        if (!isWithinRoot(rootDir, real)) continue;
         if (!visible(real)) continue;
+        if (!isDirect && !isOpenApiDocument(real, 1024)) continue;
         results.push({ file: real, rel: toPosix(rawRel), mtime: s.mtimeMs });
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') incomplete = true;
@@ -472,6 +501,8 @@ async function listGitFiles(rootDir: string, visible: (file: string) => boolean)
     return null;
   }
 }
+
+const MAX_NON_RECURSIVE_DIR_WATCHES = 64;
 
 function attachRootRecursiveWatch(
   rootDir: string,
@@ -492,6 +523,9 @@ function attachRootRecursiveWatch(
       return !existsSync(full);
     }
     if (!supported(rel)) {
+      if (isOpenApiTreeCandidate(rel) && existsSync(full) && isOpenApiDocument(full, 1024)) {
+        return true;
+      }
       // A newly created directory might contain supported files.
       if (event === 'rename') {
         try { return statSync(full).isDirectory(); } catch { return false; }
@@ -510,7 +544,42 @@ function attachRootRecursiveWatch(
       return null;
     }
   };
-  observe(rootDir, checkChanged, rootId, true, checkModified);
+  if (process.platform === 'darwin' || process.platform === 'win32') {
+    observe(rootDir, checkChanged, rootId, true, checkModified);
+    return;
+  }
+  // On Linux, fs.watch({ recursive: true }) allocates one inotify watch per subdirectory
+  // including node_modules/.git and can exhaust user watches (ENOSPC). Watch only the
+  // root and discovered document parent directories non-recursively, bounded to a safe cap.
+  const dirPrefixes = new Set<string>(['']);
+  for (const entry of entries) {
+    const parts = entry.rel.split('/');
+    parts.pop();
+    let acc = '';
+    for (const seg of parts) {
+      if (IGNORED_DIRS.has(seg)) break;
+      acc = acc ? `${acc}/${seg}` : seg;
+      dirPrefixes.add(acc);
+    }
+  }
+  const ordered = [...dirPrefixes]
+    .sort((a, b) => (a ? a.split('/').length : 0) - (b ? b.split('/').length : 0) || a.localeCompare(b))
+    .slice(0, MAX_NON_RECURSIVE_DIR_WATCHES);
+  for (const prefix of ordered) {
+    const targetDir = prefix ? join(rootDir, prefix) : rootDir;
+    const withPrefix = (name: string) => {
+      const cleaned = toPosix(name).replace(/^\/+/, '');
+      if (!cleaned) return '';
+      return prefix ? `${prefix}/${cleaned}` : cleaned;
+    };
+    observe(
+      targetDir,
+      (name, event) => checkChanged(withPrefix(name), event),
+      rootId,
+      false,
+      name => checkModified(withPrefix(name)),
+    );
+  }
 }
 
 export async function indexRootTree(
@@ -555,8 +624,11 @@ export async function indexRootTree(
   const rootDir = absolute(rootId);
   const { roots } = await listTreeRoots(options);
   const matchedRoot = roots.find(r => r.id === rootDir);
-  const kind = matchedRoot?.kind || 'watched';
-  const label = matchedRoot?.label || basename(rootDir);
+  if (!matchedRoot) {
+    throw new InputError('Root directory is not registered', 403);
+  }
+  const kind = matchedRoot.kind;
+  const label = matchedRoot.label;
   let index = await listGitFiles(rootDir, visible);
   if (!index) {
     const budget: ScanBudget = { maxFiles: Infinity, filesFound: 0, ignoreGenerated: kind === 'workspace', visible };

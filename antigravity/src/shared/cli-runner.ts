@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { Browser, BrowserType } from 'playwright-core';
 import { stateDir, readState } from './state-store';
 import { InputError, publish, resolveBoundaryRoot, type ExportFormat, type OutputExtension } from './path-guard';
 import { DEFAULT_SETTINGS, normalizeSetting, type SettingTypes } from '../../../src/config/settings.generated';
@@ -139,4 +141,122 @@ export async function exportHeadlessBatch(
   } finally {
     await rm(temp, { recursive: true, force: true });
   }
+}
+
+const BOOK_PDF_LAUNCH_TIMEOUT_MS = 60_000;
+const BOOK_PDF_BROWSER_MISSING = /Executable doesn't exist|is not installed|playwright install|ENOENT/i;
+const MAX_BOOK_HTML_BYTES = 64 * 1024 * 1024;
+
+function loadPlaywrightChromium(): BrowserType {
+  const req = createRequire(import.meta.url);
+  const entry = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolve(entry, 'cli/node_modules/playwright-core'),
+    resolve(entry, '../../mcp/cli/node_modules/playwright-core'),
+    'playwright-core',
+  ];
+  for (const id of candidates) {
+    try {
+      const mod = req(id) as { chromium?: BrowserType };
+      if (mod?.chromium) return mod.chromium;
+    } catch { /* try next */ }
+  }
+  throw new Error('playwright-core is not available for book PDF export');
+}
+
+function bookPdfBrowserLaunchPlan(): Array<{ label: string; options: Record<string, unknown> }> {
+  const requested = (process.env.DOCUMD_CHROME_PATH || process.env.MV_CHROME_EXECUTABLE || '').trim();
+  const fromEnv = String(process.env.DOCUMD_CHROME_ARGS || '').trim();
+  const args = fromEnv ? fromEnv.split(/\s+/) : [];
+  if (!args.includes('--no-sandbox')) args.push('--no-sandbox');
+  const candidates = requested
+    ? [{ label: requested, options: { executablePath: resolve(requested) } }]
+    : [
+      { label: 'bundled Chromium', options: {} },
+      { label: 'installed Chrome', options: { channel: 'chrome' } },
+      { label: 'installed Edge', options: { channel: 'msedge' } },
+    ];
+  return candidates.map(c => ({
+    label: c.label,
+    options: { headless: true, timeout: BOOK_PDF_LAUNCH_TIMEOUT_MS, args, ...c.options },
+  }));
+}
+
+async function renderStandaloneHtmlToPdf(html: string, outputPath: string): Promise<void> {
+  if (typeof html !== 'string' || !html.trim()) {
+    throw new InputError('Missing standalone book HTML content');
+  }
+  if (Buffer.byteLength(html, 'utf8') > MAX_BOOK_HTML_BYTES) {
+    throw new InputError('Book HTML exceeds maximum allowed size', 413);
+  }
+  const chromium = loadPlaywrightChromium();
+  const plan = bookPdfBrowserLaunchPlan();
+  const failures: string[] = [];
+  let launched: Browser | null = null;
+  for (const attempt of plan) {
+    try {
+      launched = await chromium.launch(attempt.options);
+      break;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message.split('\n')[0] : String(error);
+      if (!BOOK_PDF_BROWSER_MISSING.test(msg)) failures.push(`${attempt.label}: ${msg}`);
+    }
+  }
+  if (!launched) {
+    const detail = failures.length ? ` (${failures.join('; ')})` : '';
+    throw new Error(
+      `Book PDF export requires Chrome, Chromium, or Edge on the host (set DOCUMD_CHROME_PATH to specify a browser)${detail}`,
+    );
+  }
+  try {
+    const context = await launched.newContext({
+      viewport: { width: 1200, height: 900 },
+      serviceWorkers: 'block',
+      offline: true,
+    });
+    await context.routeWebSocket('**/*', socket => socket.close());
+    await context.route('**/*', route => {
+      const url = route.request().url();
+      if (url.startsWith('data:') || url.startsWith('about:') || url.startsWith('blob:')) {
+        return route.continue();
+      }
+      return route.abort('blockedbyclient');
+    });
+    const page = await context.newPage();
+    await page.setContent(html, { waitUntil: 'load', timeout: 60_000 });
+    await page.evaluate(async () => {
+      if (document.fonts?.ready) {
+        await Promise.race([
+          document.fonts.ready,
+          new Promise<void>(r => setTimeout(r, 3000)),
+        ]);
+      }
+    }).catch(() => {});
+    await page.emulateMedia({ media: 'print' });
+    await page.pdf({
+      path: outputPath,
+      format: 'A4',
+      printBackground: true,
+      preferCSSPageSize: true,
+    });
+  } finally {
+    await launched.close().catch(() => {});
+  }
+}
+
+export function exportBookPdf(
+  source: string,
+  dir: string,
+  html: string,
+  filename = source,
+  overwrite = true,
+): Promise<string> {
+  return saveExport(
+    source,
+    dir,
+    'pdf',
+    output => renderStandaloneHtmlToPdf(html, output),
+    filename,
+    overwrite,
+  );
 }
