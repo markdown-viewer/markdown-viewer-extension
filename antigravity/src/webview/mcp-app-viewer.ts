@@ -2384,14 +2384,14 @@ async function start() {
         const res = await appRpc<{ annotations?: RemarkAnnotation[] }>('GET_REMARKS', {}, docId);
         return Array.isArray(res?.annotations) ? res.annotations : [];
       },
-      save: async (docKey: string, annotations: RemarkAnnotation[]) => {
+      save: async (docKey, annotations, changes) => {
         const docId = resolveDocIdForRemarkKey(docKey);
         if (!docId) {
           if (annotations.length > 0) ephemeralRemarks.set(docKey, annotations.map(a => ({ ...a })));
           else ephemeralRemarks.delete(docKey);
           return;
         }
-        await appRpc('SAVE_REMARKS', { annotations }, docId);
+        await appRpc('SAVE_REMARKS', { changes }, docId);
       },
     },
     storage: {
@@ -2422,7 +2422,7 @@ async function start() {
       badge.textContent = count > 0 ? String(count) : '';
       badge.hidden = count <= 0;
     },
-    onStatus: message => showStatusText(message, true, 5000),
+    onStatus: (message, persist) => showStatusText(message, true, persist ? undefined : 5000),
   });
 
   // Persist scroll position incrementally and track manual user scroll for Smart Agent Follow lock.

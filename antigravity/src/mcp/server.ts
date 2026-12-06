@@ -135,14 +135,14 @@ type SessionContext = { contextId: string; conversation: string; artifactDirs: s
 type PersistedContext = SessionContext & { updatedAt: number };
 const MAX_PERSISTED_CONTEXTS = 64;
 const contexts = new Map<string, SessionContext>();
-const activeDocByContext = new Map<string, string>();
+const activeDocByContext = new Map<string, { file: string; confirmed: boolean }>();
 let lastActiveDocPath: string | null = null;
 const contextSecret = readOrCreateSecret('context-secret');
 const emptyContext: SessionContext = { contextId: '', conversation: '', artifactDirs: [] };
 
-function recordActiveDoc(ctx: SessionContext, file: string) {
+function recordActiveDoc(ctx: SessionContext, file: string, confirmed = true) {
   const key = ctx.contextId || '__default__';
-  activeDocByContext.set(key, file);
+  activeDocByContext.set(key, { file, confirmed });
   if (!isArtifactPath(file, ctx)) {
     lastActiveDocPath = file;
     try { writeState('lastActiveDoc', file); } catch { /* ignore */ }
@@ -158,7 +158,7 @@ function visibleDocument(candidate: string | undefined | null, ctx: SessionConte
 }
 
 function activeDocument(ctx: SessionContext) {
-  return visibleDocument(activeDocByContext.get(ctx.contextId || '__default__'), ctx);
+  return visibleDocument(activeDocByContext.get(ctx.contextId || '__default__')?.file, ctx);
 }
 
 function lookupForContext(id: string, ctx: SessionContext): string {
@@ -512,7 +512,7 @@ async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext):
     case 'SAVE_REMARKS': {
       if (!id) throw new InputError('Missing document ID');
       const file = lookupForContext(id, ctx);
-      data = saveDocumentRemarks(file, ctx, p.annotations, p.append === true);
+      data = await saveDocumentRemarks(file, ctx, p);
       break;
     }
     case 'DISCOVER_BOOK': {
@@ -703,10 +703,10 @@ async function callTool(name: string, raw: unknown, meta?: RequestMeta): Promise
         doc = listed.docs[0] || null;
       }
     }
-    // A mounted viewer acknowledges navigation with READ_DOC(open). A suggested
-    // preview may be declined while the reader is annotating the current file.
-    const deferSelection = ViewWatch.hasForContext(ctx.contextId) && Boolean(activeDocument(ctx));
-    if (doc && !deferSelection) recordActiveDoc(ctx, lookup(doc.id));
+    // The last acknowledged selection survives a hidden view's watch expiry.
+    // A conversation with no viewer acknowledgement uses its latest preview.
+    const deferSelection = activeDocByContext.get(ctx.contextId || '__default__')?.confirmed === true;
+    if (doc && !deferSelection) recordActiveDoc(ctx, lookup(doc.id), false);
     const text = doc
       ? `${deferSelection ? 'Requested preview of' : 'Opened'} ${doc.name} in docu.md.`
       : 'Opened docu.md (no recent documents yet).';

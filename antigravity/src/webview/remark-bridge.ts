@@ -13,6 +13,12 @@ import {
   type RemarkColor,
 } from '../../../src/ui/remark-utils';
 
+export interface RemarkChange {
+  id: string;
+  before: RemarkAnnotation | null;
+  after: RemarkAnnotation | null;
+}
+
 export interface AntigravityRemarkBridgeOptions {
   getContainer: () => HTMLElement | null;
   getRawMarkdown: () => string;
@@ -22,7 +28,7 @@ export interface AntigravityRemarkBridgeOptions {
   onRequestConfirmLocalDoc?: () => void;
   remarksStore: {
     get: (docKey: string) => Promise<RemarkAnnotation[]>;
-    save: (docKey: string, annotations: RemarkAnnotation[]) => Promise<void>;
+    save: (docKey: string, annotations: RemarkAnnotation[], changes: RemarkChange[]) => Promise<void>;
   };
   storage: {
     get: (keys: string | string[]) => Promise<Record<string, unknown>>;
@@ -35,7 +41,7 @@ export interface AntigravityRemarkBridgeOptions {
   onSendMessage?: (text: string) => Promise<void>;
   onModeChange?: (active: boolean) => void;
   onCountChange?: (count: number) => void;
-  onStatus?: (message: string) => void;
+  onStatus?: (message: string, persist?: boolean) => void;
 }
 
 export interface AntigravityRemarkBridge {
@@ -126,7 +132,7 @@ function sanitizeAnnotation(raw: unknown): RemarkAnnotation | null {
     ? o.color as RemarkColor
     : 'yellow';
   const note = typeof o.note === 'string' ? o.note : '';
-  const timestamp = Number.isFinite(Number(o.timestamp)) ? Number(o.timestamp) : Date.now();
+  const timestamp = Number.isFinite(Number(o.timestamp)) ? Number(o.timestamp) : 0;
   const blockId = typeof o.blockId === 'string' && o.blockId ? o.blockId : undefined;
   return blockId
     ? { id, startLine, endLine, selectedText, note, color, timestamp, blockId }
@@ -141,6 +147,20 @@ function sanitizeAnnotations(raw: unknown): RemarkAnnotation[] {
     if (ann) result.push(ann);
   }
   return result;
+}
+
+// Compare the view's own last acknowledged snapshot. Remote additions the view
+// has never loaded must not be interpreted as deletions.
+function diffRemarks(base: Map<string, RemarkAnnotation>, desired: RemarkAnnotation[]): RemarkChange[] {
+  const changes: RemarkChange[] = [];
+  const next = new Map(desired.map(note => [note.id, note]));
+  for (const [id, before] of base) {
+    const after = next.get(id) ?? null;
+    if (JSON.stringify(sanitizeAnnotation(before)) !== JSON.stringify(after)) changes.push({ id, before, after });
+    next.delete(id);
+  }
+  for (const [id, after] of next) changes.push({ id, before: null, after });
+  return changes;
 }
 
 function normalizeWhitespace(text: string): string {
@@ -301,6 +321,7 @@ export function createAntigravityRemarkBridge(
 
   // ─── Per-document isolated remarksStore adapter (no global RMW) ───────────
   const pendingByDocKey = new Map<string, { annotations: RemarkAnnotation[]; version: number }>();
+  const baseByDocKey = new Map<string, Map<string, RemarkAnnotation>>();
   let versionCounter = 0;
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let writeChain: Promise<void> = Promise.resolve();
@@ -328,13 +349,22 @@ export function createAntigravityRemarkBridge(
     writeChain = writeChain.then(async () => {
       for (const item of batch) {
         try {
-          await options.remarksStore.save(item.docKey, item.annotations);
+          if (pendingByDocKey.get(item.docKey)?.version !== item.version) continue;
+          const base = baseByDocKey.get(item.docKey) ?? new Map<string, RemarkAnnotation>();
+          const changes = diffRemarks(base, item.annotations);
+          if (changes.length) await options.remarksStore.save(item.docKey, item.annotations, changes);
+          for (const { id, after } of changes) {
+            if (after) base.set(id, after);
+            else base.delete(id);
+          }
+          baseByDocKey.set(item.docKey, base);
           const current = pendingByDocKey.get(item.docKey);
           if (current && current.version === item.version) {
             pendingByDocKey.delete(item.docKey);
           }
-        } catch {
-          // On save failure, preserve pending entry in memory and never clobber or wipe state
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          options.onStatus?.(`Remarks for ${item.docKey} are unsaved. ${reason} Copy your draft before reloading this view.`, true);
         }
       }
     });
@@ -375,12 +405,21 @@ export function createAntigravityRemarkBridge(
 
         try {
           const loaded = await options.remarksStore.get(key);
-          const sanitized = sanitizeAnnotations(loaded);
+          const sanitized: RemarkAnnotation[] = [];
+          const base = new Map<string, RemarkAnnotation>();
+          for (const original of loaded) {
+            const clean = sanitizeAnnotation(original);
+            if (!clean) continue;
+            base.set(clean.id, original);
+            sanitized.push(clean);
+          }
+          baseByDocKey.set(key, base);
           if (sanitized.length > 0) {
             out[key] = sanitized;
           }
         } catch {
-          // Keep read failures non-fatal to the viewer
+          // The UI starts empty on a failed read. It can only propose additions.
+          baseByDocKey.delete(key);
         }
       }
 

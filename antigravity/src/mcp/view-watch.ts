@@ -49,11 +49,6 @@ export class ViewWatch {
     return view?.contextId === contextId ? view : undefined;
   }
 
-  static hasForContext(contextId: string) {
-    for (const view of views.values()) if (view.contextId === contextId) return true;
-    return false;
-  }
-
   private touch() {
     clearTimeout(this.expiry);
     this.expiry = setTimeout(() => this.close(), 30_000);

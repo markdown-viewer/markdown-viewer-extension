@@ -5,6 +5,8 @@ import { mkdtemp, open, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
+import { lock } from 'proper-lockfile';
 import { ALL_SUPPORTED_EXTENSIONS } from '../../../src/types/formats';
 import { hasHiddenPathSegment, isWithinRoot } from '../../../src/utils/local-asset-path';
 import {
@@ -356,41 +358,71 @@ export function getDocumentRemarks(file: string, ctx: RemarksContext): { annotat
   }
 }
 
-export function saveDocumentRemarks(
-  file: string,
-  ctx: RemarksContext,
-  annotationsInput: unknown,
-  append = false,
-): { ok: true; count: number } {
-  if (!Array.isArray(annotationsInput)) {
-    throw new InputError('Expected annotations array');
-  }
-  let annotations = annotationsInput;
-  if (append) {
-    const saved = getDocumentRemarks(file, ctx).annotations;
-    const ids = new Set(saved.map(a => (a as { id?: string } | null)?.id));
-    annotations = [...saved];
-    for (const note of annotationsInput) {
-      if (typeof note?.id !== 'string' || !note.id) throw new InputError('Missing annotation ID');
-      if (!ids.has(note.id)) annotations.push(note);
-      ids.add(note.id);
+function remarkId(note: unknown): string {
+  const id = (note as { id?: unknown } | null)?.id;
+  if (typeof id !== 'string' || !id.length) throw new InputError('Missing annotation ID');
+  return id;
+}
+
+function mergeDocumentRemarks(stored: unknown[], payload: Params): unknown[] {
+  const byId = new Map(stored.map(note => [remarkId(note), note]));
+  const conflict = (id: string) => new InputError(`Remark conflict: another view changed "${id}".`, 409);
+  if (payload.changes !== undefined) {
+    const changes = payload.changes;
+    if (!Array.isArray(changes) || changes.length > MAX_REMARKS_PER_DOC * 2) throw new InputError('Invalid remark changes');
+    const seen = new Set<string>();
+    for (const change of changes) {
+      const id = remarkId(change);
+      const { before, after } = change;
+      if (seen.has(id) || (before === null && after === null)
+        || (before !== null && remarkId(before) !== id) || (after !== null && remarkId(after) !== id)) {
+        throw new InputError('Invalid remark change');
+      }
+      seen.add(id);
+      const current = byId.get(id) ?? null;
+      if (isDeepStrictEqual(current, after)) continue; // Retry after a lost acknowledgement.
+      if (!isDeepStrictEqual(current, before)) throw conflict(id);
+      if (after === null) byId.delete(id);
+      else byId.set(id, after);
+    }
+  } else {
+    // Earlier clients have no preconditions. Accept additions and identical retries;
+    // a missing ID in such a snapshot is not sufficient evidence of a deletion.
+    const notes = payload.annotations;
+    if (!Array.isArray(notes) || notes.length > MAX_REMARKS_PER_DOC) throw new InputError('Invalid annotations');
+    const append = payload.append === true;
+    if (!notes.length && stored.length && !append) throw new InputError('Reload docu.md before deleting remarks.', 409);
+    for (const note of notes) {
+      const id = remarkId(note);
+      if (!byId.has(id)) byId.set(id, note);
+      else if (!append && !isDeepStrictEqual(byId.get(id), note)) throw conflict(id);
     }
   }
-  if (annotations.length > MAX_REMARKS_PER_DOC) {
-    throw new InputError('Too many annotations');
-  }
+  if (byId.size > MAX_REMARKS_PER_DOC) throw new InputError('Too many annotations');
+  return [...byId.values()];
+}
+
+export async function saveDocumentRemarks(file: string, ctx: RemarksContext, payload: Params) {
   const target = remarksFilePath(file, ctx);
-  // An empty document entry also records deletion of any legacy annotations.
   const dir = dirname(target);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const temp = join(dir, `.${randomUUID()}.tmp`);
+  // Separate host processes can share this state directory. Serialize the
+  // comparison and rename together, including first write / legacy migration.
+  const release = await lock(target, {
+    realpath: false, retries: { retries: 30, minTimeout: 20, maxTimeout: 500, randomize: true },
+  });
   try {
-    writeFileSync(temp, JSON.stringify(annotations), { mode: 0o600, flag: 'wx' });
-    renameSync(temp, target);
-  } finally {
-    rmSync(temp, { force: true });
-  }
-  return { ok: true, count: annotations.length };
+    const stored = getDocumentRemarks(file, ctx).annotations;
+    const annotations = mergeDocumentRemarks(stored, payload);
+    if (!isDeepStrictEqual(stored, annotations)) {
+      const temp = join(dir, `.${randomUUID()}.tmp`);
+      try {
+        writeFileSync(temp, JSON.stringify(annotations), { mode: 0o600, flag: 'wx' });
+        renameSync(temp, target);
+      } finally { rmSync(temp, { force: true }); }
+    }
+    return { ok: true, count: annotations.length };
+  } finally { await release(); }
 }
 
 export interface ContentSearchMatch {

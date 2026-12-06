@@ -1556,7 +1556,7 @@ test('Phase 2 + P1/P2: Server-isolated Remarks, 1-based L5 pills, shifted/delete
   assert.deepEqual(publicSettings.structuredContent.data, { selectedTheme: 'default' });
   assert.equal((await scopedRpc('STORAGE_SET', ctxB, { items: { docu_remarks_v1: {} } })).isError, true);
   assert.equal((await scopedRpc('STORAGE_REMOVE', ctxB, { keys: ['docu_remarks_v1'] })).isError, true);
-  await scopedRpc('SAVE_REMARKS', ctxA, { annotations: [] });
+  await scopedRpc('SAVE_REMARKS', ctxA, { changes: [{ id: legacyNote.id, before: legacyNote, after: null }] });
   assert.deepEqual((await scopedRpc('GET_REMARKS', ctxA)).structuredContent.data.annotations, []);
 
   const saveArtRes = (await server.send('tools/call', {
@@ -2741,4 +2741,148 @@ test('Phase 3: Heading hover # copy-anchor links (confirmed vs unconfirmed opaqu
   assert.ok(bounded.getStats().peakInFlight <= 4);
   await page.close();
   assert.deepEqual(pageErrors, []);
+});
+
+test('confirmed export selection survives watch expiry and headless previews still follow requests', { timeout: 90000 }, async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'docu-confirmed-export-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const a = path.join(root, 'alpha.md');
+  const b = path.join(root, 'beta.md');
+  await fs.writeFile(a, '# Alpha after expiry');
+  await fs.writeFile(b, '# Beta after switch');
+  const server = startMcpServer(t, { ...process.env, DOCU_MD_STATE_DIR: path.join(root, 'state') });
+  await server.send('initialize', uiInit);
+  const call = async <T>(name: string, args: Record<string, unknown>, conversation = 'reader') => {
+    const { result } = await server.send('tools/call', {
+      name, arguments: args, _meta: { 'antigravity.google/conversation_id': conversation },
+    });
+    const res = result as { isError?: boolean; structuredContent: T };
+    assert.ok(!res.isError, JSON.stringify(res));
+    return res.structuredContent;
+  };
+  const preview = (file: string, conversation?: string) => call<{ doc: { id: string } }>('docu_preview', { file_path: file }, conversation);
+  const rpc = async <T>(type: string, payload: Record<string, unknown>, docId?: string) =>
+    (await call<{ data: T }>('docu_app_rpc', { type, payload, docId })).data;
+  const alpha = await preview(a);
+  const { workbench } = await rpc<{ workbench: { watchId: string } }>('BOOT', { mode: 'aux_pane', watch: true });
+  await rpc('READ_DOC', { open: true }, alpha.doc.id);
+  await new Promise(resolve => setTimeout(resolve, 31000));
+  assert.equal((await rpc<{ expired: boolean }>('WAIT_FOR_CHANGE', { watchId: workbench.watchId })).expired, true);
+  const beta = await preview(b);
+  const resumed = await rpc<{ workbench: { doc: { uri: string } } }>('BOOT', { mode: 'aux_pane', watch: false });
+  assert.equal(resumed.workbench.doc.uri, pathToFileURL(a).href);
+  assert.equal((await call<{ source: string }>('docu_export', { formats: ['html'] })).source, a);
+  assert.match(await fs.readFile(path.join(root, 'alpha.html'), 'utf8'), /Alpha after expiry/);
+  await rpc('READ_DOC', { open: true }, beta.doc.id);
+  assert.equal((await call<{ source: string }>('docu_export', { formats: ['html'] })).source, b);
+  await preview(a, 'headless');
+  await preview(b, 'headless');
+  assert.equal((await call<{ source: string }>('docu_export', { formats: ['html'] }, 'headless')).source, b);
+});
+
+test('concurrent remark views preserve independent edits and report same-remark conflicts', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'docu-concurrent-remarks-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const file = path.join(root, 'notes.md');
+  await fs.writeFile(file, '# Review');
+  const connect = async () => {
+    const server = startMcpServer(t, { ...process.env, DOCU_MD_STATE_DIR: path.join(root, 'state') });
+    await server.send('initialize', uiInit);
+    const preview = (await server.send('tools/call', { name: 'docu_preview', arguments: { file_path: file } })).result as {
+      structuredContent: { doc: { id: string } };
+    };
+    return async (type: string, payload = {}) => (await server.send('tools/call', {
+      name: 'docu_app_rpc', arguments: { type, payload, docId: preview.structuredContent.doc.id },
+    })).result as { isError?: boolean; content: Array<{ text: string }>; structuredContent: { data: { annotations: Array<{ id: string; note: string }> } } };
+  };
+  const first = await connect();
+  const second = await connect();
+  const note = (id: string) => ({ id, note: id, selectedText: 'Review', startLine: 0, endLine: 0, color: 'yellow', timestamp: 1 });
+  const a = note('a'), b = note('b');
+  const list = async () => (await first('GET_REMARKS')).structuredContent.data.annotations;
+  assert.deepEqual(await list(), []);
+  assert.deepEqual((await second('GET_REMARKS')).structuredContent.data.annotations, []);
+  const saves = await Promise.all([
+    first('SAVE_REMARKS', { changes: [{ id: 'a', before: null, after: a }] }),
+    second('SAVE_REMARKS', { changes: [{ id: 'b', before: null, after: b }] }),
+  ]);
+  for (const save of saves) assert.ok(!save.isError, JSON.stringify(save.content));
+  assert.deepEqual((await list()).map((r: { id: string }) => r.id).sort(), ['a', 'b']);
+  const edited = { ...a, note: 'changed in first view' };
+  const edit = { id: 'a', before: a, after: edited };
+  const removeB = { id: 'b', before: b, after: null };
+  await Promise.all([first('SAVE_REMARKS', { changes: [edit] }), second('SAVE_REMARKS', { changes: [removeB] })]);
+  assert.deepEqual(await list(), [edited]);
+  assert.ok(!(await first('SAVE_REMARKS', { changes: [edit, removeB] })).isError, 'Lost-response retry is idempotent');
+  for (const after of [{ ...a, note: 'changed in second view' }, null]) {
+    const stale = await second('SAVE_REMARKS', { changes: [
+      { id: 'b', before: null, after: b }, { id: 'a', before: a, after },
+    ] });
+    assert.ok(stale.isError);
+    assert.match(stale.content[0].text, /conflict/i);
+    assert.deepEqual(await list(), [edited], 'Conflict must not partially apply the batch');
+  }
+  // An older open iframe can still add a note. Its stale snapshot cannot remove another view's note.
+  assert.ok(!(await second('SAVE_REMARKS', { annotations: [b] })).isError);
+  assert.deepEqual(await list(), [edited, b]);
+  assert.ok((await second('SAVE_REMARKS', { annotations: [a] })).isError);
+  assert.ok((await second('SAVE_REMARKS', { annotations: [] })).isError);
+  assert.deepEqual(await list(), [edited, b]);
+});
+
+test('two open Remark sidebars save different notes and keep a conflicting draft visible', { timeout: 60000 }, async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'docu-two-sidebars-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const file = path.join(root, 'review.md');
+  await fs.writeFile(file, '# Review\n\nFirst paragraph.\n\nSecond paragraph.');
+  const server = startMcpServer(t, { ...process.env, DOCU_MD_STATE_DIR: path.join(root, 'state') });
+  await server.send('initialize', uiInit);
+  const preview = (await server.send('tools/call', { name: 'docu_preview', arguments: { file_path: file } })).result as {
+    structuredContent: { doc: { id: string } };
+  };
+  const rpc = async (type: string, payload = {}) => (await server.send('tools/call', {
+    name: 'docu_app_rpc', arguments: { type, payload, docId: preview.structuredContent.doc.id },
+  })).result as { isError?: boolean; structuredContent: { data: { annotations: Array<{ id: string; note: string }> } } };
+  const notes = ['First paragraph.', 'Second paragraph.'].map((selectedText, i) => ({
+    id: 'note-' + i, note: 'Original ' + i, selectedText, startLine: 2 + i * 2, endLine: 2 + i * 2, color: 'yellow', timestamp: 1,
+  }));
+  assert.ok(!(await rpc('SAVE_REMARKS', { annotations: notes })).isError);
+  const resource = (await server.send('resources/read', { uri: 'ui://docu-md/aux.html' })).result as {
+    contents: Array<{ text: string }>;
+  };
+  async function openSidebar() {
+    const page = await browserPage(t, { width: 1100, height: 800 });
+    const errors: string[] = [];
+    page.on('pageerror', error => errors.push(error.message));
+    let saved: ((result: unknown) => void) | undefined;
+    const client = createBoundedMcpCaller(server, { onAfterCall: (_name, args, result) => {
+      if (args.type === 'SAVE_REMARKS') { saved?.(result); saved = undefined; }
+    } });
+    await page.exposeFunction('__mcpCallTool', client.call);
+    await mountApp(page, resource.contents[0].text, { toolResult: preview });
+    const frame = page.frameLocator('#app');
+    await frame.getByRole('heading', { name: 'Review', exact: true }).waitFor();
+    await frame.locator('#remark').click();
+    const editor = (id: number) => frame.locator(`[data-ann-id="note-${id}"] .remark-sidebar-note-editor`);
+    await editor(1).waitFor();
+    return { page, errors, frame, editor, async edit(id: number, text: string) {
+      const ack = new Promise(resolve => { saved = resolve; });
+      await editor(id).fill(text);
+      await editor(id).blur();
+      await ack;
+    } };
+  }
+  const first = await openSidebar();
+  const second = await openSidebar();
+  await first.edit(0, 'Edited by first reader');
+  await second.edit(1, 'Edited by second reader');
+  const expected = ['Edited by first reader', 'Edited by second reader'];
+  const read = async () => (await rpc('GET_REMARKS')).structuredContent.data.annotations.map(n => n.note);
+  assert.deepEqual(await read(), expected);
+  await second.edit(0, 'My unsaved draft');
+  await second.frame.locator('#status').filter({ hasText: 'Remark conflict' }).waitFor();
+  assert.equal(await second.editor(0).inputValue(), 'My unsaved draft');
+  assert.deepEqual(await read(), expected);
+  await Promise.all([first.page.close(), second.page.close()]);
+  assert.deepEqual([...first.errors, ...second.errors], []);
 });

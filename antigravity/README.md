@@ -26,6 +26,7 @@ To distribute, run `npm run build:antigravity -- --pack` and unpack the archive 
   - Wide viewports (`>= 1080px`) provide a collapsible File Tree drawer, centered publication page with persisted **Normal / Narrow / Fullscreen** layout presets, and a pinned right scroll-spy **TOC** sidebar (adapting cleanly to a floating drawer on narrow viewports).
   - Includes unified breadcrumbs / fuzzy switcher (`Cmd/Ctrl+K`), Back/Forward history (`Alt+Left` / `Alt+Right`) with scroll restoration, inline line-numbered **Raw Source** toggle, heading hover `#` copy-anchor links, in-page search (`Cmd/Ctrl+F`), and **workspace full-text content search** (`git grep` with bounded async JS fallback and strict session artifact isolation).
 - **Remark Mode Agent Closed Loop:**
+  - Each view saves changes by remark ID. Concurrent edits to different remarks are merged. If two views edit the same remark, the second view shows a conflict and keeps its draft available to copy before reloading.
   - Annotate rendered blocks with color highlights and notes using unified **1-based** line numbers (`L5` / `#L5-L5`), automatic anchor relocation on shifted edits, and stale-anchor protection on rewritten text.
   - Remarks persist atomically per document (`remarks/doc-<sha256>.json`) with per-session isolation for conversation artifacts (`remarks/ctx-<contextId>/<sha256>.json`), and can be sent directly via **Attach to Next Message** (`updateModelContext`) or **Send Review to Agent** (`sendMessage`).
 - **GitBook `SUMMARY.md` Navigation & Whole-Book Export:**

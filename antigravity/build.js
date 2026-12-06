@@ -55,6 +55,8 @@ await build({
   format: 'esm',
   platform: 'node',
   target: 'node22',
+  // Bundled CommonJS dependencies use require for Node built-ins.
+  banner: { js: "import { createRequire as makeRequire } from 'node:module'; const require = makeRequire(import.meta.url);" },
   external: ['playwright-core'],
 });
 

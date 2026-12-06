@@ -16,6 +16,7 @@ description: Preview Markdown, diagrams (Mermaid/PlantUML/Graphviz/Vega/Draw.io)
 ## Exporting Documents (`docu_export`)
 - Call `docu_export` with `formats` (`docx`, `pdf`, `epub`, `html`; defaults to `['docx']`). You can pass multiple formats in a single call to share one browser session.
 - `file_path` is **optional**: if the user says "export the document on the right" / "把右边这个导出成 Word/PDF", omit `file_path` and `docu_export` automatically exports the document currently open in `docu.md`.
+- In a running MCP session the last document opened by the viewer stays selected while the pane is hidden. A session used only through tools exports its most recent preview.
 - `overwrite` defaults to `true` (replaces an existing output file of the same name instead of piling up `report (1).docx`, `(2)`). Set `overwrite: false` only if the user explicitly asks to keep older copies.
 - Saves beside the source file unless `output_dir` is provided. Enable `reveal: true` only when the user explicitly asks to reveal/open the exported file in Finder/Explorer.
 - Return the exported file path(s) reported by the tool.
