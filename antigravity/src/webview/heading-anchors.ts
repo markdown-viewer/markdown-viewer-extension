@@ -25,7 +25,9 @@ function ensureHeadingAnchorStyles(): void {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      margin-left: 0.35em;
+      float: inline-end;
+      position: relative;
+      margin-block-start: -2em;
       padding: 0 0.2em;
       min-width: 1.1em;
       height: 1.1em;
@@ -47,16 +49,20 @@ function ensureHeadingAnchorStyles(): void {
     .${ANCHOR_CLASS}.is-copied::before {
       content: "\\2713";
     }
-    h1:hover > .${ANCHOR_CLASS},
-    h2:hover > .${ANCHOR_CLASS},
-    h3:hover > .${ANCHOR_CLASS},
-    h4:hover > .${ANCHOR_CLASS},
-    h5:hover > .${ANCHOR_CLASS},
-    h6:hover > .${ANCHOR_CLASS},
+    h1:hover + .${ANCHOR_CLASS},
+    h2:hover + .${ANCHOR_CLASS},
+    h3:hover + .${ANCHOR_CLASS},
+    h4:hover + .${ANCHOR_CLASS},
+    h5:hover + .${ANCHOR_CLASS},
+    h6:hover + .${ANCHOR_CLASS},
     .${ANCHOR_CLASS}:hover,
     .${ANCHOR_CLASS}:focus-visible,
     .${ANCHOR_CLASS}.is-copied {
       opacity: 1;
+    }
+    .${ANCHOR_CLASS}:focus-visible {
+      outline: 2px solid currentColor;
+      outline-offset: 2px;
     }
     .${ANCHOR_CLASS}:hover {
       color: var(--color-theme-accent, var(--color-primary, #2563eb));
@@ -99,8 +105,7 @@ function attachDelegatedClick(container: HTMLElement): void {
     const opts = containerOptions.get(container);
     if (!opts) return;
 
-    const heading = button.closest('h1, h2, h3, h4, h5, h6') as HTMLElement | null;
-    const slug = button.dataset.headingSlug || heading?.id || '';
+    const slug = button.dataset.headingSlug;
     if (!slug) return;
 
     const copyTarget = opts.getCopyTarget(slug);
@@ -146,26 +151,17 @@ export function applyHeadingAnchors(options: HeadingAnchorsOptions): void {
     const slug = heading.id;
     if (!slug) return;
 
-    const existing = heading.querySelector<HTMLButtonElement>(`:scope > button.${ANCHOR_CLASS}`);
-    if (existing) {
-      existing.dataset.headingSlug = slug;
-      existing.title = label;
-      existing.setAttribute('aria-hidden', 'true');
-      existing.tabIndex = -1;
-      existing.removeAttribute('aria-label');
-      return;
-    }
-
-    const button = document.createElement('button');
+    const next = heading.nextElementSibling;
+    const button = next instanceof HTMLButtonElement && next.classList.contains(ANCHOR_CLASS)
+      ? next : document.createElement('button');
     button.type = 'button';
     button.className = ANCHOR_CLASS;
     button.dataset.docuUi = 'heading-anchor';
     button.dataset.headingSlug = slug;
-    button.setAttribute('aria-hidden', 'true');
-    button.tabIndex = -1;
-    button.title = label;
+    const accessibleLabel = `${label}: ${heading.textContent?.trim() || slug}`;
+    button.setAttribute('aria-label', accessibleLabel);
+    button.title = accessibleLabel;
     button.contentEditable = 'false';
-
-    heading.appendChild(button);
+    if (next !== button) heading.after(button);
   });
 }

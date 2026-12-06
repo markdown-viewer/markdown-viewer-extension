@@ -122,20 +122,27 @@ export function removeWatchDir(pathInput: unknown) {
   return next;
 }
 
-export function readConfinedLocalFile(sourceFile: string, relPath: unknown, binary?: unknown) {
-  const file = confinedAsset(dirname(sourceFile), String(relPath), boundaryRoots());
+function visibleAsset(source: string, relPath: unknown, ctx: DiscoverOptions): string {
+  const roots = [...boundaryRoots(), ...(ctx.artifactDirs ?? [])];
+  const file = confinedAsset(dirname(source), String(relPath), roots);
+  if (!isVisibleDocument(file, ctx)) throw new InputError('Resource is not accessible in this session', 403);
+  return file;
+}
+
+export function readConfinedLocalFile(sourceFile: string, relPath: unknown, ctx: DiscoverOptions, binary?: unknown) {
+  const file = visibleAsset(sourceFile, relPath, ctx);
   return readFileSync(file, binary ? 'base64' : 'utf8');
 }
 
 // All non-final pieces contain complete Base64 triples and can be joined directly.
 const IMAGE_CHUNK_BYTES = 360 * 1024;
 
-export async function readLocalImageChunk(source: string, p: Params) {
+export async function readLocalImageChunk(source: string, p: Params, ctx: DiscoverOptions) {
   const offset = p.offset ?? 0;
   if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) {
     throw new InputError('Invalid image offset');
   }
-  const file = await open(confinedAsset(dirname(source), String(p.path), boundaryRoots()), 'r');
+  const file = await open(visibleAsset(source, p.path, ctx), 'r');
   try {
     const stat = await file.stat({ bigint: true });
     const revision = [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');

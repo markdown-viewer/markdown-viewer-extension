@@ -39,6 +39,7 @@ export interface RenderBookForPrintOptions {
 }
 
 export interface RenderedBook {
+  failedChapters: string[];
   container: HTMLElement;
   cleanup: () => void;
 }
@@ -71,6 +72,7 @@ export async function renderBookForPrint(options: RenderBookForPrintOptions): Pr
     signal,
   } = options;
 
+  const failedChapters: string[] = [];
   const root = document.createElement('div');
   root.id = 'book-print-root';
   root.style.position = 'absolute';
@@ -123,6 +125,7 @@ export async function renderBookForPrint(options: RenderBookForPrintOptions): Pr
         await applyFootnotes(chapterContent, footnotes, processor, linkDefinitions);
         await taskManager.processAll();
       } catch (error) {
+        failedChapters.push(page.title || page.href);
         const message = error instanceof Error ? error.message : String(error);
         chapterContent.innerHTML = `<p class="book-chapter-error" style="color:#c0392b">`
           + `${escapeHtml(page.title)} — ${escapeHtml(message)}</p>`;
@@ -138,6 +141,7 @@ export async function renderBookForPrint(options: RenderBookForPrintOptions): Pr
   }
 
   return {
+    failedChapters,
     container: root,
     cleanup: () => {
       root.remove();

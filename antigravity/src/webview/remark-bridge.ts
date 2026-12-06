@@ -22,6 +22,7 @@ export interface RemarkChange {
 export interface AntigravityRemarkBridgeOptions {
   getContainer: () => HTMLElement | null;
   getRawMarkdown: () => string;
+  readConfirmedMarkdown: () => Promise<string>;
   getDocumentUri: () => string;
   getDocumentName: () => string;
   isConfirmedLocalDoc: () => boolean;
@@ -462,6 +463,8 @@ export function createAntigravityRemarkBridge(
   const buildAgentReviewPrompt = (
     annotations: AnnotatedWithOrphan[],
     confirmedLocalDoc: boolean,
+    docRef: string,
+    rawMarkdown: string | null,
   ): BuiltReviewPrompt => {
     if (annotations.length === 0) {
       return { prompt: '', staleCount: 0, unconfirmed: !confirmedLocalDoc };
@@ -500,12 +503,12 @@ export function createAntigravityRemarkBridge(
       return { prompt, staleCount: 0, unconfirmed: true };
     }
 
-    const docRef = cleanDocumentReference(options.getDocumentUri(), options.getDocumentName());
-    const rawMarkdown = options.getRawMarkdown() || '';
-
+    const missingAnchorLabel = rawMarkdown === null
+      ? '[source unavailable — locate by quote/intent]'
+      : OUTDATED_ANCHOR_LABEL;
     const resolvedItems = sorted.map(ann => ({
       ann,
-      anchor: resolveLiveAnchor(ann, rawMarkdown),
+      anchor: resolveLiveAnchor(ann, rawMarkdown ?? ''),
     }));
 
     const verifiedOneBased: RemarkAnnotation[] = [];
@@ -546,7 +549,7 @@ export function createAntigravityRemarkBridge(
         const label = colorLabels[ann.color] || COLOR_LABELS[ann.color];
         const quote = truncate(normalizeWhitespace(ann.selectedText), 120);
         const note = ann.note.trim();
-        let line = `${nextIdx++}. [${COLOR_MAP[ann.color].emoji} ${label}] ${OUTDATED_ANCHOR_LABEL}: "${quote}"`;
+        let line = `${nextIdx++}. [${COLOR_MAP[ann.color].emoji} ${label}] ${missingAnchorLabel}: "${quote}"`;
         if (note) line += `\n   ${noteLabel}: "${note}"`;
         return line;
       });
@@ -559,7 +562,7 @@ export function createAntigravityRemarkBridge(
       const note = ann.note.trim();
       const noteSuffix = note ? ` — ${noteLabel}: "${note}"` : '';
       if (anchor.stale) {
-        return `- #${idx + 1} [${label}] ${OUTDATED_ANCHOR_LABEL} ("${quote}")${noteSuffix}`;
+        return `- #${idx + 1} [${label}] ${missingAnchorLabel} ("${quote}")${noteSuffix}`;
       }
       const lineAnchor = `${docRef}#L${anchor.start}-L${anchor.end}`;
       return `- #${idx + 1} [${label}] ${lineAnchor} ("${quote}")${noteSuffix}`;
@@ -585,10 +588,16 @@ export function createAntigravityRemarkBridge(
     return { prompt, staleCount: staleItems.length, unconfirmed: false };
   };
 
-  const prepareReview = (annotations: AnnotatedWithOrphan[]) => {
+  const prepareReview = async (annotations: AnnotatedWithOrphan[]) => {
     const confirmed = options.isConfirmedLocalDoc();
-    if (!confirmed) options.onRequestConfirmLocalDoc?.();
-    return buildAgentReviewPrompt(annotations, confirmed);
+    if (!confirmed) {
+      options.onRequestConfirmLocalDoc?.();
+      return buildAgentReviewPrompt(annotations, false, '', '');
+    }
+    // Capture the reference and initiate the read in the same turn, before navigation can change the target.
+    const docRef = cleanDocumentReference(options.getDocumentUri(), options.getDocumentName());
+    const markdown = await options.readConfirmedMarkdown().catch(() => null);
+    return buildAgentReviewPrompt(annotations, true, docRef, markdown);
   };
 
   // ─── Native Antigravity sidebar footer actions ────────────────────────────
@@ -603,7 +612,7 @@ export function createAntigravityRemarkBridge(
       iconSvg: ACTION_ICONS.send,
       primary: true,
       onClick: async (annotations) => {
-        const { prompt, staleCount, unconfirmed } = prepareReview(annotations);
+        const { prompt, staleCount, unconfirmed } = await prepareReview(annotations);
         void flushPendingWrites();
         if (!prompt) return;
         try {
@@ -613,7 +622,7 @@ export function createAntigravityRemarkBridge(
             options.onStatus?.(`Sent ${annotations.length} ${noun} to Agent (local file path unconfirmed; sent without file:// anchors).`);
           } else if (staleCount > 0) {
             const staleNoun = staleCount === 1 ? 'remark' : 'remarks';
-            options.onStatus?.(`Sent ${annotations.length} ${noun} to Agent (${staleCount} outdated ${staleNoun} had line anchors omitted).`);
+            options.onStatus?.(`Sent ${annotations.length} ${noun} to Agent (${staleCount} ${staleNoun} without verified line anchors).`);
           } else {
             options.onStatus?.(`Sent ${annotations.length} ${noun} to Agent.`);
           }
@@ -634,7 +643,7 @@ export function createAntigravityRemarkBridge(
       iconSvg: ACTION_ICONS.attach,
       primary: false,
       onClick: async (annotations) => {
-        const { prompt, staleCount, unconfirmed } = prepareReview(annotations);
+        const { prompt, staleCount, unconfirmed } = await prepareReview(annotations);
         void flushPendingWrites();
         if (!prompt) return;
         try {
@@ -644,7 +653,7 @@ export function createAntigravityRemarkBridge(
             options.onStatus?.(`Attached ${annotations.length} ${noun} to next message (local file path unconfirmed; omitted file:// anchors).`);
           } else if (staleCount > 0) {
             const staleNoun = staleCount === 1 ? 'remark' : 'remarks';
-            options.onStatus?.(`Attached ${annotations.length} ${noun} to next message (${staleCount} outdated ${staleNoun} had line anchors omitted).`);
+            options.onStatus?.(`Attached ${annotations.length} ${noun} to next message (${staleCount} ${staleNoun} without verified line anchors).`);
           } else {
             options.onStatus?.(`Attached ${annotations.length} ${noun} to next message.`);
           }

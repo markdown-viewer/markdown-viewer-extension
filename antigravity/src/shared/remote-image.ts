@@ -302,7 +302,7 @@ function fetchSingleHop(url: URL, host: string, records: ResolvedAddress[], dead
         const status = res.statusCode ?? 0;
         if ([301, 302, 303, 307, 308].includes(status)) {
           const loc = res.headers.location;
-          res.resume();
+          res.destroy();
           if (!loc) {
             done(() => reject(new InputError('Redirect missing Location header', 502)));
             return;
@@ -317,7 +317,7 @@ function fetchSingleHop(url: URL, host: string, records: ResolvedAddress[], dead
         }
 
         if (status < 200 || status >= 300) {
-          res.resume();
+          res.destroy();
           done(() => reject(new InputError(`Remote image request failed (HTTP ${status})`, 502)));
           return;
         }

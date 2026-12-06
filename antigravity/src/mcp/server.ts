@@ -607,7 +607,7 @@ async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext):
       data = cacheOperation(p);
       break;
     case 'READ_LOCAL_IMAGE_CHUNK':
-      data = await readLocalImageChunk(lookupForContext(id, ctx), p);
+      data = await readLocalImageChunk(lookupForContext(id, ctx), p, ctx);
       break;
     case 'FETCH_REMOTE_IMAGE_CHUNK': {
       const allowed = storageGet(['docu_allow_remote_images']).docu_allow_remote_images === true
@@ -622,7 +622,7 @@ async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext):
     }
     case 'READ_LOCAL_FILE': {
       if (!id) throw new InputError('No backing file path for relative resource', 400);
-      data = readConfinedLocalFile(lookupForContext(id, ctx), p.path, p.binary);
+      data = readConfinedLocalFile(lookupForContext(id, ctx), p.path, ctx, p.binary);
       break;
     }
     case 'DOWNLOAD_FILE':

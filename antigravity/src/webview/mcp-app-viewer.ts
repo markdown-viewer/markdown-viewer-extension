@@ -32,6 +32,7 @@ import {
 import {
   createAntigravityRemarkBridge,
   type AntigravityRemarkBridge,
+  type RemarkChange,
 } from './remark-bridge';
 import {
   createExportProgressRing,
@@ -231,6 +232,17 @@ async function appRpc<T = unknown>(type: string, payload: Record<string, unknown
   }
   const sc = res.structuredContent as { data?: T } | undefined;
   return (sc?.data as T);
+}
+
+async function saveRemarkChanges(docId: string, changes: RemarkChange[]): Promise<void> {
+  try {
+    await appRpc('SAVE_REMARKS', { changes }, docId);
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('Expected annotations array')) {
+      throw new Error('Refresh the docu.md MCP server and retry saving your remarks in this view.');
+    }
+    throw error;
+  }
 }
 
 interface LocalDiagramRenderer {
@@ -2363,6 +2375,11 @@ async function start() {
   remarkBridge = createAntigravityRemarkBridge({
     getContainer: () => panelActions.getContentContainer(),
     getRawMarkdown: () => panelActions.getRawContent() || activeContent,
+    readConfirmedMarkdown: async () => {
+      if (!activeDoc) throw new Error('No confirmed document');
+      const snapshot = await appRpc<{ content: string }>('READ_DOC', { open: false }, activeDoc.id);
+      return snapshot.content;
+    },
     getDocumentUri: () => activeDoc?.uri || activeOpaqueUri || activeFilename,
     getDocumentName: () => activeFilename || activeDoc?.name || 'document.md',
     isConfirmedLocalDoc: () => Boolean(activeDoc),
@@ -2391,7 +2408,7 @@ async function start() {
           else ephemeralRemarks.delete(docKey);
           return;
         }
-        await appRpc('SAVE_REMARKS', { changes }, docId);
+        await saveRemarkChanges(docId, changes);
       },
     },
     storage: {
@@ -2787,7 +2804,9 @@ async function start() {
     const drafts = await remarkBridge?.flushOpaqueDrafts();
     if (revision !== fileRevision) return;
     if (drafts?.annotations.length) {
-      await appRpc('SAVE_REMARKS', { annotations: drafts.annotations, append: true }, match.id);
+      // An older server replaces the whole document when it receives an annotations array.
+      const additions = drafts.annotations.map(after => ({ id: after.id, before: null, after }));
+      await saveRemarkChanges(match.id, additions);
       if (revision !== fileRevision) return;
     }
     await openAuxDoc(match, true, { scrollLine: panelActions.getScrollLine(), forceRender: true, rebindOpaque: true });

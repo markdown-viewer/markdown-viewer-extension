@@ -856,6 +856,9 @@ export function createAntigravityBookBridge(
         });
 
         try {
+          if (rendered.failedChapters.length) {
+            throw new Error(`Could not render chapters: ${rendered.failedChapters.join(', ')}`);
+          }
           options.onProgress?.(82, 100, 'Preparing offline PDF HTML…');
           const cleanContainer = rendered.container.cloneNode(true) as HTMLElement;
           cleanContainer.removeAttribute('style');

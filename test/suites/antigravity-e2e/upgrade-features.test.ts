@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { spawn, execFileSync } from 'node:child_process';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
+import https from 'node:https';
+import { PassThrough } from 'node:stream';
+import { fetchRemoteImageChunk } from '../../../antigravity/src/shared/remote-image';
 import { pathToFileURL } from 'node:url';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
@@ -484,7 +487,21 @@ test('Phase 0 + P1: Opaque contextId race fix, Two-Tier Trust Model (#opaque-con
   const page = await browserPage(t, { width: 1180, height: 800 });
   const pageErrors: string[] = [];
   page.on('pageerror', err => pageErrors.push(err.message));
-  await page.exposeFunction('__mcpCallTool', bounded.call);
+  // A running desktop server from the previous release treats annotations as a full replacement.
+  let legacyStore: unknown[] | undefined;
+  let legacyWrites = 0;
+  await page.exposeFunction('__mcpCallTool', (name: string, args: Record<string, unknown>, viewId: string) => {
+    if (legacyStore && args.type === 'SAVE_REMARKS') {
+      legacyWrites++;
+      const { annotations } = args.payload as { annotations?: unknown[] };
+      if (!Array.isArray(annotations)) {
+        return { isError: true, content: [{ type: 'text', text: 'Error: Expected annotations array' }] };
+      }
+      legacyStore = annotations;
+      return { structuredContent: { data: { ok: true } } };
+    }
+    return bounded.call(name, args, viewId);
+  });
   await page.exposeFunction('__recordHostEvent', (method: string, params: Record<string, unknown>) => {
     hostEvents.push({ method, params });
     return {};
@@ -639,6 +656,13 @@ test('Phase 0 + P1: Opaque contextId race fix, Two-Tier Trust Model (#opaque-con
     docu_remarks_v1: { version: 1, byUri: { [`rmk:${pathToFileURL(wsDoc).href}`]: [existingNote] } },
   }));
   await fs.writeFile(wsDoc, wsDocContent.replace('# Workspace Overview', '# ' + updatedHeading));
+  legacyStore = [existingNote];
+  await wsFrame.locator('#opaque-confirm-btn').click();
+  await wsFrame.locator('#status').filter({ hasText: 'Refresh the docu.md MCP server' }).waitFor({ timeout: 5000 });
+  assert.equal(legacyWrites, 1);
+  assert.deepEqual(legacyStore, [existingNote]);
+  assert.ok(await wsFrame.locator('#opaque-confirm-btn').isEnabled());
+  legacyStore = undefined;
   await wsFrame.locator('#opaque-confirm-btn').click();
   await wsFrame.locator('#opaque-confirm-bar').waitFor({ state: 'hidden', timeout: 10000 });
   await wsFrame.locator('#drawer-toggle').waitFor({ state: 'visible', timeout: 10000 });
@@ -980,6 +1004,11 @@ test('Phase 0 + P1/P2: Per-conversation hooks, ~ expansion, Smart Agent Follow, 
   await frame.locator('#agent-toast-switch').click();
   await frame.getByRole('heading', { name: 'Beta Architecture', exact: true }).waitFor({ timeout: 10000 });
   assert.equal(await frame.locator('#agent-toast').isHidden(), true);
+
+  const switchedExport = (await server.send('tools/call', {
+    name: 'docu_export', arguments: { formats: ['html'] }, _meta: conv1Meta,
+  })).result as { structuredContent: { source: string } };
+  assert.equal(switchedExport.structuredContent.source, betaFile);
 
   // 6. Smart Follow OFF via #more-popover -> stays locked even when idle at top of doc!
   await frame.locator('#more-btn').click();
@@ -1607,7 +1636,16 @@ test('Phase 2 + P1/P2: Server-isolated Remarks, 1-based L5 pills, shifted/delete
   const pageErrors: string[] = [];
   page.on('pageerror', err => pageErrors.push(err.message));
   const hostEvents: Array<{ method: string; params: Record<string, unknown> }> = [];
-  await page.exposeFunction('__mcpCallTool', bounded.call);
+  let pendingWatch: Promise<void> | undefined;
+  let failSnapshot = false;
+  await page.exposeFunction('__mcpCallTool', async (name: string, args: Record<string, unknown>, viewId?: string) => {
+    if (failSnapshot && args.type === 'READ_DOC') {
+      return { isError: true, content: [{ type: 'text', text: 'Snapshot unavailable' }] };
+    }
+    const result = await bounded.call(name, args, viewId);
+    if (args.type === 'WAIT_FOR_CHANGE') await pendingWatch;
+    return result;
+  });
   await page.exposeFunction('__recordHostEvent', (method: string, params: Record<string, unknown>) => {
     hostEvents.push({ method, params });
     return {};
@@ -1722,9 +1760,11 @@ test('Phase 2 + P1/P2: Server-isolated Remarks, 1-based L5 pills, shifted/delete
   // Check exact 1-based line of "unbounded backoff loop":
   const shiftedLineNum = shiftedLines.findIndex(l => l.includes('unbounded backoff loop')) + 1;
   assert.equal(shiftedLineNum, 10, `Expected shifted line to be 10, got ${shiftedLineNum}`);
+  let releaseWatch!: () => void;
+  pendingWatch = new Promise<void>(resolve => { releaseWatch = resolve; });
+  t.after(() => releaseWatch());
   await fs.writeFile(reviewFile, shiftedLines.join('\n'));
-  await waitFor(appFrame, `() => (document.querySelector('#markdown-content')?.textContent || '').includes('Revision 2 header note')`, 15000);
-  await waitFor(appFrame, `() => (document.querySelector('#remark-sidebar .remark-lineref-pill')?.textContent || '').trim() === 'L10'`, 10000);
+  assert.equal(await frame.locator('.remark-lineref-pill').first().innerText(), 'L5');
 
   const beforeShiftedSend = hostEvents.length;
   await frame.locator('#remark-sidebar [data-remark-action="send-review"]').click();
@@ -1737,6 +1777,22 @@ test('Phase 2 + P1/P2: Server-isolated Remarks, 1-based L5 pills, shifted/delete
   const shiftedSendText = ((shiftedSendEvent.params.content as Array<{ text: string }>)[0]).text;
   assert.ok(shiftedSendText.includes(`${expectedUri}#L10-L10`), `Expected relocated #L10-L10 in: ${shiftedSendText}`);
   assert.equal(shiftedSendText.includes('#L5-L5'), false, `Must NOT send stale #L5-L5 after shift: ${shiftedSendText}`);
+
+  failSnapshot = true;
+  const attachStart = hostEvents.length;
+  await frame.locator('#remark-sidebar [data-remark-action="attach-context"]').click();
+  await frame.locator('#status').filter({ hasText: 'without verified line anchors' }).waitFor();
+  const degraded = hostEvents.slice(attachStart).find(e => e.method === 'ui/update-model-context');
+  assert.ok(degraded);
+  const degradedText = (degraded.params.content as Array<{ text: string }>)[0].text;
+  assert.match(degradedText, /source unavailable/);
+  assert.match(degradedText, /unbounded backoff loop/);
+  assert.doesNotMatch(degradedText, /#L\d/);
+  failSnapshot = false;
+  releaseWatch();
+  pendingWatch = undefined;
+  await waitFor(appFrame, `() => (document.querySelector('#markdown-content')?.textContent || '').includes('Revision 2 header note')`, 15000);
+  await waitFor(appFrame, `() => (document.querySelector('#remark-sidebar .remark-lineref-pill')?.textContent || '').trim() === 'L10'`, 10000);
 
   // 6. P1 Deleted/rewritten-text protection: rewrite paragraph removing annotated quote ->
   //    MUST mark orphaned and MUST NOT emit stale #L10-L10 or #L5-L5!
@@ -2535,7 +2591,7 @@ test('Phase 2: GitBook SUMMARY.md multi-chapter navigation, Book drawer tab, and
     return Boolean(img && img.naturalWidth === 48);
   }`, 15000);
   await frame.locator('h2#setup-steps').hover();
-  await frame.locator('h2#setup-steps .docu-heading-anchor').waitFor({ state: 'visible', timeout: 5000 });
+  await frame.locator('h2#setup-steps + .docu-heading-anchor').waitFor({ state: 'visible', timeout: 5000 });
 
   // Capture crisp GitBook workbench screenshot (Book tab + active chapter + Next footer + hover # anchor)!
   await maybeScreenshot(page, 'gitbook-workbench.png');
@@ -2606,6 +2662,15 @@ test('Phase 2: GitBook SUMMARY.md multi-chapter navigation, Book drawer tab, and
   assert.match(pdfText, /Unique chapter two beta body text/);
   await waitFor(appFrame, `() => !document.querySelector('#export').classList.contains('is-exporting')`, 5000);
 
+  const completePdf = await fs.readFile(bookPdfPath);
+  await fs.rename(ch1File, ch1File + '.moved');
+  const callsBeforeFailure = bounded.getStats().callLog.length;
+  await frame.locator('#drawer-book .book-export-btn[data-book-export="pdf"]').click();
+  await frame.locator('#status').filter({ hasText: /Could not render chapters: Chapter One/ }).waitFor();
+  assert.equal(bounded.getStats().callLog.slice(callsBeforeFailure).some(c => c.type === 'EXPORT_BOOK_PDF'), false);
+  assert.deepEqual(await fs.readFile(bookPdfPath), completePdf);
+  await waitFor(appFrame, `() => !document.querySelector('#export').classList.contains('is-exporting')`);
+
   assert.equal(bounded.getStats().concurrencyErrors, 0);
   assert.ok(bounded.getStats().peakInFlight <= 4);
   await page.close();
@@ -2671,8 +2736,11 @@ test('Phase 3: Heading hover # copy-anchor links (confirmed vs unconfirmed opaqu
     });
   }`);
 
-  const anchorBtn = frame.locator('h2#architecture-overview .docu-heading-anchor[data-docu-ui="heading-anchor"]');
-  await anchorBtn.click({ force: true });
+  const anchorBtn = frame.locator('#markdown-content').getByRole('button', { name: /Architecture Overview/ });
+  await frame.locator('h1 + .docu-heading-anchor').focus();
+  await page.keyboard.press('Tab');
+  assert.equal(await anchorBtn.evaluate(el => el === document.activeElement && el.matches(':focus-visible')), true);
+  await page.keyboard.press('Enter');
   await waitFor(appFrame, `() => window.__copiedTexts.length === 1`, 5000);
   const expectedLocalAnchor = `${pathToFileURL(localDoc).href}#architecture-overview`;
   const copiedLocal = await evalJs<string[]>(appFrame, `() => window.__copiedTexts`);
@@ -2732,7 +2800,7 @@ test('Phase 3: Heading hover # copy-anchor links (confirmed vs unconfirmed opaqu
       value: { writeText: async text => { window.__copiedTexts.push(text); } },
     });
   }`);
-  await oFrame.locator('h2#opaque-heading .docu-heading-anchor[data-docu-ui="heading-anchor"]').click({ force: true });
+  await oFrame.locator('h2#opaque-heading + .docu-heading-anchor[data-docu-ui="heading-anchor"]').click({ force: true });
   await waitFor(oSub, `() => window.__copiedTexts.length === 1`, 5000);
   const copiedOpaque = await evalJs<string[]>(oSub, `() => window.__copiedTexts`);
   assert.equal(copiedOpaque[0], '#opaque-heading', 'Unconfirmed opaque heading anchor must copy #slug only');
@@ -2885,4 +2953,57 @@ test('two open Remark sidebars save different notes and keep a conflicting draft
   assert.deepEqual(await read(), expected);
   await Promise.all([first.page.close(), second.page.close()]);
   assert.deepEqual([...first.errors, ...second.errors], []);
+});
+
+test('relative resources respect the artifact visibility of the requesting session', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'docu-resource-visibility-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const workspace = path.join(root, 'workspace');
+  const artifactDir = path.join(workspace, 'artifacts');
+  await fs.mkdir(artifactDir, { recursive: true });
+  const source = path.join(workspace, 'SUMMARY.md');
+  await fs.writeFile(source, '# Sample');
+  await fs.writeFile(path.join(artifactDir, 'chapter.md'), 'Chapter');
+  await fs.writeFile(path.join(artifactDir, 'image.png'), Buffer.from([1, 2, 3]));
+  const server = startMcpServer(t, { ...process.env, DOCU_MD_STATE_DIR: path.join(root, 'state') });
+  await server.send('initialize', uiInit);
+  for (const owner of [true, false]) {
+    const meta = {
+      'antigravity.google/conversation_id': owner ? 'owner' : 'reader',
+      ...(owner ? { 'antigravity.google/artifacts_dir': artifactDir } : {}),
+    };
+    const preview = (await server.send('tools/call', {
+      name: 'docu_preview', arguments: { file_path: source, workspace_root: workspace }, _meta: meta,
+    })).result as { structuredContent: { doc: { id: string } } };
+    for (const [type, file] of [['READ_LOCAL_FILE', 'chapter.md'], ['READ_LOCAL_IMAGE_CHUNK', 'image.png']]) {
+      const resource = (await server.send('tools/call', {
+        name: 'docu_app_rpc', _meta: meta,
+        arguments: { type, docId: preview.structuredContent.doc.id, payload: { path: 'artifacts/' + file } },
+      })).result as { isError?: boolean; content: Array<{ text: string }>; structuredContent?: { data: unknown } };
+      if (owner) {
+        assert.ok(resource.structuredContent?.data);
+      } else {
+        assert.equal(resource.isError, true);
+        assert.match(resource.content[0].text, /not accessible in this session/);
+        assert.equal(resource.structuredContent, undefined);
+      }
+    }
+  }
+});
+
+test('image proxy closes redirect and error responses before their bodies finish', async t => {
+  const responses = [302, 404].map(statusCode => Object.assign(new PassThrough(), {
+    statusCode, headers: statusCode === 302 ? { location: '/redirected' } : {},
+  }));
+  let calls = 0;
+  t.mock.method(https, 'request', (_options, receive) => {
+    const response = responses[calls++];
+    return Object.assign(new EventEmitter(), {
+      end() { queueMicrotask(() => receive(response)); },
+    });
+  });
+  // A literal address skips DNS. The mocked transport never opens a socket.
+  await assert.rejects(fetchRemoteImageChunk('https://1.1.1.1/fixture'), /HTTP 404/);
+  assert.equal(calls, 2);
+  for (const response of responses) assert.equal(response.destroyed, true);
 });
