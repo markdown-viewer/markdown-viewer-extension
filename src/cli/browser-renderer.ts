@@ -848,18 +848,26 @@ async function collectAssets(request: CliAssetRequest): Promise<CliAssetsResult>
       blockId: null,
       alt: image.alt || '',
       src,
-      ...renderedSize(image),
+      width: null,
+      height: null,
     };
     try {
       const bytes = await readImageBytes(src);
       entry.imageBase64 = bytes.base64;
       entry.contentType = bytes.contentType;
-      if (image.complete && image.naturalWidth === 0) {
-        entry.error = 'the image did not load in the rendered document';
+      if (!image.naturalWidth) {
+        // Fetching the original bytes and decoding the DOM image complete independently.
+        image.loading = 'eager';
+        try {
+          await image.decode();
+        } catch {
+          entry.error = 'the image did not load in the rendered document';
+        }
       }
     } catch (error) {
       entry.error = `unreadable: ${error instanceof Error ? error.message : String(error)}`;
     }
+    Object.assign(entry, renderedSize(image));
     assets.push(entry);
   }
 
