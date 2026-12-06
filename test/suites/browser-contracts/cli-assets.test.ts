@@ -87,6 +87,28 @@ describe('CLI asset collection contract (collectAssets page API)', () => {
     assert.equal(image.height, 48);
   });
 
+  it('reports dimensions when the image response arrives after the source bytes', async () => {
+    let delayedImages = 0;
+    const delayed = await createBrowserRenderHarness({
+      inputPath: ASSET_FIXTURE,
+      configurePage: page => page.route('**/assets/icon48.png', async route => {
+        if (route.request().resourceType() === 'image') {
+          delayedImages++;
+          await new Promise(resolve => setTimeout(resolve, 1500));
+        }
+        await route.continue();
+      }),
+    });
+    try {
+      const { assets: [image] } = await delayed.collectAssets(ASSET_FIXTURE, { ...RENDER_DEFAULTS, kinds: ['image'] });
+      assert.ok(delayedImages > 0);
+      assert.equal(image.error, undefined);
+      assert.deepEqual([image.width, image.height], [48, 48]);
+    } finally {
+      await delayed.dispose();
+    }
+  });
+
   it('exports SVG payloads when asked for them', async () => {
     const { assets } = await harness.collectAssets(ASSET_FIXTURE, {
       ...RENDER_DEFAULTS,
