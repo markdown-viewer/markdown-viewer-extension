@@ -44,6 +44,7 @@ import {
   type AntigravityBookBridge,
   type DiscoveredBook,
 } from './book-bridge';
+import { renderRemarkDrafts, type RecoveredRemarkDraft } from './remark-drafts';
 import type { RemarkAnnotation } from '../../../src/ui/remark-utils';
 
 interface SavedExport { path: string; exportId: string }
@@ -234,9 +235,9 @@ async function appRpc<T = unknown>(type: string, payload: Record<string, unknown
   return (sc?.data as T);
 }
 
-async function saveRemarkChanges(docId: string, changes: RemarkChange[]): Promise<void> {
+async function saveRemarkChanges(docId: string, changes: RemarkChange[], recoverDrafts = false): Promise<void> {
   try {
-    await appRpc('SAVE_REMARKS', { changes }, docId);
+    await appRpc('SAVE_REMARKS', { changes, recoverDrafts }, docId);
   } catch (error) {
     if (error instanceof Error && error.message.includes('Expected annotations array')) {
       throw new Error('Refresh the docu.md MCP server and retry saving your remarks in this view.');
@@ -1192,7 +1193,22 @@ function enqueue(action: () => Promise<void>) {
   return queue;
 }
 
+const remarkDraftSection = document.createElement('section');
+remarkDraftSection.className = 'remark-recovered-drafts';
+let renderedDraftScope = '';
+
+function currentRemarkScope(): string {
+  return activeDoc && viewContextId && viewContextId === activeDocContextId ? viewContextId + '/' + activeDoc.id : '';
+}
+function clearInactiveDrafts() {
+  if (renderedDraftScope && renderedDraftScope !== currentRemarkScope()) {
+    renderedDraftScope = '';
+    remarkDraftSection.replaceChildren();
+  }
+}
+
 function updateButtons() {
+  clearInactiveDrafts();
   const hasDoc = Boolean(activeDoc || activeFilename);
   element<HTMLButtonElement>('export').disabled = !hasDoc || Boolean(exportProgress?.isActive());
   element<HTMLButtonElement>('source').disabled = !hasDoc;
@@ -2046,6 +2062,7 @@ bootstrap.attachHandlers({
             hideAgentToast();
           }
           viewContextId = nextContext;
+          clearInactiveDrafts();
           const isDifferentDoc = Boolean(
             activeDoc
             && nextDocUri
@@ -2392,13 +2409,25 @@ async function start() {
         document.getElementById('opaque-confirm-btn')?.focus();
       }
     },
+    sidebarSupplement: remarkDraftSection,
     remarksStore: {
       get: async (docKey: string) => {
         const docId = resolveDocIdForRemarkKey(docKey);
         if (!docId) {
           return (ephemeralRemarks.get(docKey) || []).map(a => ({ ...a }));
         }
-        const res = await appRpc<{ annotations?: RemarkAnnotation[] }>('GET_REMARKS', {}, docId);
+        const scope = currentRemarkScope();
+        const recoverDrafts = Boolean(scope && docId === activeDoc?.id);
+        const res = await appRpc<{ annotations?: RemarkAnnotation[]; drafts?: RecoveredRemarkDraft[] }>(
+          'GET_REMARKS', { recoverDrafts }, docId,
+        );
+        if (recoverDrafts && scope === currentRemarkScope()) {
+          renderedDraftScope = scope;
+          renderRemarkDrafts(remarkDraftSection, res.drafts ?? [], copyTextToClipboard, async key => {
+            if (scope !== currentRemarkScope()) throw new Error('The active document changed.');
+            await appRpc('SAVE_REMARKS', { discardDraft: key }, docId);
+          }, report);
+        }
         return Array.isArray(res?.annotations) ? res.annotations : [];
       },
       save: async (docKey, annotations, changes) => {
@@ -2408,7 +2437,7 @@ async function start() {
           else ephemeralRemarks.delete(docKey);
           return;
         }
-        await saveRemarkChanges(docId, changes);
+        await saveRemarkChanges(docId, changes, Boolean(currentRemarkScope() && activeDoc?.id === docId));
       },
     },
     storage: {

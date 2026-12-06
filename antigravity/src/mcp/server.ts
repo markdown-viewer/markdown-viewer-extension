@@ -14,7 +14,7 @@ import { reveal } from '../shared/reveal-file';
 import { exportHeadlessBatch, themeFor } from '../shared/cli-runner';
 import {
   addWatchDir, cacheOperation, discoverBookForSource, exportBookPdfFromSummary,
-  exportFromContent, exportFromSource, getDocumentRemarks, readConfinedLocalFile,
+  exportFromContent, exportFromSource, getDocumentRemarks, getRemarkDrafts, readConfinedLocalFile,
   readLocalImageChunk, removeWatchDir, revealExport, saveDocumentRemarks,
   saveViewerSetting, searchContent, storageGet, storageRemove, storageSet,
 } from '../shared/viewer-ops';
@@ -506,7 +506,8 @@ async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext):
         break;
       }
       const file = lookupForContext(id, ctx);
-      data = getDocumentRemarks(file, ctx);
+      const remarks = getDocumentRemarks(file, ctx);
+      data = p.recoverDrafts === true ? { ...remarks, drafts: getRemarkDrafts(file, ctx) } : remarks;
       break;
     }
     case 'SAVE_REMARKS': {

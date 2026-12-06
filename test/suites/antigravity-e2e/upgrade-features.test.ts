@@ -2898,7 +2898,7 @@ test('concurrent remark views preserve independent edits and report same-remark 
   assert.deepEqual(await list(), [edited, b]);
 });
 
-test('two open Remark sidebars save different notes and keep a conflicting draft visible', { timeout: 60000 }, async t => {
+test('two open Remark sidebars save different notes and recover a private conflict draft after reopening', { timeout: 60000 }, async t => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'docu-two-sidebars-')));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const file = path.join(root, 'review.md');
@@ -2918,7 +2918,12 @@ test('two open Remark sidebars save different notes and keep a conflicting draft
   const resource = (await server.send('resources/read', { uri: 'ui://docu-md/aux.html' })).result as {
     contents: Array<{ text: string }>;
   };
-  async function openSidebar() {
+  const previewFor = async (conversation: string, filePath = file) =>
+    (await server.send('tools/call', {
+      name: 'docu_preview', arguments: { file_path: filePath }, _meta: { 'antigravity.google/conversation_id': conversation },
+    })).result;
+  async function openSidebar(conversation: string) {
+    const scopedPreview = await previewFor(conversation);
     const page = await browserPage(t, { width: 1100, height: 800 });
     const errors: string[] = [];
     page.on('pageerror', error => errors.push(error.message));
@@ -2927,7 +2932,7 @@ test('two open Remark sidebars save different notes and keep a conflicting draft
       if (args.type === 'SAVE_REMARKS') { saved?.(result); saved = undefined; }
     } });
     await page.exposeFunction('__mcpCallTool', client.call);
-    await mountApp(page, resource.contents[0].text, { toolResult: preview });
+    await mountApp(page, resource.contents[0].text, { toolResult: scopedPreview });
     const frame = page.frameLocator('#app');
     await frame.getByRole('heading', { name: 'Review', exact: true }).waitFor();
     await frame.locator('#remark').click();
@@ -2940,19 +2945,45 @@ test('two open Remark sidebars save different notes and keep a conflicting draft
       await ack;
     } };
   }
-  const first = await openSidebar();
-  const second = await openSidebar();
+  const first = await openSidebar('reader-A');
+  const second = await openSidebar('reader-B');
   await first.edit(0, 'Edited by first reader');
   await second.edit(1, 'Edited by second reader');
   const expected = ['Edited by first reader', 'Edited by second reader'];
   const read = async () => (await rpc('GET_REMARKS')).structuredContent.data.annotations.map(n => n.note);
   assert.deepEqual(await read(), expected);
+  const savedFile = path.join(root, 'state', 'remarks', `doc-${sha256(file)}.json`);
+  const savedBytes = await fs.readFile(savedFile);
   await second.edit(0, 'My unsaved draft');
   await second.frame.locator('#status').filter({ hasText: 'Remark conflict' }).waitFor();
   assert.equal(await second.editor(0).inputValue(), 'My unsaved draft');
   assert.deepEqual(await read(), expected);
-  await Promise.all([first.page.close(), second.page.close()]);
-  assert.deepEqual([...first.errors, ...second.errors], []);
+  await second.page.close();
+  const reopened = await openSidebar('reader-B');
+  const recovered = reopened.frame.getByRole('textbox', { name: 'Recovered draft' });
+  await recovered.waitFor({ timeout: 5000 });
+  assert.equal(await recovered.inputValue(), 'My unsaved draft');
+  assert.equal(await reopened.editor(0).inputValue(), expected[0]);
+  const other = await openSidebar('reader-A');
+  assert.equal(await other.frame.getByRole('textbox', { name: 'Recovered draft' }).count(), 0);
+  assert.deepEqual(await read(), expected);
+  const otherFile = path.join(root, 'other.md');
+  await fs.writeFile(otherFile, '# Another document');
+  const otherPreview = await previewFor('reader-B', otherFile) as { structuredContent: { doc: { id: string } } };
+  const otherRemarks = (await server.send('tools/call', {
+    name: 'docu_app_rpc', _meta: { 'antigravity.google/conversation_id': 'reader-B' },
+    arguments: { type: 'GET_REMARKS', docId: otherPreview.structuredContent.doc.id, payload: { recoverDrafts: true } },
+  })).result as { structuredContent: { data: { drafts: unknown[] } } };
+  assert.deepEqual(otherRemarks.structuredContent.data.drafts, []);
+  assert.deepEqual(await fs.readFile(savedFile), savedBytes);
+  await reopened.frame.getByRole('button', { name: 'Discard draft' }).click();
+  await recovered.waitFor({ state: 'detached' });
+  await reopened.page.close();
+  const again = await openSidebar('reader-B');
+  assert.equal(await again.frame.getByRole('textbox', { name: 'Recovered draft' }).count(), 0);
+  assert.deepEqual(await read(), expected);
+  assert.deepEqual([...first.errors, ...second.errors, ...reopened.errors, ...other.errors, ...again.errors], []);
+  await Promise.all([first.page.close(), other.page.close(), again.page.close()]);
 });
 
 test('relative resources respect the artifact visibility of the requesting session', async t => {

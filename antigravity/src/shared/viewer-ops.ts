@@ -365,6 +365,60 @@ export function getDocumentRemarks(file: string, ctx: RemarksContext): { annotat
   }
 }
 
+interface RemarkDraft {
+  key: string;
+  annotationId: string;
+  selectedText: string;
+  note: string;
+}
+
+function remarkDraftsPath(file: string, ctx: RemarksContext): string | undefined {
+  if (!HEX_SHA256_RE.test(ctx.contextId)) return undefined;
+  const fileHash = createHash('sha256').update(file).digest('hex');
+  return join(stateDir, 'remark-drafts', ctx.contextId, fileHash + '.json');
+}
+
+function readRemarkDrafts(target: string): RemarkDraft[] {
+  try { return JSON.parse(readFileSync(target, 'utf8')); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
+export function getRemarkDrafts(file: string, ctx: RemarksContext): RemarkDraft[] {
+  const target = remarkDraftsPath(file, ctx);
+  return target ? readRemarkDrafts(target) : [];
+}
+
+function writeRemarkFile(target: string, records: unknown[]): void {
+  const dir = dirname(target);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const temp = join(dir, `.${randomUUID()}.tmp`);
+  try {
+    writeFileSync(temp, JSON.stringify(records), { mode: 0o600, flag: 'wx' });
+    renameSync(temp, target);
+  } finally { rmSync(temp, { force: true }); }
+}
+
+// Called under the document lock. Retried conflicts keep one copy of each distinct draft.
+function retainRemarkDrafts(target: string, changes: unknown[]): boolean {
+  const stored = readRemarkDrafts(target);
+  const drafts = new Map(stored.map(draft => [draft.key, draft]));
+  let hasDraft = false;
+  for (const change of changes) {
+    const after = (change as { after?: { id: string; selectedText: string; note: string } } | null)?.after;
+    if (typeof after?.id !== 'string' || !after.id || typeof after.selectedText !== 'string' || typeof after.note !== 'string' || !after.note.trim()) continue;
+    const { id: annotationId, selectedText, note } = after;
+    const key = createHash('sha256').update(JSON.stringify([annotationId, selectedText, note])).digest('hex');
+    drafts.set(key, { key, annotationId, selectedText, note });
+    hasDraft = true;
+  }
+  if (drafts.size > MAX_REMARKS_PER_DOC) throw new InputError('Too many recovered drafts in this conversation');
+  if (drafts.size !== stored.length) writeRemarkFile(target, [...drafts.values()]);
+  return hasDraft;
+}
+
 function remarkId(note: unknown): string {
   const id = (note as { id?: unknown } | null)?.id;
   if (typeof id !== 'string' || !id.length) throw new InputError('Missing annotation ID');
@@ -419,14 +473,32 @@ export async function saveDocumentRemarks(file: string, ctx: RemarksContext, pay
     realpath: false, retries: { retries: 30, minTimeout: 20, maxTimeout: 500, randomize: true },
   });
   try {
+    const draftFile = remarkDraftsPath(file, ctx);
+    if (payload.discardDraft !== undefined) {
+      if (!draftFile || typeof payload.discardDraft !== 'string' || !HEX_SHA256_RE.test(payload.discardDraft)) {
+        throw new InputError('Invalid draft');
+      }
+      const stored = readRemarkDrafts(draftFile);
+      const remaining = stored.filter(draft => draft.key !== payload.discardDraft);
+      if (remaining.length !== stored.length) {
+        if (remaining.length) writeRemarkFile(draftFile, remaining);
+        else rmSync(draftFile, { force: true });
+      }
+      return { ok: true };
+    }
     const stored = getDocumentRemarks(file, ctx).annotations;
-    const annotations = mergeDocumentRemarks(stored, payload);
+    let annotations: unknown[];
+    try {
+      annotations = mergeDocumentRemarks(stored, payload);
+    } catch (error) {
+      if (error instanceof InputError && error.status === 409 && draftFile && payload.recoverDrafts === true
+        && Array.isArray(payload.changes) && retainRemarkDrafts(draftFile, payload.changes)) {
+        throw new InputError(error.message + ' Draft retained for this conversation.', 409);
+      }
+      throw error;
+    }
     if (!isDeepStrictEqual(stored, annotations)) {
-      const temp = join(dir, `.${randomUUID()}.tmp`);
-      try {
-        writeFileSync(temp, JSON.stringify(annotations), { mode: 0o600, flag: 'wx' });
-        renameSync(temp, target);
-      } finally { rmSync(temp, { force: true }); }
+      writeRemarkFile(target, annotations);
     }
     return { ok: true, count: annotations.length };
   } finally { await release(); }

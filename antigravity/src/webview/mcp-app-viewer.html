@@ -74,6 +74,11 @@ html[data-theme="dark"] body.mv-panel {
 .icon-btn.is-exporting.is-indeterminate svg { animation:docu-spin .9s linear infinite; }
 .nav-history-group { display:inline-flex; align-items:center; gap:2px; flex:none; }
 .nav-history-btn { width:24px; }
+.remark-recovered-drafts:empty { display:none; }
+.remark-recovered-drafts { max-height:40%; overflow:auto; padding:8px; border-bottom:1px solid var(--color-border); }
+.remark-recovered-drafts q, .remark-recovered-drafts textarea { display:block; margin-block:4px; }
+.remark-recovered-drafts textarea { box-sizing:border-box; width:100%; font:inherit; color:inherit; background:transparent; }
+.remark-recovered-drafts button { margin-inline-end:6px; }
 .remark-badge {
   position:absolute; top:-4px; right:-4px; min-width:15px; height:15px; padding:0 3px;
   border-radius:999px; font-size:10px; font-weight:600; line-height:15px; text-align:center;

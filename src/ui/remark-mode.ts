@@ -93,6 +93,7 @@ export interface RemarkModeOptions {
   documentLabel?: () => string;
   /** Optional host-provided footer action buttons rendered in the Remark sidebar */
   customFooterActions?: RemarkFooterAction[];
+  sidebarSupplement?: HTMLElement;
   /** Optional offset added when formatting line numbers for display/export (default 0; set 1 for 1-based line numbers) */
   lineNumberOffset?: number;
 }
@@ -1355,6 +1356,7 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
       <div class="remark-sidebar-list"></div>
     `;
 
+    if (options.sidebarSupplement) el.querySelector('.remark-sidebar-list')?.before(options.sidebarSupplement);
     el.classList.remove('remark-sidebar-closed');
     applyConfigStyles();
 

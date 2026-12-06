@@ -27,6 +27,7 @@ export interface AntigravityRemarkBridgeOptions {
   getDocumentName: () => string;
   isConfirmedLocalDoc: () => boolean;
   onRequestConfirmLocalDoc?: () => void;
+  sidebarSupplement: HTMLElement;
   remarksStore: {
     get: (docKey: string) => Promise<RemarkAnnotation[]>;
     save: (docKey: string, annotations: RemarkAnnotation[], changes: RemarkChange[]) => Promise<void>;
@@ -365,7 +366,10 @@ export function createAntigravityRemarkBridge(
           }
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error);
-          options.onStatus?.(`Remarks for ${item.docKey} are unsaved. ${reason} Copy your draft before reloading this view.`, true);
+          const advice = reason.endsWith('Draft retained for this conversation.')
+            ? 'Reopen this document to find it under Recovered drafts.'
+            : 'Copy your draft before reloading this view.';
+          options.onStatus?.(`Remarks for ${item.docKey} are unsaved. ${reason} ${advice}`, true);
         }
       }
     });
@@ -681,6 +685,7 @@ export function createAntigravityRemarkBridge(
       ? cleanDocumentReference(options.getDocumentUri(), options.getDocumentName())
       : safeFilenameOnly(options.getDocumentName()),
     customFooterActions,
+    sidebarSupplement: options.sidebarSupplement,
     onModeChange: (active: boolean) => {
       options.onModeChange?.(active);
     },
