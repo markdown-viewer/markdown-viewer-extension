@@ -643,6 +643,16 @@ test('Phase 0 + P1: Opaque contextId race fix, Two-Tier Trust Model (#opaque-con
   assert.equal(unconfirmedRemarkText.includes('file://'), false, 'Unconfirmed Remark send must NOT emit file:/// path');
   assert.equal(/#L\d+/.test(unconfirmedRemarkText), false, 'Unconfirmed Remark send must NOT emit #L line edit anchor');
   assert.match(unconfirmedRemarkText, /unconfirmed/i);
+  // Reopen the same opaque resource before its conversation metadata arrives.
+  const notifyFile = (method: string, params: unknown) => evalJs(page,
+    `msg => document.getElementById('ws-file').contentWindow.postMessage(msg, '*')`,
+    { jsonrpc: '2.0', method: 'ui/notifications/' + method, params });
+  await notifyFile('tool-input', { arguments: { file: wsFileArg } });
+  await unconfirmedNote.waitFor({ state: 'detached' });
+  await notifyFile('tool-result', wsFvResult);
+  await wsFrame.locator('#opaque-confirm-btn').waitFor();
+  await unconfirmedNote.waitFor();
+  assert.equal(await unconfirmedNote.inputValue(), 'Verify wording before confirming link.');
   await wsFrame.locator('#remark').click(); // close Remark sidebar
 
   // 3. Click [Confirm & Link] -> binds workbench, syncs server activeDoc so docu_export exports overview.md, enables relative links!
@@ -2662,20 +2672,34 @@ test('Phase 2: GitBook SUMMARY.md multi-chapter navigation, Book drawer tab, and
   assert.match(pdfText, /Unique chapter two beta body text/);
   await waitFor(appFrame, `() => !document.querySelector('#export').classList.contains('is-exporting')`, 5000);
 
-  const completePdf = await fs.readFile(bookPdfPath);
   await fs.rename(ch1File, ch1File + '.moved');
-  const callsBeforeFailure = bounded.getStats().callLog.length;
-  await frame.locator('#drawer-book .book-export-btn[data-book-export="pdf"]').click();
-  await frame.locator('#status').filter({ hasText: /Could not render chapters: Chapter One/ }).waitFor();
-  assert.equal(bounded.getStats().callLog.slice(callsBeforeFailure).some(c => c.type === 'EXPORT_BOOK_PDF'), false);
-  assert.deepEqual(await fs.readFile(bookPdfPath), completePdf);
-  await waitFor(appFrame, `() => !document.querySelector('#export').classList.contains('is-exporting')`);
+  for (const [format, file] of [['pdf', bookPdfPath], ['docx', bookDocxPath], ['epub', bookEpubPath]]) {
+    const completeBook = await fs.readFile(file);
+    const callsBeforeFailure = bounded.getStats().callLog.length;
+    await frame.locator('#drawer-book .book-export-btn[data-book-export="' + format + '"]').click();
+    await frame.locator('#status').filter({ hasText: /Could not render chapters: Chapter One/ }).waitFor();
+    await waitFor(appFrame, `() => !document.querySelector('#export').classList.contains('is-exporting')`);
+    const writes = bounded.getStats().callLog.slice(callsBeforeFailure)
+      .filter(call => call.type === 'SAVE_EXPORT' || call.type === 'EXPORT_BOOK_PDF');
+    assert.deepEqual(writes, [], format + ' must report the missing chapter before saving');
+    assert.deepEqual(await fs.readFile(file), completeBook, format + ' must preserve the complete file');
+  }
 
   assert.equal(bounded.getStats().concurrencyErrors, 0);
   assert.ok(bounded.getStats().peakInFlight <= 4);
   await page.close();
   assert.deepEqual(pageErrors, []);
 });
+
+async function denyClipboardWrites(frame: import('playwright-core').Frame) {
+  await evalJs(frame, `() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async () => { throw new Error('Clipboard unavailable'); } },
+    });
+    document.execCommand = () => false;
+  }`);
+}
 
 test('Phase 3: Heading hover # copy-anchor links (confirmed vs unconfirmed opaque) and toolbar export progress ring', { timeout: 120000 }, async t => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'docu-anchors-ring-')));
@@ -2727,6 +2751,13 @@ test('Phase 3: Heading hover # copy-anchor links (confirmed vs unconfirmed opaqu
   const frame = page.frameLocator('#app');
   await frame.getByRole('heading', { name: 'Architecture Overview', exact: true }).waitFor({ timeout: 20000 });
   const appFrame = page.frames().find(f => f !== page.mainFrame())!;
+
+  await denyClipboardWrites(appFrame);
+  const deniedAnchor = frame.locator('#markdown-content').getByRole('button', { name: /Architecture Overview/ });
+  await deniedAnchor.focus();
+  await page.keyboard.press('Enter');
+  await frame.locator('#status').filter({ hasText: 'Copy to clipboard failed' }).waitFor();
+  assert.equal(await deniedAnchor.getAttribute('data-copied'), null);
 
   await evalJs(appFrame, `() => {
     window.__copiedTexts = [];
@@ -2976,6 +3007,10 @@ test('two open Remark sidebars save different notes and recover a private confli
   })).result as { structuredContent: { data: { drafts: unknown[] } } };
   assert.deepEqual(otherRemarks.structuredContent.data.drafts, []);
   assert.deepEqual(await fs.readFile(savedFile), savedBytes);
+  await denyClipboardWrites(reopened.page.frames().find(f => f !== reopened.page.mainFrame())!);
+  await reopened.frame.getByRole('button', { name: 'Copy draft' }).click();
+  await reopened.frame.locator('#status').filter({ hasText: 'Copy to clipboard failed' }).waitFor();
+  assert.equal(await recovered.inputValue(), 'My unsaved draft');
   await reopened.frame.getByRole('button', { name: 'Discard draft' }).click();
   await recovered.waitFor({ state: 'detached' });
   await reopened.page.close();
@@ -2984,6 +3019,72 @@ test('two open Remark sidebars save different notes and recover a private confli
   assert.deepEqual(await read(), expected);
   assert.deepEqual([...first.errors, ...second.errors, ...reopened.errors, ...other.errors, ...again.errors], []);
   await Promise.all([first.page.close(), other.page.close(), again.page.close()]);
+});
+
+test('a reused sidebar retries a queued edit with its original document and conversation', { timeout: 30000 }, async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'docu-remark-retry-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const file = path.join(root, 'review.md');
+  await fs.writeFile(file, '# Review\n\nParagraph.');
+  const server = startMcpServer(t, { ...process.env, DOCU_MD_STATE_DIR: path.join(root, 'state') });
+  await server.send('initialize', uiInit);
+  const previewFor = async (conversation: string) => (await server.send('tools/call', {
+    name: 'docu_preview', arguments: { file_path: file }, _meta: { 'antigravity.google/conversation_id': conversation },
+  })).result as { _meta: { 'docu-md/contextId': string }; structuredContent: { doc: { id: string } } };
+  const first = await previewFor('first');
+  const second = await previewFor('second');
+  const firstContext = first._meta['docu-md/contextId'];
+  assert.notEqual(firstContext, second._meta['docu-md/contextId']);
+  // A late host acknowledgement can already carry the next conversation's metadata.
+  // Exercise the guard without addressing a document or sending any edits.
+  for (const type of ['GET_REMARKS', 'SAVE_REMARKS']) {
+    const response = (await server.send('tools/call', {
+      name: 'docu_app_rpc', arguments: { type, contextId: firstContext, docId: '', payload: {} },
+      _meta: { 'antigravity.google/conversation_id': 'second' },
+    })).result as { isError?: boolean; content: Array<{ text: string }> };
+    assert.equal(response.isError, true);
+    assert.match(response.content[0].text, /remark conversation changed/);
+  }
+  const resource = (await server.send('resources/read', { uri: 'ui://docu-md/aux.html' })).result as {
+    contents: Array<{ text: string }>;
+  };
+  const page = await browserPage(t);
+  const pageErrors: string[] = [];
+  page.on('pageerror', error => pageErrors.push(error.message));
+  const client = createBoundedMcpCaller(server);
+  const writes: Array<{ contextId: string; docId: string }> = [];
+  // Use an in-memory store to hold the first edit pending until the same iframe changes context.
+  await page.exposeFunction('__mcpCallTool', async (name: string, args: { type: string; contextId: string; docId: string }) => {
+    if (args.type === 'GET_REMARKS') {
+      const note = args.contextId === firstContext ? 'First view' : 'Second view';
+      return { structuredContent: { data: { annotations: [{
+        id: 'note', note, selectedText: 'Paragraph.', startLine: 2, endLine: 2, color: 'yellow', timestamp: 1,
+      }] } } };
+    }
+    if (args.type === 'SAVE_REMARKS') {
+      writes.push({ contextId: args.contextId, docId: args.docId });
+      if (writes.length === 1) return { isError: true, content: [{ type: 'text', text: 'Temporary save failure' }] };
+      return { structuredContent: { data: {} } };
+    }
+    return client.call(name, args);
+  });
+  await mountApp(page, resource.contents[0].text, { toolResult: first });
+  const frame = page.frameLocator('#app');
+  await frame.getByRole('heading', { name: 'Review' }).waitFor();
+  await frame.locator('#remark').click();
+  const editor = frame.locator('.remark-sidebar-note-editor');
+  await editor.fill('Pending edit');
+  await editor.blur();
+  await frame.locator('#status').filter({ hasText: 'Temporary save failure' }).waitFor();
+  await evalJs(page, `result => document.getElementById('app').contentWindow.postMessage({
+    jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: result
+  }, '*')`, second);
+  const appFrame = page.frames().find(f => f !== page.mainFrame())!;
+  await waitFor(appFrame, `() => document.querySelector('.remark-sidebar-note-editor')?.value === 'Second view'`);
+  const originalTarget = { contextId: firstContext, docId: first.structuredContent.doc.id };
+  assert.deepEqual(writes, [originalTarget, originalTarget]);
+  await page.close();
+  assert.deepEqual(pageErrors, []);
 });
 
 test('relative resources respect the artifact visibility of the requesting session', async t => {

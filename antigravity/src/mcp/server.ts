@@ -358,6 +358,11 @@ async function handleAppRpc(args: Record<string, unknown>, ctx: SessionContext):
     ? args.payload
     : {}) as Record<string, unknown>;
 
+  if ((type === 'GET_REMARKS' || type === 'SAVE_REMARKS')
+    && typeof args.contextId === 'string' && args.contextId !== ctx.contextId) {
+    throw new InputError('The remark conversation changed. Return to the original conversation to retry.', 409);
+  }
+
   let data: unknown;
   switch (type) {
     case 'BOOT': {

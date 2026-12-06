@@ -23,6 +23,7 @@ export interface AntigravityRemarkBridgeOptions {
   getContainer: () => HTMLElement | null;
   getRawMarkdown: () => string;
   readConfirmedMarkdown: () => Promise<string>;
+  getStorageKey: () => string;
   getDocumentUri: () => string;
   getDocumentName: () => string;
   isConfirmedLocalDoc: () => boolean;
@@ -100,27 +101,6 @@ function safeFilenameOnly(name: string): string {
   }
 }
 
-/**
- * Normalize a document key passed to `remarksStore.get(docKey)` / `save(docKey, annotations)`.
- * For confirmed local docs this returns the canonical URI without hash/query (matching `activeDoc.uri`);
- * for opaque docs without a URI it returns `opaque:<name>`.
- */
-function normalizeDocKey(uri: string, name: string): string {
-  const trimmedUri = (uri || '').trim();
-  if (trimmedUri) {
-    try {
-      const parsed = new URL(trimmedUri);
-      parsed.hash = '';
-      parsed.search = '';
-      if (parsed.href && parsed.href !== REMARK_CONFIG_KEY) return parsed.href;
-    } catch {
-      const noQuery = trimmedUri.split('#', 1)[0].split('?', 1)[0];
-      if (noQuery && noQuery !== REMARK_CONFIG_KEY) return noQuery;
-    }
-  }
-  const trimmedName = (name || '').trim();
-  return trimmedName ? `opaque:${trimmedName}` : 'opaque:untitled';
-}
 
 function sanitizeAnnotation(raw: unknown): RemarkAnnotation | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -369,7 +349,7 @@ export function createAntigravityRemarkBridge(
           const advice = reason.endsWith('Draft retained for this conversation.')
             ? 'Reopen this document to find it under Recovered drafts.'
             : 'Copy your draft before reloading this view.';
-          options.onStatus?.(`Remarks for ${item.docKey} are unsaved. ${reason} ${advice}`, true);
+          options.onStatus?.(`Remarks are unsaved. ${reason} ${advice}`, true);
         }
       }
     });
@@ -670,17 +650,13 @@ export function createAntigravityRemarkBridge(
   }
 
   // ─── Underlying Remark Mode controller ────────────────────────────────────
-  const getStorageKey = () => {
-    const base = normalizeDocKey(options.getDocumentUri(), options.getDocumentName());
-    return options.isConfirmedLocalDoc() || base.startsWith('opaque:') ? base : `opaque:${base}`;
-  };
   const controller: RemarkModeController = createRemarkMode({
     getContainer: options.getContainer,
     getRawMarkdown: options.getRawMarkdown,
     translate: options.translate,
     storageAdapter,
     lineNumberOffset: 1,
-    getStorageKey,
+    getStorageKey: options.getStorageKey,
     documentLabel: () => options.isConfirmedLocalDoc()
       ? cleanDocumentReference(options.getDocumentUri(), options.getDocumentName())
       : safeFilenameOnly(options.getDocumentName()),
@@ -726,6 +702,7 @@ export function createAntigravityRemarkBridge(
 
   const onDocumentChanged = async (): Promise<void> => {
     if (disposed) return;
+    controller.flushPendingEdits();
     await flushPendingWrites();
     hasLoadedOnce = true;
     await controller.loadAnnotations();
@@ -763,7 +740,7 @@ export function createAntigravityRemarkBridge(
     exit,
     onDocumentChanged,
     flushOpaqueDrafts: async () => {
-      const key = getStorageKey();
+      const key = options.getStorageKey();
       controller.flushPendingEdits();
       await flushPendingWrites();
       return { key, annotations: await options.remarksStore.get(key) };

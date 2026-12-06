@@ -171,7 +171,9 @@ const remoteImagesApprovedDocs = new Set<string>();
 const remoteImagesDismissedDocs = new Set<string>();
 const remoteImageDataCache = new Map<string, string>();
 const remoteImageInFlight = new Map<string, Promise<string>>();
-const docKeyToId = new Map<string, string>();
+const remarkTargets = new Map<string, { contextId: string; docId: string }>();
+let activeRemarkKey = '';
+let activeOpaqueRemarkRevision = -1;
 const ephemeralRemarks = new Map<string, RemarkAnnotation[]>();
 const opaqueResultReady = new Set<string>();
 const opaqueMatchDispatchedFor = new Set<string>();
@@ -218,11 +220,11 @@ docuGlobals.__DOCU_LOAD_CHUNK__ = (filename: string, key: string): Promise<unkno
   return pending;
 };
 
-async function appRpc<T = unknown>(type: string, payload: Record<string, unknown> = {}, overrideDocId?: string): Promise<T> {
+async function appRpc<T = unknown>(type: string, payload: Record<string, unknown> = {}, overrideDocId?: string, contextId = viewContextId): Promise<T> {
   const docId = overrideDocId !== undefined ? overrideDocId : activeDoc?.id || '';
   const lane = type === 'WAIT_FOR_CHANGE' ? 'watch' : 'foreground';
   const res = await callServerTool(
-    { name: 'docu_app_rpc', arguments: { type, docId, payload, contextId: viewContextId } },
+    { name: 'docu_app_rpc', arguments: { type, docId, payload, contextId } },
     { timeout: 120_000 },
     lane,
   );
@@ -235,9 +237,9 @@ async function appRpc<T = unknown>(type: string, payload: Record<string, unknown
   return (sc?.data as T);
 }
 
-async function saveRemarkChanges(docId: string, changes: RemarkChange[], recoverDrafts = false): Promise<void> {
+async function saveRemarkChanges(docId: string, changes: RemarkChange[], recoverDrafts = false, contextId = viewContextId): Promise<void> {
   try {
-    await appRpc('SAVE_REMARKS', { changes, recoverDrafts }, docId);
+    await appRpc('SAVE_REMARKS', { changes, recoverDrafts }, docId, contextId);
   } catch (error) {
     if (error instanceof Error && error.message.includes('Expected annotations array')) {
       throw new Error('Refresh the docu.md MCP server and retry saving your remarks in this view.');
@@ -612,42 +614,23 @@ function showUnresolvedOpaqueImagesWarning() {
   }
 }
 
-function normalizeRemarkLookupUri(raw: string): string {
-  const stripped = raw.startsWith('rmk:') ? raw.slice(4) : raw;
-  try {
-    const u = new URL(stripped);
-    u.hash = '';
-    u.search = '';
-    return u.href;
-  } catch {
-    return stripped.split('#', 1)[0].split('?', 1)[0];
-  }
+function bindRemarkDocument(doc: SwitcherDocument) {
+  activeRemarkKey = JSON.stringify([activeDocContextId, doc.uri]);
+  remarkTargets.set(activeRemarkKey, { contextId: activeDocContextId, docId: doc.id });
 }
 
-function rememberDocMapping(uri: string | undefined, id: string | undefined) {
-  if (!uri || !id) return;
-  const key = normalizeRemarkLookupUri(uri);
-  if (key) docKeyToId.set(key, id);
-}
-
-function resolveDocIdForRemarkKey(docKey: string): string | null {
-  if (!docKey || docKey.startsWith('opaque:')) return null;
-  const uri = normalizeRemarkLookupUri(docKey);
-  if (!uri || uri.startsWith('name:') || uri === 'untitled') return null;
-  if (activeDoc && normalizeRemarkLookupUri(activeDoc.uri) === uri) return activeDoc.id;
-  const cached = docKeyToId.get(uri);
-  if (cached) return cached;
-  const fromList = docs.find(d => normalizeRemarkLookupUri(d.uri) === uri);
-  if (fromList) {
-    docKeyToId.set(uri, fromList.id);
-    return fromList.id;
+async function bindOpaqueRemarks(scopedKey: string, revision: number) {
+  if (activeDoc || revision !== fileRevision || activeRemarkKey === scopedKey || !remarkBridge) return;
+  const pending = await remarkBridge.flushOpaqueDrafts();
+  if (activeDoc || revision !== fileRevision || pending.key !== activeRemarkKey) return;
+  if (pending.annotations.length) {
+    const merged = new Map((ephemeralRemarks.get(scopedKey) ?? []).map(note => [note.id, note]));
+    for (const note of pending.annotations) merged.set(note.id, note);
+    ephemeralRemarks.set(scopedKey, [...merged.values()]);
+    ephemeralRemarks.delete(pending.key);
   }
-  const fromTree = fileTree?.findFile(uri);
-  if (fromTree) {
-    docKeyToId.set(uri, fromTree.id);
-    return fromTree.id;
-  }
-  return null;
+  activeRemarkKey = scopedKey;
+  await remarkBridge.onDocumentChanged();
 }
 
 function hideOpaqueConfirmBar() {
@@ -1027,6 +1010,7 @@ function applyCurrentHeadingAnchors() {
     container,
     getCopyTarget: slug => (activeDoc ? `${activeDoc.uri}#${slug}` : `#${slug}`),
     copyText: copyTextToClipboard,
+    onCopyError: report,
     onCopied: target => showStatusText(`Copied link: ${target}`, true, 2500),
     translate,
   });
@@ -1387,7 +1371,11 @@ async function copyTextToClipboard(text: string): Promise<void> {
   ta.style.opacity = '0';
   document.body.appendChild(ta);
   ta.select();
-  try { document.execCommand('copy'); } finally { ta.remove(); }
+  try {
+    if (!document.execCommand('copy')) throw new Error('Copy to clipboard failed.');
+  } finally {
+    ta.remove();
+  }
 }
 
 function renderBreadcrumbs(crumb: DocumentBreadcrumb | null) {
@@ -1546,6 +1534,7 @@ async function openAuxDoc(
     saveCurrentScrollPosition(true);
   }
   const docId = doc.id;
+  const contextId = viewContextId;
   const skeleton = element('doc-loading-skeleton');
   let skeletonTimer: number | null = null;
   if (open) {
@@ -1553,20 +1542,21 @@ async function openAuxDoc(
   }
   let data: { id: string; rev: string; content: string };
   try {
-    data = await appRpc<{ id: string; rev: string; content: string }>('READ_DOC', { open }, docId);
+    data = await appRpc<{ id: string; rev: string; content: string }>('READ_DOC', { open }, docId, contextId);
   } finally {
     if (skeletonTimer !== null) clearTimeout(skeletonTimer);
     skeleton.hidden = true;
   }
+  if (contextId !== viewContextId) return;
   if (open && !opts?.skipHistoryPush) {
     pushNavHistory(doc);
   }
   activeDoc = doc;
-  rememberDocMapping(doc.uri, doc.id);
   activeOpaqueUri = '';
   tentativeOpaqueMatch = null;
   hideOpaqueConfirmBar();
-  activeDocContextId = viewContextId;
+  activeDocContextId = contextId;
+  bindRemarkDocument(doc);
   activeFilename = doc.name;
   activeContent = data.content;
   activeRev = data.rev;
@@ -1680,7 +1670,6 @@ async function applyAuxListing(
     fileTree?.setRootsAndPages(treeRoots, treePages);
   }
   docs = result.docs;
-  for (const d of docs) rememberDocMapping(d.uri, d.id);
   workspaces = result.workspaces;
   watchDirs = result.watchDirs;
   watchId = result.watchId;
@@ -1716,11 +1705,12 @@ async function applyAuxListing(
       // Apply requested per-preview theme BEFORE opening so the document only renders once.
       if (themeChanged && themeId) await panelActions.theme(themeId, false, false);
       clearStatus();
-      await openAuxDoc(target, true);
+      await openAuxDoc(target, true, { forceRender: Boolean(activeDoc && activeDocContextId !== viewContextId) });
     } else {
       // Same document (e.g., agent re-previewed after edit, or server restarted and rotated docId).
       // Update in place without clearing the DOM or resetting scroll position.
       activeDoc = target;
+      bindRemarkDocument(target);
       switcher?.setActive(target.id);
       const crumb = fileTree?.setActive(target.uri, target.id, true) ?? null;
       renderBreadcrumbs(crumb);
@@ -1828,7 +1818,6 @@ async function refreshSingleRoots(rootIds: string[]) {
     fileTree?.updateRootPage(page, false);
   }
   docs = flattenTreeToDocs(treeRoots, treePages);
-  for (const d of docs) rememberDocMapping(d.uri, d.id);
   const activeStillExists = await findActiveDocument();
   switcher?.setState(docs, activeStillExists?.id || docs[0]?.id || '', watchDirs, workspaces);
 
@@ -1875,14 +1864,13 @@ async function refreshWorkbenchKeepingActiveDoc() {
   treePages = { ...tree.pages };
   fileTree?.setRootsAndPages(treeRoots, treePages);
   docs = listing.docs;
-  for (const d of docs) rememberDocMapping(d.uri, d.id);
   workspaces = listing.workspaces;
   watchDirs = listing.watchDirs;
   watchId = listing.watchId;
   const activeStill = await findActiveDocument();
   if (activeStill) {
     activeDoc = activeStill;
-    rememberDocMapping(activeStill.uri, activeStill.id);
+    bindRemarkDocument(activeStill);
     switcher?.setState(docs, activeStill.id, watchDirs, workspaces);
     const crumb = fileTree?.setActive(activeStill.uri, activeStill.id, false) ?? null;
     renderBreadcrumbs(crumb);
@@ -1901,6 +1889,12 @@ async function renderOpaqueFile(name: string, resourceUri: string, content: stri
   activeDoc = null;
   void refreshBookContext(null);
   activeOpaqueUri = resourceUri || '';
+  const previousRemarkKey = activeRemarkKey;
+  activeOpaqueRemarkRevision = fileRevision;
+  const scopedKey = JSON.stringify(['opaque', viewContextId, resourceUri || name]);
+  activeRemarkKey = opaqueResultReady.has(resourceUri)
+    ? scopedKey
+    : JSON.stringify(['pending-file', fileRevision]);
   activeFilename = name || 'document.md';
   activeContent = content;
   activeRev = '';
@@ -1914,7 +1908,10 @@ async function renderOpaqueFile(name: string, resourceUri: string, content: stri
   clearStatus();
   updateButtons();
   suppressUserScrollDetectUntil = Date.now() + 350;
-  await panelActions.open({ content, documentKey: resourceUri || activeFilename, filename: activeFilename });
+  await panelActions.open({
+    content, documentKey: resourceUri || activeFilename, filename: activeFilename,
+    forceRender: previousRemarkKey !== activeRemarkKey,
+  });
 
   // Wait for docu_file_viewer's authoritative onToolResult (carrying _meta['docu-md/contextId'])
   // before running MATCH_OPAQUE_FILE so conversation Artifacts are never missed or mis-bound!
@@ -2025,6 +2022,12 @@ bootstrap.attachHandlers({
       viewContextId = typeof contextId === 'string' ? contextId : '';
       clearOpaqueFallbackTimer();
       opaqueResultReady.add(uri);
+      if (hadInput && !activeDoc && activeOpaqueUri === uri && activeOpaqueRemarkRevision === fileRevision) {
+        // Keep edits made before the host supplied this file's conversation metadata.
+        const scopedKey = JSON.stringify(['opaque', viewContextId, uri]);
+        const revision = fileRevision;
+        void enqueue(() => bindOpaqueRemarks(scopedKey, revision));
+      }
       if (!hadInput) {
         void loadOpaqueFile(sc.file);
       } else if (
@@ -2410,16 +2413,18 @@ async function start() {
       }
     },
     sidebarSupplement: remarkDraftSection,
+    getStorageKey: () => activeRemarkKey,
     remarksStore: {
       get: async (docKey: string) => {
-        const docId = resolveDocIdForRemarkKey(docKey);
-        if (!docId) {
+        const target = remarkTargets.get(docKey);
+        if (!target) {
           return (ephemeralRemarks.get(docKey) || []).map(a => ({ ...a }));
         }
+        const { docId, contextId } = target;
         const scope = currentRemarkScope();
-        const recoverDrafts = Boolean(scope && docId === activeDoc?.id);
+        const recoverDrafts = Boolean(scope && docId === activeDoc?.id && contextId === viewContextId);
         const res = await appRpc<{ annotations?: RemarkAnnotation[]; drafts?: RecoveredRemarkDraft[] }>(
-          'GET_REMARKS', { recoverDrafts }, docId,
+          'GET_REMARKS', { recoverDrafts }, docId, contextId,
         );
         if (recoverDrafts && scope === currentRemarkScope()) {
           renderedDraftScope = scope;
@@ -2431,13 +2436,13 @@ async function start() {
         return Array.isArray(res?.annotations) ? res.annotations : [];
       },
       save: async (docKey, annotations, changes) => {
-        const docId = resolveDocIdForRemarkKey(docKey);
-        if (!docId) {
+        const target = remarkTargets.get(docKey);
+        if (!target) {
           if (annotations.length > 0) ephemeralRemarks.set(docKey, annotations.map(a => ({ ...a })));
           else ephemeralRemarks.delete(docKey);
           return;
         }
-        await saveRemarkChanges(docId, changes, Boolean(currentRemarkScope() && activeDoc?.id === docId));
+        await saveRemarkChanges(target.docId, changes, Boolean(target.contextId), target.contextId);
       },
     },
     storage: {
@@ -2829,14 +2834,15 @@ async function start() {
   ) => {
     clearOpaqueFallbackTimer();
     const revision = fileRevision;
+    const contextId = viewContextId;
     const prevOpaqueKey = activeOpaqueUri || activeFilename;
     const drafts = await remarkBridge?.flushOpaqueDrafts();
-    if (revision !== fileRevision) return;
+    if (revision !== fileRevision || contextId !== viewContextId) return;
     if (drafts?.annotations.length) {
       // An older server replaces the whole document when it receives an annotations array.
       const additions = drafts.annotations.map(after => ({ id: after.id, before: null, after }));
-      await saveRemarkChanges(match.id, additions);
-      if (revision !== fileRevision) return;
+      await saveRemarkChanges(match.id, additions, false, contextId);
+      if (revision !== fileRevision || contextId !== viewContextId) return;
     }
     await openAuxDoc(match, true, { scrollLine: panelActions.getScrollLine(), forceRender: true, rebindOpaque: true });
     if (drafts) ephemeralRemarks.delete(drafts.key);

@@ -2,6 +2,7 @@ export interface HeadingAnchorsOptions {
   container: HTMLElement;
   getCopyTarget: (slug: string) => string;
   copyText: (text: string) => Promise<void>;
+  onCopyError?: (error: unknown) => void;
   onCopied?: (target: string) => void;
   translate?: (key: string) => string;
 }
@@ -126,9 +127,7 @@ function attachDelegatedClick(container: HTMLElement): void {
 
         opts.onCopied?.(copyTarget);
       })
-      .catch(() => {
-        // Keep clipboard failures non-fatal
-      });
+      .catch(error => opts.onCopyError?.(error));
   });
 }
 

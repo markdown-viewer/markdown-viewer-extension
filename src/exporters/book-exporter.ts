@@ -243,6 +243,7 @@ export async function buildMergedMarkdown(options: BuildMergedMarkdownOptions): 
 // ============================================================================
 
 export interface ExportBookToDocxOptions {
+  requireCompleteBook?: boolean;
   pages: BookPage[];
   navEntries?: BookTocEntry[];
   /**
@@ -287,6 +288,12 @@ export async function exportBookToDocx(options: ExportBookToDocxOptions): Promis
 
   const merged = await buildMergedMarkdown({ pages, navEntries, fetchPage, onProgress, signal });
 
+  if (options.requireCompleteBook && merged.skipped.length) {
+    const titles = new Map(pages.map(page => [page.href, page.title]));
+    const failed = merged.skipped.map(page => titles.get(page.href) || page.href);
+    throw new Error(`Could not render chapters: ${failed.join(', ')}`);
+  }
+
   const markdown = buildBookDocumentMarkdown(bookTitle, merged.markdown);
 
   // Dynamically import to avoid circular dependencies (same pattern as viewer-host)
@@ -310,6 +317,7 @@ export async function exportBookToDocx(options: ExportBookToDocxOptions): Promis
 }
 
 export interface ExportBookToEpubOptions {
+  requireCompleteBook?: boolean;
   pages: BookPage[];
   navEntries?: BookTocEntry[];
   /**
@@ -382,6 +390,9 @@ export async function exportBookToEpub(options: ExportBookToEpubOptions): Promis
   const filename = filenameOption || title;
 
   try {
+    if (options.requireCompleteBook && rendered.failedChapters.length) {
+      throw new Error(`Could not render chapters: ${rendered.failedChapters.join(', ')}`);
+    }
     // Dynamically import to avoid circular dependencies (same pattern as viewer-host)
     const EpubExporterModule = await import('./epub-exporter');
     const chapterElements = Array.from(rendered.container.querySelectorAll('.book-chapter'));

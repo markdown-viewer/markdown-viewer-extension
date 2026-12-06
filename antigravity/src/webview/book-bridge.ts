@@ -919,6 +919,7 @@ export function createAntigravityBookBridge(
           throw new Error('exportBookToDocx is unavailable in chunk-book');
         }
         const result = await bookMod.exportBookToDocx({
+          requireCompleteBook: true,
           pages,
           navEntries,
           bookTitle,
@@ -933,16 +934,12 @@ export function createAntigravityBookBridge(
         if (!savedViaInterceptor) {
           throw new Error('Book DOCX export did not emit output file');
         }
-        if (result.skippedCount && result.skippedCount > 0) {
-          options.onStatus?.(
-            tSafe('book_export_skipped_pages', '{0} chapter(s) could not be read and were skipped.', String(result.skippedCount)),
-          );
-        }
       } else {
         if (typeof bookMod.exportBookToEpub !== 'function') {
           throw new Error('exportBookToEpub is unavailable in chunk-book');
         }
         const result = await bookMod.exportBookToEpub({
+          requireCompleteBook: true,
           pages,
           navEntries,
           bookTitle,
@@ -958,11 +955,6 @@ export function createAntigravityBookBridge(
         }
         if (!savedViaInterceptor) {
           throw new Error('Book EPUB export did not emit output file');
-        }
-        if (result.skippedCount && result.skippedCount > 0) {
-          options.onStatus?.(
-            tSafe('book_export_skipped_pages', '{0} chapter(s) could not be read and were skipped.', String(result.skippedCount)),
-          );
         }
       }
       options.onProgress?.(100, 100, `Exported ${outFilename}`);
