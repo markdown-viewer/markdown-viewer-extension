@@ -5,6 +5,7 @@ import {
   truncate, formatLineRef, getBlockRange, rangesOverlap, isMediaBlock,
   formatExportText,
   findTrLineInBlock, findLiLineInBlock, findCodeLineInBlock, narrowLineInBlock,
+  findUnblockedOccurrence, findLineScopeInBlock,
   generateHighlightCSS, findSentenceBounds, SENTENCE_END_RE,
   COLOR_MAP, COLOR_LABELS, SKIP_ANNOTATION_TAGS,
   serializeAnnotations, parseRemarksFile, mergeAnnotations,
@@ -661,28 +662,37 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
    * Skips existing <mark> elements to avoid double-wrapping.
    */
   function findTextRange(root: Element, text: string): Range | null {
-    const full = root.textContent || '';
-    const idx = full.indexOf(text);
+    // Collect every text node, flagging those already inside a mark. Marked
+    // text must still count toward offsets (it is part of root.textContent),
+    // but a new match may not overlap it.
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const nodes: Text[] = [];
+    const segments: Array<{ text: string; blocked: boolean }> = [];
+    let node: Node | null;
+    while ((node = walker.nextNode())) {
+      nodes.push(node as Text);
+      segments.push({
+        text: (node as Text).textContent || '',
+        blocked: !!(node as Text).parentElement?.closest('mark.remark-ann'),
+      });
+    }
+
+    const idx = findUnblockedOccurrence(segments, text);
     if (idx === -1) return null;
 
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     let charCount = 0;
     let startNode: Text | null = null;
     let startOffset = 0;
     let endNode: Text | null = null;
     let endOffset = 0;
-    let node: Node | null;
-
-    while ((node = walker.nextNode())) {
-      // Skip text inside existing marks
-      if ((node as Text).parentElement?.closest('mark.remark-ann')) continue;
-      const len = (node as Text).textContent!.length;
+    for (let i = 0; i < nodes.length; i++) {
+      const len = segments[i].text.length;
       if (!startNode && charCount + len > idx) {
-        startNode = node as Text;
+        startNode = nodes[i];
         startOffset = idx - charCount;
       }
-      if (charCount + len >= idx + text.length) {
-        endNode = node as Text;
+      if (startNode && charCount + len >= idx + text.length) {
+        endNode = nodes[i];
         endOffset = idx + text.length - charCount;
         break;
       }
@@ -696,6 +706,16 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
       range.setEnd(endNode, endOffset);
       return range;
     } catch { return null; }
+  }
+
+  /**
+   * Locate an annotation's text inside a block, preferring the exact table
+   * row / list item its startLine points at so repeated words in other rows
+   * are not picked instead.
+   */
+  function findAnnotationRange(block: Element, ann: RemarkAnnotation): Range | null {
+    const scope = findLineScopeInBlock(block, ann.startLine);
+    return (scope && findTextRange(scope, ann.selectedText)) || findTextRange(block, ann.selectedText);
   }
 
   /**
@@ -816,7 +836,7 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
         const { start: blockLine, end: blockEnd } = getBlockRange(block);
         if (!rangesOverlap(blockLine, blockEnd, ann.startLine, ann.endLine)) continue;
 
-        const range = findTextRange(block, ann.selectedText);
+        const range = findAnnotationRange(block, ann);
         if (range) {
           applyMark(range, ann.id, ann.color);
           marked = true;
@@ -1314,7 +1334,7 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
           for (const block of blocks) {
             const { start, end } = getBlockRange(block);
             if (rangesOverlap(start, end, ann.startLine, ann.endLine)) {
-              const range = findTextRange(block, ann.selectedText);
+              const range = findAnnotationRange(block, ann);
               if (range) applyMark(range, id, color);
               break;
             }

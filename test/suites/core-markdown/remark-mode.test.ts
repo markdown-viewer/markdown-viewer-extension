@@ -19,6 +19,8 @@ import {
   findLiLineInBlock,
   findCodeLineInBlock,
   narrowLineInBlock,
+  findUnblockedOccurrence,
+  findLineScopeInBlock,
   generateHighlightCSS,
   findSentenceBounds,
   locateOffsetInNodes,
@@ -1034,5 +1036,87 @@ describe('locateSubstringInNodes', () => {
       start: { nodeIndex: 0, localOffset: 5 },
       end: { nodeIndex: 0, localOffset: 5 },
     });
+  });
+});
+
+// ─── findUnblockedOccurrence ──────────────────────────────────────────────────
+// Regression: restoring a second annotation in the same table must not be
+// shifted by the length of text already wrapped in an earlier mark.
+
+describe('findUnblockedOccurrence', () => {
+  it('counts blocked (marked) text toward offsets', () => {
+    // "unit" is already marked; "yes" must still be found at its true offset.
+    const segments = [
+      { text: 'Layer', blocked: false },
+      { text: 'unit', blocked: true },
+      { text: 'no', blocked: false },
+      { text: 'integration', blocked: false },
+      { text: 'yes', blocked: false },
+      { text: '\n', blocked: false },
+      { text: 'the real app', blocked: false },
+    ];
+    const full = segments.map(s => s.text).join('');
+    assert.strictEqual(findUnblockedOccurrence(segments, 'yes'), full.indexOf('yes'));
+  });
+
+  it('skips an occurrence that overlaps a blocked segment', () => {
+    const segments = [
+      { text: 'yes', blocked: true },
+      { text: ' and ', blocked: false },
+      { text: 'yes', blocked: false },
+    ];
+    assert.strictEqual(findUnblockedOccurrence(segments, 'yes'), 8);
+  });
+
+  it('returns -1 when every occurrence is blocked or text is empty', () => {
+    const segments = [{ text: 'yes', blocked: true }, { text: 'no', blocked: false }];
+    assert.strictEqual(findUnblockedOccurrence(segments, 'yes'), -1);
+    assert.strictEqual(findUnblockedOccurrence(segments, ''), -1);
+  });
+});
+
+// ─── findLineScopeInBlock ─────────────────────────────────────────────────────
+
+describe('findLineScopeInBlock', () => {
+  const headTr = { tagName: 'TR', id: 'head' };
+  const bodyTrs = [{ tagName: 'TR', id: 'r0' }, { tagName: 'TR', id: 'r1' }];
+  const table = {
+    tagName: 'TABLE',
+    querySelector(sel: string) { return sel === 'thead tr' ? headTr : null; },
+    querySelectorAll(sel: string) { return sel === 'tbody tr' ? bodyTrs : []; },
+  };
+  const tableBlock = {
+    tagName: 'DIV',
+    getAttribute(n: string) { return n === 'data-line' ? '101' : null; },
+    querySelector(sel: string) { return sel === 'table' ? table : null; },
+    querySelectorAll() { return []; },
+  } as unknown as Element;
+
+  it('maps table lines to header / body rows', () => {
+    assert.strictEqual(findLineScopeInBlock(tableBlock, 101), headTr);
+    assert.strictEqual(findLineScopeInBlock(tableBlock, 102), null); // separator
+    assert.strictEqual(findLineScopeInBlock(tableBlock, 103), bodyTrs[0]);
+    assert.strictEqual(findLineScopeInBlock(tableBlock, 104), bodyTrs[1]);
+    assert.strictEqual(findLineScopeInBlock(tableBlock, 105), null);
+    assert.strictEqual(findLineScopeInBlock(tableBlock, 100), null);
+  });
+
+  it('maps list lines to li by index and returns null for plain blocks', () => {
+    const lis = [{ tagName: 'LI', id: 'a' }, { tagName: 'LI', id: 'b' }];
+    const listBlock = {
+      tagName: 'DIV',
+      getAttribute(n: string) { return n === 'data-line' ? '5' : null; },
+      querySelector() { return null; },
+      querySelectorAll(sel: string) { return sel === 'li' ? lis : []; },
+    } as unknown as Element;
+    assert.strictEqual(findLineScopeInBlock(listBlock, 6), lis[1]);
+
+    const pBlock = {
+      tagName: 'P',
+      getAttribute() { return '1'; },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+    } as unknown as Element;
+    assert.strictEqual(findLineScopeInBlock(pBlock, 1), null);
   });
 });
