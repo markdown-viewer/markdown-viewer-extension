@@ -476,7 +476,11 @@ export interface EpubReaderEnvironment {
   stripVar: boolean;
 }
 
-export async function createBrowserRenderHarness(options: { inputPath: string; chromePath?: string } ): Promise<BrowserRenderHarness> {
+export async function createBrowserRenderHarness(options: {
+  inputPath: string;
+  chromePath?: string;
+  configurePage?: (page: Page) => Promise<void>;
+}): Promise<BrowserRenderHarness> {
   await fs.access(path.join(cliAssetDir, 'browser-renderer.js')).catch(() => {
     throw new Error('CLI browser assets are missing. Run "npm run build:cli" first.');
   });
@@ -488,6 +492,7 @@ export async function createBrowserRenderHarness(options: { inputPath: string; c
   const browser: Browser = await launchBrowser({ chromePath: options.chromePath });
   const context: BrowserContext = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
   const page: Page = await context.newPage();
+  await options.configurePage?.(page);
   await page.goto(server.pageUrl, { waitUntil: 'load' });
   await page.waitForFunction(() => typeof window.markdownCli?.snapshotDom === 'function');
 
