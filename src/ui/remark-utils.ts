@@ -361,6 +361,58 @@ export function locateOffsetInNodes(
 }
 
 /**
+ * Find the first occurrence of `text` in the concatenation of `segments` that
+ * does not overlap any segment flagged `blocked` (e.g. text already wrapped in
+ * an annotation <mark>). Offsets are relative to the full concatenation, so
+ * blocked segments still count toward positions — they just can't be matched.
+ * Returns -1 when no unblocked occurrence exists.
+ */
+export function findUnblockedOccurrence(
+  segments: ReadonlyArray<{ text: string; blocked: boolean }>,
+  text: string,
+): number {
+  if (!text) return -1;
+  const full = segments.map(s => s.text).join('');
+  const blocked: Array<[number, number]> = [];
+  let pos = 0;
+  for (const seg of segments) {
+    if (seg.blocked && seg.text.length > 0) blocked.push([pos, pos + seg.text.length]);
+    pos += seg.text.length;
+  }
+  let idx = full.indexOf(text);
+  while (idx !== -1) {
+    const end = idx + text.length;
+    if (!blocked.some(([bs, be]) => idx < be && end > bs)) return idx;
+    idx = full.indexOf(text, idx + 1);
+  }
+  return -1;
+}
+
+/**
+ * Find the sub-element of a block that renders a given markdown line:
+ * a table row (inverse of findTrLineInBlock) or a list item (inverse of
+ * findLiLineInBlock). Returns null when the block has no such sub-structure
+ * or the line does not map to one.
+ */
+export function findLineScopeInBlock(blockEl: Element, line: number): Element | null {
+  const blockStart = Number(blockEl.getAttribute('data-line')) || 0;
+  const offset = line - blockStart;
+  if (offset < 0) return null;
+
+  const table = blockEl.tagName === 'TABLE' ? blockEl : blockEl.querySelector('table');
+  if (table) {
+    if (offset === 0) return table.querySelector('thead tr');
+    const rows = table.querySelectorAll('tbody tr');
+    return rows[offset - 2] ?? null;
+  }
+
+  const lis = blockEl.querySelectorAll('li');
+  if (lis.length > 0) return lis[offset] ?? null;
+
+  return null;
+}
+
+/**
  * Find start and end positions for a substring within concatenated text nodes.
  * Used by findTextRange to map text.indexOf() result to node-level offsets.
  */
