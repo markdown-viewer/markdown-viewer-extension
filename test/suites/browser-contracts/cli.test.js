@@ -12,6 +12,11 @@ import {
   parseArgs,
   parseSummaryPages,
 } from '../../../scripts/documd.js';
+import {
+  hasHiddenPathSegment,
+  isAllowedAssetFile,
+  isWithinRoot,
+} from '../../../scripts/shared/local-asset-path.ts';
 import { DEFAULT_RENDER_SETTINGS } from '../../../src/config/defaults.ts';
 
 describe('Markdown HTML CLI arguments', () => {
@@ -52,6 +57,29 @@ describe('Markdown HTML CLI arguments', () => {
     assert.equal(options.tableLayout, 'left');
     assert.equal(options.tableMergeEmpty, true);
     assert.equal(options.timeoutMs, 30_000);
+  });
+
+  it('supports --no-merge-empty-cells and repeatable --batch-output', () => {
+    const options = parseArgs([
+      'notes.md',
+      '--no-merge-empty-cells',
+      '--batch-output', 'docx=out/notes.docx',
+      '--batch-output', 'PDF=out/notes.pdf',
+    ]);
+    assert.equal(options.tableMergeEmpty, false);
+    assert.deepEqual(options.batchOutputs, [
+      { format: 'docx', output: 'out/notes.docx' },
+      { format: 'pdf', output: 'out/notes.pdf' },
+    ]);
+
+    assert.throws(
+      () => parseArgs(['notes.md', '--batch-output', 'invalid']),
+      /--batch-output expects <format>=<path>/,
+    );
+    assert.throws(
+      () => parseArgs(['notes.md', '--batch-output', 'png=out.png']),
+      /Unsupported --batch-output format/,
+    );
   });
 
   it('rejects invalid enum options', () => {
@@ -366,5 +394,32 @@ describe('standalone dist/cli publish directory', () => {
       encoding: 'utf8',
     });
     assert.match(out, /^documd v\d+\.\d+\.\d+ — https:\/\/docu\.md/, `unexpected --version output: ${out}`);
+  });
+});
+
+describe('local-asset-path boundary helpers', () => {
+  it('checks root containment without prefix confusion', () => {
+    assert.equal(isWithinRoot('/repo', '/repo/docs/img.png', path.posix), true);
+    assert.equal(isWithinRoot('/repo', '/repo', path.posix), false);
+    assert.equal(isWithinRoot('/repo', '/repo-other/img.png', path.posix), false);
+    assert.equal(isWithinRoot('/repo', '/etc/passwd', path.posix), false);
+  });
+
+  it('blocks hidden segments except allowed config folders', () => {
+    assert.equal(hasHiddenPathSegment('docs/img.png'), false);
+    assert.equal(hasHiddenPathSegment('.github/assets/logo.png'), false);
+    assert.equal(hasHiddenPathSegment('.agents/spec.md'), false);
+    assert.equal(hasHiddenPathSegment('.gemini/report.md'), true);
+    assert.equal(hasHiddenPathSegment('.gemini/oauth_creds.json'), true);
+    assert.equal(hasHiddenPathSegment('.env'), true);
+    assert.equal(hasHiddenPathSegment('sub/.git/config'), true);
+  });
+
+  it('allows only safe asset and supported document extensions', () => {
+    assert.equal(isAllowedAssetFile('diagram.png'), true);
+    assert.equal(isAllowedAssetFile('diagram.mmd'), true);
+    assert.equal(isAllowedAssetFile('deck.slides.md'), true);
+    assert.equal(isAllowedAssetFile('secrets.pem'), false);
+    assert.equal(isAllowedAssetFile('script.sh'), false);
   });
 });

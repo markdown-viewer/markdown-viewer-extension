@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 import { chromium } from 'playwright-core';
 
+import { isWithinRoot, hasHiddenPathSegment, isAllowedAssetFile } from './shared/local-asset-path.ts';
 import { DEFAULT_RENDER_SETTINGS } from '../src/config/defaults.ts';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
@@ -62,6 +63,7 @@ exports anyway).
 Options:
       --format <f>          html, epub, docx, pdf, svg, png or drawio
                             (with --assets: png or svg, the figure format)
+      --batch-output <f=p>  Export multiple formats in one browser run (repeatable, e.g. docx=out.docx)
   -b, --book                Whole-book export: input is a GitBook SUMMARY.md
       --assets <dir>        Export the document's figures and images into <dir>
       --kind <k>            With --assets: all (default), diagrams or images
@@ -76,7 +78,7 @@ Options:
       --table-layout <mode> left, center, or center-full-width (default: ${DEFAULT_RENDER_SETTINGS.tableLayout})
       --image-layout <mode> left or center (default: ${DEFAULT_RENDER_SETTINGS.imageLayout})
       --diagram-layout <mode> left or center (default: ${DEFAULT_RENDER_SETTINGS.diagramLayout})
-      --merge-empty-cells   Merge empty Markdown table cells (default: on)
+      --[no-]merge-empty-cells  Enable or disable merging empty Markdown table cells (default: on)
       --first-line-indent <n>  First-line indent in characters, 0-4 (default: ${DEFAULT_RENDER_SETTINGS.firstLineIndent})
       --png-width <px>      Viewport width for --format png on a document (default: 1180)
       --png-scale <n>       Device pixel ratio for --format png, 1-4 (default: 2)
@@ -169,6 +171,7 @@ export function parseArgs(args) {
     tableMergeEmpty: DEFAULT_RENDER_SETTINGS.tableMergeEmpty,
     firstLineIndent: DEFAULT_RENDER_SETTINGS.firstLineIndent,
     browserArgs: [],
+    batchOutputs: [],
     assetKind: 'all',
     failOnError: true,
     timeoutMs: 120_000,
@@ -202,6 +205,18 @@ export function parseArgs(args) {
     } else if (arg === '--format') {
       options.format = takeValue(args, i, arg);
       i += 1;
+    } else if (arg === '--batch-output') {
+      const spec = takeValue(args, i, arg);
+      const eq = spec.indexOf('=');
+      if (eq <= 0 || eq === spec.length - 1) {
+        throw new Error('--batch-output expects <format>=<path> (e.g. docx=/path/out.docx)');
+      }
+      const fmt = spec.slice(0, eq).toLowerCase();
+      if (!['html', 'epub', 'docx', 'pdf'].includes(fmt)) {
+        throw new Error(`Unsupported --batch-output format "${fmt}"; expected html, epub, docx, or pdf`);
+      }
+      options.batchOutputs.push({ format: fmt, output: spec.slice(eq + 1) });
+      i += 1;
     } else if (arg === '-t' || arg === '--theme') {
       options.theme = takeValue(args, i, arg);
       i += 1;
@@ -223,8 +238,8 @@ export function parseArgs(args) {
     } else if (arg === '--diagram-layout') {
       options.diagramLayout = takeValue(args, i, arg);
       i += 1;
-    } else if (arg === '--merge-empty-cells') {
-      options.tableMergeEmpty = true;
+    } else if (arg === '--merge-empty-cells' || arg === '--no-merge-empty-cells') {
+      options.tableMergeEmpty = arg === '--merge-empty-cells';
     } else if (arg === '--first-line-indent') {
       const chars = Number(takeValue(args, i, arg));
       if (!Number.isInteger(chars) || chars < 0 || chars > 4) {
@@ -483,8 +498,16 @@ function isWithin(root, candidate) {
   return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
 }
 
-async function sendFile(response, filePath) {
+async function sendFile(response, filePath, root, restrictAssets = false) {
   try {
+    if (root) {
+      filePath = await fs.realpath(filePath);
+      if (!isWithinRoot(root, filePath) || (restrictAssets &&
+          (hasHiddenPathSegment(path.relative(root, filePath)) || !isAllowedAssetFile(filePath)))) {
+        response.writeHead(403).end('Forbidden document resource');
+        return;
+      }
+    }
     const data = await fs.readFile(filePath);
     response.writeHead(200, {
       'content-type': mimeType(filePath),
@@ -556,6 +579,15 @@ function localPathFromVirtual(value) {
 async function startAssetServer(documentDir) {
   const token = crypto.randomBytes(18).toString('hex');
   const basePath = `/__documd/${token}`;
+  // Embedded callers can supply an explicit root when the input is a staged document.
+  const documentRoot = process.env.DOCUMD_DOCUMENT_ROOT ? await fs.realpath(process.env.DOCUMD_DOCUMENT_ROOT) : undefined;
+  // Keep the source directory as the URL base, even when the read boundary is a repository.
+  const sourceDir = process.env.DOCUMD_DOCUMENT_DIR;
+  const restrictAssets = Boolean(sourceDir && documentRoot);
+  documentDir = restrictAssets ? await fs.realpath(sourceDir) : documentRoot ?? documentDir;
+  if (documentRoot && documentRoot !== documentDir && !isWithinRoot(documentRoot, documentDir)) {
+    throw new Error('Document directory is outside its access boundary');
+  }
   const virtualDirectory = virtualDocumentDirectory(documentDir);
   const rendererPath = `${basePath}/fs/${virtualDirectory}/__documd_renderer__.html`;
 
@@ -584,24 +616,24 @@ async function startAssetServer(documentDir) {
         } else if (!path.isAbsolute(localPath)) {
           localPath = path.resolve(documentDir, localPath);
         }
-        await sendFile(response, localPath);
+        await sendFile(response, localPath, documentRoot, restrictAssets);
         return;
       }
 
       if (url.pathname.startsWith(`${basePath}/document/`)) {
         const relativePath = decodeURIComponent(url.pathname.slice(`${basePath}/document/`.length));
         const localPath = path.resolve(documentDir, relativePath);
-        if (!isWithin(documentDir, localPath)) {
+        if (!isWithin(documentRoot ?? documentDir, localPath)) {
           response.writeHead(403).end('Outside document directory');
           return;
         }
-        await sendFile(response, localPath);
+        await sendFile(response, localPath, documentRoot, restrictAssets);
         return;
       }
 
       if (decodedPathname.startsWith(`${basePath}/fs/`)) {
         const virtualPath = decodedPathname.slice(`${basePath}/fs/`.length);
-        await sendFile(response, localPathFromVirtual(virtualPath));
+        await sendFile(response, localPathFromVirtual(virtualPath), documentRoot, restrictAssets);
         return;
       }
 
@@ -1575,6 +1607,95 @@ function doneMessage(action, outputPath) {
 }
 
 /**
+ * Export a single markdown file to multiple document formats (html, epub,
+ * docx, pdf) inside ONE asset server, ONE headless Chromium instance, and ONE
+ * loaded page so browser launch, bundle parsing, and diagram renders are shared.
+ */
+export async function exportMarkdownBatch(options) {
+  const inputPath = path.resolve(options.input);
+  const markdown = await fs.readFile(inputPath, 'utf8');
+  const targets = (options.batchOutputs || []).map((entry) => ({
+    format: entry.format,
+    outputPath: path.resolve(entry.output),
+  }));
+  if (targets.length === 0) {
+    throw new Error('At least one --batch-output <format>=<path> target is required');
+  }
+
+  await fs.access(path.join(cliAssetDir, 'browser-renderer.js')).catch(() => {
+    throw new Error('CLI browser assets are missing. Run "npm run build:cli" first.');
+  });
+
+  const server = await startAssetServer(path.dirname(inputPath));
+  let browser;
+  try {
+    browser = await launchBrowser(options);
+    const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+    const browserErrors = [];
+    page.on('console', (message) => {
+      if ((message.type() === 'error' || message.type() === 'warning') && !browserErrors.includes(message.text())) {
+        browserErrors.push(message.text());
+      }
+    });
+    page.on('pageerror', (error) => browserErrors.push(error.message));
+
+    await page.goto(server.pageUrl, { waitUntil: 'load' });
+    await page.waitForFunction(() => typeof window.markdownCli?.render === 'function');
+
+    const baseRequest = {
+      markdown,
+      filename: path.basename(inputPath),
+      title: options.title,
+      theme: options.theme,
+      language: options.language,
+      frontmatterDisplay: options.frontmatterDisplay,
+      tableMergeEmpty: options.tableMergeEmpty,
+      tableLayout: options.tableLayout,
+      imageLayout: options.imageLayout,
+      diagramLayout: options.diagramLayout,
+      firstLineIndent: options.firstLineIndent,
+      documentPath: inputPath,
+      documentDir: path.dirname(inputPath),
+      documentBaseUrl: server.documentBaseUrl,
+      fileReadUrl: server.fileReadUrl,
+      resourceBaseUrl: server.resourceBaseUrl,
+    };
+
+    // Run PDF last because renderPdf injects print styles into document.head.
+    const ordered = [
+      ...targets.filter((t) => t.format !== 'pdf'),
+      ...targets.filter((t) => t.format === 'pdf'),
+    ];
+    const diagnostics = [];
+    const outputs = [];
+    for (const target of ordered) {
+      await ensureOutputDirectory(target.outputPath);
+      if (target.format === 'html') {
+        const html = await withTimeout(page.evaluate((req) => window.markdownCli.render(req), baseRequest), options.timeoutMs);
+        await fs.writeFile(target.outputPath, html, 'utf8');
+      } else if (target.format === 'epub') {
+        const result = await withTimeout(page.evaluate((req) => window.markdownCli.renderEpub(req), baseRequest), options.timeoutMs);
+        await fs.writeFile(target.outputPath, base64ToBuffer(result.base64));
+      } else if (target.format === 'docx') {
+        const result = await withTimeout(page.evaluate((req) => window.markdownCli.renderDocx(req), baseRequest), options.timeoutMs);
+        await fs.writeFile(target.outputPath, base64ToBuffer(result.base64));
+      } else if (target.format === 'pdf') {
+        await withTimeout(page.evaluate((req) => window.markdownCli.renderPdf(req), baseRequest), options.timeoutMs);
+        const pdf = await printPageToPdf(page, options.timeoutMs);
+        await fs.writeFile(target.outputPath, pdf);
+      }
+      outputs.push({ format: target.format, outputPath: target.outputPath });
+      const stepDiagnostics = await readPageDiagnostics(page);
+      for (const item of stepDiagnostics) diagnostics.push(item);
+    }
+    return { outputs, outputPath: outputs.map((o) => o.outputPath).join('\n'), browserErrors, diagnostics };
+  } finally {
+    await browser?.close();
+    await server.close();
+  }
+}
+
+/**
  * Export a single markdown file to PDF through the headless Chromium print
  * pipeline (shared print styles from print-utils).
  */
@@ -1810,6 +1931,10 @@ async function main() {
     // (--version/--help print their own header); the completion message below
     // stays a clean "Rendered/Exported <path>".
     process.stdout.write(`documd v${CLI_VERSION} — ${CLI_HOMEPAGE}\n`);
+    if (options.batchOutputs?.length > 0) {
+      finishExport('Exported', await exportMarkdownBatch(options), options);
+      return;
+    }
     if (options.assetsDir) {
       finishAssetExport(await exportMarkdownAssets(options), options);
       return;
