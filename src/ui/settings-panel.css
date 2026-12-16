@@ -8,7 +8,7 @@
  * Settings Panel
  * ============================================================================ */
 
-.vscode-settings-panel {
+.mv-settings-panel {
   position: fixed;
   z-index: 1000;
   width: 280px;
@@ -21,7 +21,7 @@
   color: var(--vscode-foreground, #cccccc);
 }
 
-.vscode-settings-header {
+.mv-settings-header {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -29,17 +29,17 @@
   border-bottom: 1px solid var(--vscode-panel-border, #454545);
 }
 
-.vscode-settings-title {
+.mv-settings-title {
   font-weight: 500;
   flex: 1;
 }
 
 /* Language selector in header */
-.vscode-language-selector {
+.mv-language-selector {
   position: relative;
 }
 
-.vscode-language-btn {
+.mv-language-btn {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -57,12 +57,12 @@
   opacity: 0.8;
 }
 
-.vscode-language-btn:hover {
+.mv-language-btn:hover {
   opacity: 1;
   background: var(--vscode-toolbar-hoverBackground, rgba(90, 93, 94, 0.5));
 }
 
-.vscode-language-dropdown {
+.mv-language-dropdown {
   position: absolute;
   top: 100%;
   right: 0;
@@ -77,22 +77,22 @@
   z-index: 10001;
 }
 
-.vscode-language-option {
+.mv-language-option {
   padding: 6px 12px;
   cursor: pointer;
   font-size: 12px;
 }
 
-.vscode-language-option:hover {
+.mv-language-option:hover {
   background: var(--vscode-list-hoverBackground, rgba(90, 93, 94, 0.31));
 }
 
-.vscode-language-option.selected {
+.mv-language-option.selected {
   background: var(--vscode-list-activeSelectionBackground, #094771);
   color: var(--vscode-list-activeSelectionForeground, #ffffff);
 }
 
-.vscode-settings-close {
+.mv-settings-close {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -109,34 +109,34 @@
   opacity: 0.7;
 }
 
-.vscode-settings-close:hover {
+.mv-settings-close:hover {
   opacity: 1;
   background: var(--vscode-toolbar-hoverBackground, rgba(90, 93, 94, 0.31));
 }
 
-.vscode-settings-content {
+.mv-settings-content {
   padding: 12px;
 }
 
-.vscode-settings-group {
+.mv-settings-group {
   display: flex;
   align-items: center;
   gap: 8px;
   margin-bottom: 12px;
 }
 
-.vscode-settings-group:last-child {
+.mv-settings-group:last-child {
   margin-bottom: 0;
 }
 
 /* Cache management block keeps its stacked (block) layout — not a single row. */
-.vscode-cache-group {
+.mv-cache-group {
   display: block;
 }
 
 /* Label + control on one line: label takes remaining space (ellipsis on
    overflow), control is fixed-width and right-aligned. */
-.vscode-settings-label {
+.mv-settings-label {
   flex: 1 1 auto;
   min-width: 0;
   margin-bottom: 0;
@@ -146,7 +146,7 @@
   opacity: 0.9;
 }
 
-.vscode-settings-select {
+.mv-settings-select {
   flex: 0 0 120px;
   width: 120px;
   padding: 4px 8px;
@@ -159,22 +159,22 @@
   cursor: pointer;
 }
 
-.vscode-settings-select:focus {
+.mv-settings-select:focus {
   outline: 1px solid var(--vscode-focusBorder, #007acc);
   outline-offset: -1px;
 }
 
-.vscode-settings-select option {
+.mv-settings-select option {
   background: var(--vscode-dropdown-background, #3c3c3c);
   color: var(--vscode-dropdown-foreground, #cccccc);
 }
 
-.vscode-settings-select optgroup {
+.mv-settings-select optgroup {
   font-weight: 600;
   color: var(--vscode-foreground, #cccccc);
 }
 
-.vscode-settings-checkbox {
+.mv-settings-checkbox {
   display: flex;
   align-items: flex-start;
   gap: 8px;
@@ -183,7 +183,7 @@
   cursor: pointer;
 }
 
-.vscode-settings-checkbox input[type="checkbox"] {
+.mv-settings-checkbox input[type="checkbox"] {
   width: 14px;
   height: 14px;
   margin: 1px 0 0 0;
@@ -191,13 +191,13 @@
   cursor: pointer;
 }
 
-.vscode-settings-checkbox span {
+.mv-settings-checkbox span {
   flex: 1;
   line-height: 1.4;
 }
 
-/* Toggle switch: title uses .vscode-settings-label on the left, switch on the right. */
-.vscode-settings-switch {
+/* Toggle switch: title uses .mv-settings-label on the left, switch on the right. */
+.mv-settings-switch {
   position: relative;
   flex: 0 0 34px;
   width: 34px;
@@ -205,13 +205,13 @@
   cursor: pointer;
 }
 
-.vscode-settings-switch input {
+.mv-settings-switch input {
   opacity: 0;
   width: 0;
   height: 0;
 }
 
-.vscode-settings-switch-slider {
+.mv-settings-switch-slider {
   position: absolute;
   inset: 0;
   border: 1px solid var(--vscode-dropdown-border, #454545);
@@ -220,7 +220,7 @@
   transition: background 0.2s, border-color 0.2s;
 }
 
-.vscode-settings-switch-slider::before {
+.mv-settings-switch-slider::before {
   content: '';
   position: absolute;
   width: 12px;
@@ -232,19 +232,19 @@
   transition: transform 0.2s;
 }
 
-.vscode-settings-switch input:checked + .vscode-settings-switch-slider {
+.mv-settings-switch input:checked + .mv-settings-switch-slider {
   /* Fixed brand blue: theme variables like --vscode-checkbox-background can be
      light (light themes / Obsidian), making the white knob invisible. */
   background: #007acc;
   border-color: #007acc;
 }
 
-.vscode-settings-switch input:checked + .vscode-settings-switch-slider::before {
+.mv-settings-switch input:checked + .mv-settings-switch-slider::before {
   transform: translateX(16px);
   background: #ffffff;
 }
 
-.vscode-settings-switch input:focus-visible + .vscode-settings-switch-slider {
+.mv-settings-switch input:focus-visible + .mv-settings-switch-slider {
   outline: 1px solid var(--vscode-focusBorder, #007acc);
   outline-offset: 2px;
 }
@@ -253,14 +253,14 @@
  * Cache Management
  * ============================================================================ */
 
-.vscode-settings-divider {
+.mv-settings-divider {
   height: 1px;
   background: var(--vscode-panel-border, #454545);
   margin: 8px -12px;
   opacity: 0.5;
 }
 
-.vscode-cache-stats {
+.mv-cache-stats {
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -271,20 +271,20 @@
   opacity: 0.9;
 }
 
-.vscode-cache-stat-item {
+.mv-cache-stat-item {
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 8px;
 }
 
-.vscode-cache-stat-label {
+.mv-cache-stat-label {
   font-size: 11px;
   opacity: 0.8;
   flex: 1;
 }
 
-.vscode-cache-stat-value {
+.mv-cache-stat-value {
   font-size: 11px;
   font-weight: 500;
   font-family: monospace;
@@ -292,7 +292,7 @@
   text-align: right;
 }
 
-.vscode-cache-clear-btn {
+.mv-cache-clear-btn {
   width: 100%;
   padding: 4px 8px;
   border: 1px solid var(--vscode-button-border, transparent);
@@ -306,22 +306,22 @@
   transition: background 0.1s;
 }
 
-.vscode-settings-panel select,
-.vscode-settings-panel button,
-.vscode-settings-panel input {
+.mv-settings-panel select,
+.mv-settings-panel button,
+.mv-settings-panel input {
   font-family: inherit;
 }
 
-.vscode-cache-clear-btn:hover:not(:disabled) {
+.mv-cache-clear-btn:hover:not(:disabled) {
   background: var(--vscode-button-hoverBackground, #005a9e);
 }
 
-.vscode-cache-clear-btn:active:not(:disabled) {
+.mv-cache-clear-btn:active:not(:disabled) {
   background: var(--vscode-button-hoverBackground, #005a9e);
   opacity: 0.8;
 }
 
-.vscode-cache-clear-btn:disabled {
+.mv-cache-clear-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }

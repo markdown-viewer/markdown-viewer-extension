@@ -81,38 +81,38 @@ export function createSearchPanel(options: SearchPanelOptions = {}): SearchPanel
 
   // Create panel container
   const panel = document.createElement('div');
-  panel.className = 'vscode-search-panel';
+  panel.className = 'mv-search-panel';
   panel.style.display = 'none';
 
   panel.innerHTML = `
-    <div class="vscode-search-container">
-      <div class="vscode-search-input-wrapper">
+    <div class="mv-search-container">
+      <div class="mv-search-input-wrapper">
         <input 
           type="text" 
-          class="vscode-search-input" 
+          class="mv-search-input" 
           placeholder="${Localization.translate('search_placeholder') || 'Find (↑↓ for history)'}"
           aria-label="Search"
         />
-        <button class="vscode-search-case-btn" title="${Localization.translate('search_case_sensitive') || 'Match Case'}" data-i18n-title="search_case_sensitive">Aa</button>
-        <button class="vscode-search-word-btn" title="${Localization.translate('search_whole_word') || 'Match Whole Word'}" data-i18n-title="search_whole_word"><u>ab</u></button>
+        <button class="mv-search-case-btn" title="${Localization.translate('search_case_sensitive') || 'Match Case'}" data-i18n-title="search_case_sensitive">Aa</button>
+        <button class="mv-search-word-btn" title="${Localization.translate('search_whole_word') || 'Match Whole Word'}" data-i18n-title="search_whole_word"><u>ab</u></button>
       </div>
-      <div class="vscode-search-nav-group">
-        <span class="vscode-search-count no-results">-</span>
-        <button class="vscode-search-prev-btn" title="${Localization.translate('search_previous') || 'Previous'}" data-i18n-title="search_previous">↑</button>
-        <button class="vscode-search-next-btn" title="${Localization.translate('search_next') || 'Next'}" data-i18n-title="search_next">↓</button>
-        <button class="vscode-search-close-btn" title="${Localization.translate('close') || 'Close'}" data-i18n-title="close">×</button>
+      <div class="mv-search-nav-group">
+        <span class="mv-search-count no-results">-</span>
+        <button class="mv-search-prev-btn" title="${Localization.translate('search_previous') || 'Previous'}" data-i18n-title="search_previous">↑</button>
+        <button class="mv-search-next-btn" title="${Localization.translate('search_next') || 'Next'}" data-i18n-title="search_next">↓</button>
+        <button class="mv-search-close-btn" title="${Localization.translate('close') || 'Close'}" data-i18n-title="close">×</button>
       </div>
     </div>
   `;
 
   // Get elements
-  const searchInput = panel.querySelector('.vscode-search-input') as HTMLInputElement;
-  const caseBtn = panel.querySelector('.vscode-search-case-btn') as HTMLButtonElement;
-  const wordBtn = panel.querySelector('.vscode-search-word-btn') as HTMLButtonElement;
-  const prevBtn = panel.querySelector('.vscode-search-prev-btn') as HTMLButtonElement;
-  const nextBtn = panel.querySelector('.vscode-search-next-btn') as HTMLButtonElement;
-  const closeBtn = panel.querySelector('.vscode-search-close-btn') as HTMLButtonElement;
-  const countSpan = panel.querySelector('.vscode-search-count') as HTMLElement;
+  const searchInput = panel.querySelector('.mv-search-input') as HTMLInputElement;
+  const caseBtn = panel.querySelector('.mv-search-case-btn') as HTMLButtonElement;
+  const wordBtn = panel.querySelector('.mv-search-word-btn') as HTMLButtonElement;
+  const prevBtn = panel.querySelector('.mv-search-prev-btn') as HTMLButtonElement;
+  const nextBtn = panel.querySelector('.mv-search-next-btn') as HTMLButtonElement;
+  const closeBtn = panel.querySelector('.mv-search-close-btn') as HTMLButtonElement;
+  const countSpan = panel.querySelector('.mv-search-count') as HTMLElement;
 
   // Helper functions
   function updateMatchCount(current: number, total: number): void {

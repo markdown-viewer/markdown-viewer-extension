@@ -3,7 +3,7 @@
  * Matches VSCode native find widget style
  */
 
-.vscode-search-panel {
+.mv-search-panel {
   position: fixed;
   top: 0;
   right: 20px;
@@ -22,7 +22,7 @@
   font-size: 13px;
 }
 
-.vscode-search-container {
+.mv-search-container {
   display: flex;
   gap: 4px;
   align-items: center;
@@ -30,7 +30,7 @@
 }
 
 /* Input wrapper - contains input and toggle buttons */
-.vscode-search-input-wrapper {
+.mv-search-input-wrapper {
   display: flex;
   align-items: center;
   background: var(--vscode-input-background, #3c3c3c);
@@ -40,11 +40,11 @@
   box-sizing: border-box;
 }
 
-.vscode-search-input-wrapper:focus-within {
+.mv-search-input-wrapper:focus-within {
   border-color: var(--vscode-focusBorder, #007fd4);
 }
 
-.vscode-search-input {
+.mv-search-input {
   flex: 1;
   width: 170px;
   padding: 3px 6px;
@@ -58,13 +58,13 @@
   box-sizing: border-box;
 }
 
-.vscode-search-input::placeholder {
+.mv-search-input::placeholder {
   color: var(--vscode-input-placeholderForeground, #a6a6a6);
 }
 
 /* Search option buttons inside input - toggle style */
-.vscode-search-case-btn,
-.vscode-search-word-btn {
+.mv-search-case-btn,
+.mv-search-word-btn {
   background: transparent;
   border: 1px solid transparent;
   border-radius: 3px;
@@ -81,23 +81,23 @@
   font-family: inherit;
 }
 
-.vscode-search-case-btn:hover,
-.vscode-search-word-btn:hover {
+.mv-search-case-btn:hover,
+.mv-search-word-btn:hover {
   background: var(--vscode-toolbar-hoverBackground, rgba(90, 93, 94, 0.31));
 }
 
 /* Active state for toggle buttons */
-.vscode-search-case-btn.active,
-.vscode-search-word-btn.active {
+.mv-search-case-btn.active,
+.mv-search-word-btn.active {
   background: var(--vscode-inputOption-activeBackground, rgba(0, 127, 212, 0.4));
   border-color: var(--vscode-inputOption-activeBorder, #007fd4);
   color: var(--vscode-inputOption-activeForeground, #ffffff);
 }
 
 /* Navigation buttons */
-.vscode-search-prev-btn,
-.vscode-search-next-btn,
-.vscode-search-close-btn {
+.mv-search-prev-btn,
+.mv-search-next-btn,
+.mv-search-close-btn {
   background: transparent;
   border: none;
   cursor: pointer;
@@ -111,21 +111,21 @@
   border-radius: 3px;
 }
 
-.vscode-search-prev-btn:hover,
-.vscode-search-next-btn:hover,
-.vscode-search-close-btn:hover {
+.mv-search-prev-btn:hover,
+.mv-search-next-btn:hover,
+.mv-search-close-btn:hover {
   background: var(--vscode-toolbar-hoverBackground, rgba(90, 93, 94, 0.31));
 }
 
 /* Navigation group */
-.vscode-search-nav-group {
+.mv-search-nav-group {
   display: flex;
   gap: 0;
   align-items: center;
   margin-left: 4px;
 }
 
-.vscode-search-count {
+.mv-search-count {
   color: var(--vscode-foreground, #cccccc);
   font-size: 12px;
   padding: 0 4px;
@@ -134,42 +134,42 @@
   text-align: left;
 }
 
-.vscode-search-count.no-results {
+.mv-search-count.no-results {
   text-align: center;
 }
 
 /* Word button underline style */
-.vscode-search-word-btn u {
+.mv-search-word-btn u {
   text-decoration: underline;
 }
 
 /* Dark theme adjustments */
-.vscode-dark .vscode-search-panel {
+.vscode-dark .mv-search-panel {
   background: var(--vscode-editor-background, #1e1e1e);
 }
 
 /* Light theme adjustments */
-.vscode-light .vscode-search-panel {
+.vscode-light .mv-search-panel {
   background: var(--vscode-editor-background, #ffffff);
   border-bottom-color: var(--vscode-editorGroupHeader-tabsBorder, #d3d3d3);
 }
 
-.vscode-light .vscode-search-input {
+.vscode-light .mv-search-input {
   background: var(--vscode-input-background, #ffffff);
   color: var(--vscode-input-foreground, #333333);
   border-color: var(--vscode-editorWidget-border, #d0d0d0);
 }
 
-.vscode-light .vscode-search-input::placeholder {
+.vscode-light .mv-search-input::placeholder {
   color: var(--vscode-input-placeholderForeground, #999999);
 }
 
-.vscode-light .vscode-search-case-btn,
-.vscode-light .vscode-search-word-btn,
-.vscode-light .vscode-search-regex-btn,
-.vscode-light .vscode-search-prev-btn,
-.vscode-light .vscode-search-next-btn,
-.vscode-light .vscode-search-close-btn {
+.vscode-light .mv-search-case-btn,
+.vscode-light .mv-search-word-btn,
+.vscode-light .mv-search-regex-btn,
+.vscode-light .mv-search-prev-btn,
+.vscode-light .mv-search-next-btn,
+.vscode-light .mv-search-close-btn {
   color: var(--vscode-editorWidget-foreground, #333333);
 }
 
@@ -186,13 +186,13 @@
   }
 }
 
-.vscode-search-highlight {
+.mv-search-highlight {
   background-color: var(--vscode-editor-findMatchBackground, rgba(212, 152, 33, 0.5));
   outline: 1px solid var(--vscode-editor-findMatchBorder, rgba(212, 152, 33, 1));
   border-radius: 1px;
 }
 
-.vscode-search-highlight.current {
+.mv-search-highlight.current {
   background-color: var(--vscode-editor-findMatchHighlightBackground, rgba(212, 152, 33, 0.8));
   outline: 1px solid var(--vscode-editor-findMatchHighlightBorder, rgba(212, 152, 33, 1));
   animation: highlightPulse 0.6s ease-in-out;
@@ -200,14 +200,14 @@
 
 /* Responsive design */
 @media (max-width: 500px) {
-  .vscode-search-panel {
+  .mv-search-panel {
     width: calc(100% - 40px);
     right: 20px;
   }
 
-  .vscode-search-case-btn,
-  .vscode-search-word-btn,
-  .vscode-search-regex-btn {
+  .mv-search-case-btn,
+  .mv-search-word-btn,
+  .mv-search-regex-btn {
     display: none;
   }
 }

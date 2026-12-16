@@ -370,20 +370,20 @@ function copyAssets() {
 }
 
 /* Override Obsidian global form styles within the settings panel */
-.vscode-settings-panel select,
-.vscode-settings-panel button,
-.vscode-settings-panel input {
+.mv-settings-panel select,
+.mv-settings-panel button,
+.mv-settings-panel input {
   box-shadow: none !important;
   -webkit-appearance: none;
   appearance: none;
 }
-.vscode-settings-panel select.vscode-settings-select {
+.mv-settings-panel select.mv-settings-select {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%23888' d='M3 5l3 3 3-3z'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
   background-position: right 6px center;
   padding-right: 24px;
 }
-.vscode-settings-panel .vscode-cache-clear-btn {
+.mv-settings-panel .mv-cache-clear-btn {
   border-radius: 2px !important;
 }
 `;

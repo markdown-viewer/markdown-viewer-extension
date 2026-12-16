@@ -1216,7 +1216,7 @@ function highlightMatches(matches: HighlightMatch[]): void {
 
         // Add highlighted match
         const span = document.createElement('mark');
-        span.className = 'vscode-search-highlight';
+        span.className = 'mv-search-highlight';
         if (index === 0) {
           span.classList.add('current');
         }
@@ -1243,7 +1243,7 @@ function highlightMatches(matches: HighlightMatch[]): void {
  * Clear all highlights
  */
 function clearHighlights(): void {
-  document.querySelectorAll('mark.vscode-search-highlight').forEach(mark => {
+  document.querySelectorAll('mark.mv-search-highlight').forEach(mark => {
     const parent = mark.parentElement;
     if (parent) {
       // Replace mark with its text content
@@ -1260,7 +1260,7 @@ function clearHighlights(): void {
  * Scroll to specific highlight
  */
 function scrollToHighlight(index: number): void {
-  const highlights = document.querySelectorAll('.vscode-search-highlight');
+  const highlights = document.querySelectorAll('.mv-search-highlight');
   if (index >= 0 && index < highlights.length) {
     const el = highlights[index] as HTMLElement;
     
