@@ -10,5 +10,6 @@ import './theme-system.test.ts';
 import './theme-design.test.ts';
 import './reading-measure.test.ts';
 import './settings-schema.test.ts';
+import './sync-check.test.js';
 import './i18n-keys.test.ts';
 import './homepage-i18n.test.ts';
