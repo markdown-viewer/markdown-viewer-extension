@@ -340,6 +340,7 @@ class VSCodeFileStateService {
 
 export class VSCodePlatformAPI {
   public readonly platform = 'vscode' as const;
+  public readonly capabilities = { themeBundles: true } as const;
 
   // Services
   public readonly storage: StorageService;
