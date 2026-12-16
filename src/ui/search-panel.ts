@@ -12,7 +12,7 @@
  * - Keyboard shortcuts (Escape to close, Enter to next, Shift+Enter to previous)
  */
 
-import Localization from '../../../src/utils/localization';
+import Localization from '../utils/localization';
 
 export interface SearchPanelOptions {
   /** Search callback - returns matches array */

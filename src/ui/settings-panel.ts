@@ -7,10 +7,10 @@
  * Languages and themes are loaded dynamically from registry.json files.
  */
 
-import Localization from '../../../src/utils/localization';
-import type { EmojiStyle } from '../../../src/types/docx.js';
-import type { FrontmatterDisplay } from '../../../src/core/viewer/viewer-controller';
-import { DEFAULT_SETTINGS } from '../../../src/config/settings.generated';
+import Localization from '../utils/localization';
+import type { EmojiStyle } from '../types/docx.js';
+import type { FrontmatterDisplay } from '../core/viewer/viewer-controller';
+import { DEFAULT_SETTINGS } from '../config/settings.generated';
 
 /** Table layout mode */
 export type TableLayout = 'left' | 'center' | 'center-full-width';

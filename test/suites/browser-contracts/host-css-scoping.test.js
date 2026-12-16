@@ -28,7 +28,7 @@ const scopeOptions = { scope: SCOPE, containerClasses: CONTAINER_CLASSES };
 const SCOPED_STYLESHEETS = [
   'src/ui/styles.css',
   'src/ui/toc-panel.css',
-  'vscode/src/webview/settings-panel.css',
+  'src/ui/settings-panel.css',
 ];
 
 function scoped(selector) {

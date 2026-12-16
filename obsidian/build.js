@@ -270,7 +270,7 @@ function copyAssets() {
   }
 
   // Settings panel CSS
-  const settingsCss = path.join(projectRoot, 'vscode', 'src', 'webview', 'settings-panel.css');
+  const settingsCss = path.join(projectRoot, 'src', 'ui', 'settings-panel.css');
   if (fs.existsSync(settingsCss)) {
     fs.copyFileSync(settingsCss, path.join(stagingDir, 'webview', 'settings-panel.css'));
     console.log('  • settings-panel.css');

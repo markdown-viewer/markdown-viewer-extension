@@ -31,9 +31,9 @@ import {
 } from '../../../src/core/viewer/viewer-host';
 import { createPanelViewer, type PanelViewerController } from '../../../src/core/viewer/panel-viewer';
 
-// VSCode-specific UI components
-import { createSettingsPanel, type SettingsPanel, type ThemeOption, type LocaleOption } from './settings-panel';
-import { createSearchPanel, type SearchPanel, type HighlightMatch, type SearchOptions } from './search-panel';
+// Shared panel UI components
+import { createSettingsPanel, type SettingsPanel, type ThemeOption, type LocaleOption } from '../../../src/ui/settings-panel';
+import { createSearchPanel, type SearchPanel, type HighlightMatch, type SearchOptions } from '../../../src/ui/search-panel';
 import { createTocPanel, type TocPanel } from '../../../src/ui/toc-panel';
 import { setupImageContextMenu } from '../../../src/ui/image-context-menu';
 import { setupTableContextMenu } from '../../../src/ui/table-context-menu';

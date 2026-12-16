@@ -34,8 +34,8 @@ import {
 } from '../../../src/core/viewer/viewer-host';
 import { createPanelViewer, type PanelViewerController } from '../../../src/core/viewer/panel-viewer';
 
-// Settings panel (reused from VSCode)
-import { createSettingsPanel, type SettingsPanel, type ThemeOption, type LocaleOption } from '../../../vscode/src/webview/settings-panel';
+// Shared panel UI components
+import { createSettingsPanel, type SettingsPanel, type ThemeOption, type LocaleOption } from '../../../src/ui/settings-panel';
 import { createTocPanel, type TocPanel } from '../../../src/ui/toc-panel';
 import { createExportMenu, type ExportMenu } from '../../../src/ui/export-menu';
 import { setupCodeBlockCopy } from '../../../src/ui/code-block-copy';
