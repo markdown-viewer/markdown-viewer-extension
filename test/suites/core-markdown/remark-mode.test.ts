@@ -28,6 +28,7 @@ import {
   serializeAnnotations,
   parseRemarksFile,
   mergeAnnotations,
+  findUniqueBlockMatchIndex,
   REMARKS_FILE_TYPE,
   REMARKS_FILE_VERSION,
   BG_COLORS,
@@ -923,6 +924,26 @@ describe('findSentenceBounds', () => {
     const { start, end } = findSentenceBounds(text, 5);
     assert.strictEqual(start, 0);
     assert.strictEqual(end, 6);
+  });
+});
+
+describe('findUniqueBlockMatchIndex', () => {
+  it('returns the index of the single block containing the text', () => {
+    assert.strictEqual(findUniqueBlockMatchIndex(['alpha', 'beta gamma', 'delta'], 'gamma'), 1);
+  });
+
+  it('returns -1 for missing or empty text', () => {
+    assert.strictEqual(findUniqueBlockMatchIndex(['alpha'], 'zeta'), -1);
+    assert.strictEqual(findUniqueBlockMatchIndex(['alpha'], ''), -1);
+  });
+
+  it('returns -1 when the text appears in multiple blocks', () => {
+    assert.strictEqual(findUniqueBlockMatchIndex(['same here', 'no', 'same here'], 'same here'), -1);
+  });
+
+  it('returns -1 when a block contains multiple occurrences, including overlapping', () => {
+    assert.strictEqual(findUniqueBlockMatchIndex(['x mark mark mark', 'other'], 'mark'), -1);
+    assert.strictEqual(findUniqueBlockMatchIndex(['aaa'], 'aa'), -1);
   });
 });
 

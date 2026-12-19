@@ -566,3 +566,22 @@ export function mergeAnnotations(
 
   return { merged, added, skipped };
 }
+
+/**
+ * Return the index of the one block whose text contains `selectedText`
+ * exactly once, or -1 when the text is missing or occurs more than once
+ * anywhere (ambiguous relocation must not move an annotation).
+ */
+export function findUniqueBlockMatchIndex(blockTexts: readonly string[], selectedText: string): number {
+  if (!selectedText) return -1;
+  let matchIndex = -1;
+  for (let i = 0; i < blockTexts.length; i += 1) {
+    let index = blockTexts[i].indexOf(selectedText);
+    while (index !== -1) {
+      if (matchIndex !== -1) return -1;
+      matchIndex = i;
+      index = blockTexts[i].indexOf(selectedText, index + 1);
+    }
+  }
+  return matchIndex;
+}

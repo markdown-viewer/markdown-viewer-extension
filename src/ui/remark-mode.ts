@@ -6,7 +6,8 @@ import {
   formatExportText,
   findTrLineInBlock, findLiLineInBlock, findCodeLineInBlock, narrowLineInBlock,
   findUnblockedOccurrence, findLineScopeInBlock,
-  generateHighlightCSS, findSentenceBounds, SENTENCE_END_RE,
+  findUniqueBlockMatchIndex,
+  generateHighlightCSS,
   COLOR_MAP, COLOR_LABELS, SKIP_ANNOTATION_TAGS,
   serializeAnnotations, parseRemarksFile, mergeAnnotations,
   type RemarkColor, type RemarkAnnotation, type HighlightStyle,
@@ -94,8 +95,14 @@ export interface RemarkModeOptions {
   documentLabel?: () => string;
   /** Optional host-provided footer action buttons rendered in the Remark sidebar */
   customFooterActions?: RemarkFooterAction[];
+  /** Optional host-provided element inserted above the annotation list */
   sidebarSupplement?: HTMLElement;
-  /** Optional offset added when formatting line numbers for display/export (default 0; set 1 for 1-based line numbers) */
+  /**
+   * Optional offset added to line numbers in the sidebar and formatted prompt
+   * (default 0; set 1 for 1-based source lines). Annotation objects returned by
+   * getAnnotations()/customFooterActions and .remarks.json files keep the raw
+   * internal line numbers.
+   */
   lineNumberOffset?: number;
 }
 
@@ -136,6 +143,15 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
   function t(key: string, fallback: string): string {
     const translated = translate(key);
     return !translated || translated === key ? fallback : translated;
+  }
+
+  function isAnnotationOrphaned(ann: RemarkAnnotation): boolean {
+    return Boolean((ann as RemarkAnnotation & { _orphaned?: boolean })._orphaned);
+  }
+
+  function formatAnnotationLineRef(ann: RemarkAnnotation): string {
+    const prefix = isAnnotationOrphaned(ann) ? '⚠️ ' : '';
+    return `${prefix}${formatLineRef(ann.startLine + lineNumberOffset, ann.endLine + lineNumberOffset)}`;
   }
 
   function tf(key: string, fallback: string, substitutions: string | string[]): string {
@@ -185,7 +201,7 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
   function saveConfig(): void {
     try {
       if (storageAdapter) {
-        void storageAdapter.set({ [CONFIG_STORAGE_KEY]: { ...config } });
+        void storageAdapter.set({ [CONFIG_STORAGE_KEY]: { ...config } }).catch(() => {});
       } else if (typeof chrome !== 'undefined' && chrome.storage?.local) {
         void chrome.storage.local.set({ [CONFIG_STORAGE_KEY]: { ...config } });
       } else {
@@ -240,6 +256,7 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
   let sidebarHideCleanupTimer: ReturnType<typeof setTimeout> | null = null;
   let sidebarHideCleanupToken = 0;
   let loadedStorageKey: string | null = null;
+  let loadingStorageKey: string | null = null;
   let loadGeneration = 0;
   let inFlightLoadKey: string | null = null;
   let inFlightLoadPromise: Promise<void> | null = null;
@@ -397,6 +414,12 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
   async function saveAnnotations(targetKey?: string): Promise<void> {
     try {
       const key = targetKey ?? loadedStorageKey ?? storageKey();
+      if (loadingStorageKey === key) {
+        // The persisted set for this document is still loading; writing the
+        // partial in-memory list now would overwrite annotations we have not
+        // received yet.
+        return;
+      }
       if (loadedStorageKey === null && !targetKey) loadedStorageKey = key;
       // Exclude soft-deleted annotations (in undo window) from persistence
       const toSave = annotations.filter(a => !softDeletedIds.has(a.id));
@@ -427,12 +450,23 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
       return;
     }
 
-    const isSameDocument = loadedStorageKey !== null && loadedStorageKey === key;
+    const previousKey = loadedStorageKey ?? loadingStorageKey;
+    const switchingDocument = previousKey !== null && previousKey !== key;
+    const isSameDocument = !switchingDocument && loadedStorageKey !== null && loadedStorageKey === key;
 
-    if (loadedStorageKey !== null && loadedStorageKey !== key) {
+    if (switchingDocument) {
       // Switched to a different document: flush any pending note edit to the previous key,
       // then clear in-memory state so the previous document's annotations never leak.
-      flushPendingNoteSave(loadedStorageKey);
+      if (loadedStorageKey === previousKey) {
+        flushPendingNoteSave(previousKey);
+      } else {
+        // Previous document was still loading; discard its debounced note edit.
+        if (pendingNoteSaveTimer) {
+          clearTimeout(pendingNoteSaveTimer);
+          pendingNoteSaveTimer = null;
+        }
+        pendingNoteSaveKey = null;
+      }
       if (undoTimer) { clearTimeout(undoTimer); undoTimer = null; }
       undoQueue = [];
       softDeletedIds.clear();
@@ -440,6 +474,11 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
       clearAutoDeleteTimers();
       clearMarks();
       annotations = [];
+      loadedStorageKey = null;
+      // The sidebar still shows the previous document until the new load
+      // resolves; clear it now so its controls cannot act on stale state.
+      if (sidebarEl) renderSidebarContent();
+      notifyCount();
     }
 
     if (isSameDocument && active) {
@@ -458,9 +497,7 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
               `.remark-sidebar-item[data-ann-id="${ann.id}"] .remark-lineref-pill`,
             );
             if (pill) {
-              const orphaned = Boolean((ann as RemarkAnnotation & { _orphaned?: boolean })._orphaned);
-              const lineRef = formatLineRef(ann.startLine + lineNumberOffset, ann.endLine + lineNumberOffset);
-              pill.textContent = `${orphaned ? '⚠️ ' : ''}${lineRef}`;
+              pill.textContent = formatAnnotationLineRef(ann);
             }
           }
         }
@@ -468,7 +505,7 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
         updateExportBtnState();
       }
       const container = getContainer();
-      const hasOrphaned = annotations.some(a => (a as RemarkAnnotation & { _orphaned?: boolean })._orphaned);
+      const hasOrphaned = annotations.some(isAnnotationOrphaned);
       if (!container?.querySelector('[data-line]') || hasOrphaned) {
         scheduleHighlightsAfterRender();
       }
@@ -477,6 +514,7 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
 
     const gen = ++loadGeneration;
     inFlightLoadKey = key;
+    loadingStorageKey = key;
 
     const task = (async () => {
       let loaded: RemarkAnnotation[] = [];
@@ -504,6 +542,7 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
       }
 
       if (gen !== loadGeneration) return;
+      if (loadingStorageKey === key) loadingStorageKey = null;
 
       loadedStorageKey = key;
       annotations = loaded;
@@ -519,7 +558,7 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
         renderHighlights();
         renderSidebarContent();
         const container = getContainer();
-        const hasOrphaned = annotations.some(a => (a as RemarkAnnotation & { _orphaned?: boolean })._orphaned);
+        const hasOrphaned = annotations.some(isAnnotationOrphaned);
         if (!container?.querySelector('[data-line]') || hasOrphaned) {
           scheduleHighlightsAfterRender();
         }
@@ -542,6 +581,9 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
       if (inFlightLoadPromise === task) {
         inFlightLoadPromise = null;
         inFlightLoadKey = null;
+      }
+      if (loadingStorageKey === key && gen === loadGeneration) {
+        loadingStorageKey = null;
       }
     }
   }
@@ -633,6 +675,8 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
   }
 
   function handleSelection(): void {
+    // Ignore edits while the document's annotations are still loading.
+    if (loadingStorageKey !== null) return;
     const sel = window.getSelection();
     if (!sel || !sel.rangeCount) return;
 
@@ -681,66 +725,6 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
     createAndFocusSidebar(selectedText, startLine, endLine, range, blockId);
     sel.removeAllRanges();
   }
-
-  function handleClickToAnnotate(sel: Selection, container: HTMLElement): void {
-    const anchor = sel.anchorNode;
-    if (!anchor || !container.contains(anchor)) return;
-
-    // Don't trigger on mark clicks (handled by onMarkClick)
-    const el = anchor instanceof HTMLElement ? anchor : anchor.parentElement;
-    if (el?.closest('mark.remark-ann')) return;
-
-    // Find block
-    const block = findBlockAncestor(anchor, container);
-    if (!block || isMediaBlock(block)) return;
-
-    // For table clicks, narrow to the clicked cell
-    const cell = el?.closest('td, th') as HTMLElement | null;
-    const scope = cell || block;
-
-    const fullText = scope.textContent || '';
-    if (!fullText.trim()) return;
-
-    // Find the sentence around the click offset
-    const offset = sel.anchorOffset;
-    // Walk text nodes to find global offset in scope
-    let globalOffset = 0;
-    const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
-    let found = false;
-    while (walker.nextNode()) {
-      if (walker.currentNode === anchor) {
-        globalOffset += offset;
-        found = true;
-        break;
-      }
-      globalOffset += (walker.currentNode as Text).textContent!.length;
-    }
-    if (!found) globalOffset = 0;
-
-    // Find sentence boundaries
-    const bounds = findSentenceBounds(fullText, globalOffset);
-
-    const sentenceText = fullText.slice(bounds.start, bounds.end).trim();
-    if (!sentenceText) return;
-
-    const startLine = Number(block.getAttribute('data-line')) || 0;
-    const lineCount = Number(block.getAttribute('data-line-count')) || 1;
-    const endLine = startLine + lineCount - 1;
-
-    // Deduplicate
-    const existing = annotations.find(a =>
-      a.selectedText === sentenceText && a.startLine === startLine && !softDeletedIds.has(a.id)
-    );
-    if (existing) { onMarkClick(existing.id); return; }
-
-    // Create range for the sentence text
-    const range = findTextRange(scope, sentenceText);
-    if (!range) return;
-
-    createAndFocusSidebar(sentenceText, startLine, endLine, range,
-      block.getAttribute('data-block-id') || undefined);
-  }
-
 
   function findBlockRange(range: Range, container: HTMLElement): { startLine: number; endLine: number; blockId?: string; startBlock: HTMLElement | null } {
     const startBlock = findBlockAncestor(range.startContainer, container);
@@ -1032,6 +1016,8 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
     if (!container) return;
 
     const blocks = Array.from(container.querySelectorAll<HTMLElement>('[data-line]'));
+    const searchableBlocks = blocks.filter(block => !isMediaBlock(block));
+    const searchableTexts = searchableBlocks.map(block => block.textContent || '');
     const visibleAnnotations = annotations.filter(a => !softDeletedIds.has(a.id));
     let relocatedAny = false;
 
@@ -1053,10 +1039,18 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
             range.endOffset,
             block,
           );
-          if (narrowed && (ann.startLine !== narrowed.startLine || ann.endLine !== narrowed.endLine)) {
-            ann.startLine = narrowed.startLine;
-            ann.endLine = narrowed.endLine;
-            relocatedAny = true;
+          const changed = Boolean(narrowed
+            && (ann.startLine !== narrowed.startLine || ann.endLine !== narrowed.endLine));
+          if (changed) {
+            // Only persist a narrowed line range when the selected text is
+            // unique across the document; ambiguous matches keep their saved
+            // lines even though the first occurrence is highlighted.
+            const uniqueIndex = findUniqueBlockMatchIndex(searchableTexts, ann.selectedText);
+            if (uniqueIndex >= 0 && searchableBlocks[uniqueIndex] === block) {
+              ann.startLine = narrowed!.startLine;
+              ann.endLine = narrowed!.endLine;
+              relocatedAny = true;
+            }
           }
           applyMark(range, ann.id, ann.color);
           marked = true;
@@ -1064,30 +1058,14 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
         }
       }
 
-      // Pass 2: Fallback relocation — scan all non-media [data-line] blocks for a unique exact match
+      // Pass 2: Fallback relocation — relocate only when the selected text
+      // matches exactly once across all non-media [data-line] blocks.
       if (!marked && ann.selectedText) {
-        let totalMatches = 0;
-        let uniqueBlock: HTMLElement | null = null;
-        let uniqueRange: Range | null = null;
+        const uniqueIndex = findUniqueBlockMatchIndex(searchableTexts, ann.selectedText);
+        const uniqueBlock = uniqueIndex >= 0 ? searchableBlocks[uniqueIndex] : null;
+        const uniqueRange = uniqueBlock ? findTextRange(uniqueBlock, ann.selectedText) : null;
 
-        for (const block of blocks) {
-          if (isMediaBlock(block)) continue;
-          const text = block.textContent || '';
-          const firstIdx = text.indexOf(ann.selectedText);
-          if (firstIdx === -1) continue;
-          totalMatches += 1;
-          if (text.indexOf(ann.selectedText, firstIdx + 1) !== -1) {
-            totalMatches += 1; // multiple occurrences inside the same block -> ambiguous
-          }
-          if (totalMatches > 1) break;
-          const candidateRange = findTextRange(block, ann.selectedText);
-          if (candidateRange) {
-            uniqueBlock = block;
-            uniqueRange = candidateRange;
-          }
-        }
-
-        if (totalMatches === 1 && uniqueBlock && uniqueRange) {
+        if (uniqueBlock && uniqueRange) {
           const { start: blockStart, end: blockEnd } = getBlockRange(uniqueBlock);
           const narrowed = narrowLineInBlock(
             uniqueRange.startContainer,
@@ -1152,6 +1130,9 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
   // ─── Sidebar-first creation ────────────────────────────────────────────────
 
   function createAndFocusSidebar(selectedText: string, startLine: number, endLine: number, range: Range, blockId?: string): void {
+    // Ignore edits while the document's persisted annotations are loading;
+    // creating one here would race the load (and could be written to the wrong key).
+    if (loadingStorageKey !== null) return;
     const annId = generateId();
     const ann: RemarkAnnotation = {
       id: annId, startLine, endLine, selectedText,
@@ -1190,27 +1171,6 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
     if (!countEl) return;
     const visibleCount = annotations.filter(a => !softDeletedIds.has(a.id)).length;
     countEl.textContent = visibleCount > 0 ? `(${visibleCount})` : '';
-  }
-
-  function addAnnotation(
-    selectedText: string, note: string, color: RemarkColor,
-    startLine: number, endLine: number, blockId?: string
-  ): void {
-    const ann: RemarkAnnotation = {
-      id: generateId(),
-      startLine,
-      endLine,
-      selectedText,
-      note,
-      color,
-      timestamp: Date.now(),
-      blockId,
-    };
-    annotations.push(ann);
-    renderHighlights();
-    renderSidebarContent();
-    notifyCount();
-    void saveAnnotations();
   }
 
   function updateExportBtnState(): void {
@@ -1558,10 +1518,9 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
 
     const sorted = [...visibleAnnotations].sort((a, b) => a.startLine - b.startLine);
     list.innerHTML = sorted.map((ann, idx) => {
-      const lineRef = formatLineRef(ann.startLine + lineNumberOffset, ann.endLine + lineNumberOffset);
+      const lineRef = formatAnnotationLineRef(ann);
       const quote = escapeHtml(truncate(ann.selectedText, 50));
       const noteEscaped = escapeHtml(ann.note || '');
-      const orphaned = (ann as RemarkAnnotation & { _orphaned?: boolean })._orphaned;
       const colorOptions = (['yellow', 'green', 'blue', 'pink'] as RemarkColor[]).map(c =>
         `<span class="remark-color-opt${c === ann.color ? ' active' : ''}" data-color="${c}" title="${COLOR_LABELS[c]}">${COLOR_MAP[c].emoji}</span>`
       ).join('');
@@ -1571,7 +1530,7 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
           <div class="remark-sidebar-item-header">
             <span class="remark-sidebar-ref">
               <span class="remark-color-dot" data-ann-id="${ann.id}">${COLOR_MAP[ann.color].emoji}</span>
-              <span class="remark-lineref-pill">${orphaned ? '⚠️ ' : ''}${lineRef}</span>
+              <span class="remark-lineref-pill">${lineRef}</span>
               <span class="remark-ann-seq">#${idx + 1}</span>
             </span>
             <button class="remark-sidebar-delete" data-ann-id="${ann.id}" title="${t('remark_delete', 'Delete')}" aria-label="${t('remark_delete', 'Delete')}">${REMARK_ICONS.close}</button>
@@ -1804,10 +1763,6 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
     restoreMarks();
   }
 
-  function clearHighlights(): void {
-    clearMarks();
-  }
-
   // ─── Export ────────────────────────────────────────────────────────────────
 
   function formatExport(): string {
@@ -1931,6 +1886,7 @@ export function createRemarkMode(options: RemarkModeOptions): RemarkModeControll
 
   /** Parse + merge imported remark file text into the current annotation set. */
   function importAnnotationsFromText(text: string): { ok: boolean; added?: number; skipped?: number; reason?: string } {
+    if (loadingStorageKey !== null) return { ok: false, reason: 'loading' };
     const parsed = parseRemarksFile(text);
     if ('error' in parsed) return { ok: false, reason: parsed.error };
 

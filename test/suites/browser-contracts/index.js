@@ -9,6 +9,7 @@ import './cli-browser-e2e.test.ts';
 import './cli-html-injection-e2e.test.ts';
 import './renderer-page-csp.test.ts';
 import './host-css-scoping.test.js';
+import './remark-host-hooks.test.ts';
 import './browser-render-harness.test.ts';
 import './browser-baseline.test.ts';
 import './reference-links-render.test.ts';
