@@ -23,35 +23,52 @@ let _injectedStyle: HTMLStyleElement | null = null
 
 /**
  * Load a theme by executing its IIFE code.
- * Prefers an inline <script> element (works under strict CSP with 'unsafe-inline'
- * or nonce without requiring 'unsafe-eval'), falling back to indirect eval if
- * inline script execution did not run.
+ * When the page exposes a CSP nonce, run the IIFE through an inline
+ * <script> carrying that nonce first (strict nonce CSP does not need
+ * 'unsafe-eval'). Without a nonce, keep the historical eval-first path so
+ * eval-capable CSPs do not log an inline-script violation, and fall back to
+ * an inline <script> for pages that allow 'unsafe-inline' but block eval.
  * The code must set window.__SLIDEV_THEME__ = { layouts, css, fonts }.
  */
 export function loadThemeFromCode(code: string): ThemeModule | undefined {
   // Clean previous theme state
   ;(window as any).__SLIDEV_THEME__ = undefined
 
-  try {
-    const script = document.createElement('script')
-    const nonce = (document.querySelector('script[nonce]') as HTMLScriptElement | null)?.nonce
-    if (nonce) script.nonce = nonce
-    script.textContent = code
-    document.head.appendChild(script)
-    script.remove()
-  } catch (err) {
-    console.warn('[slidev-shell] Inline script theme load failed, trying eval fallback:', err)
+  const nonce = (document.querySelector('script[nonce]') as HTMLScriptElement | null)?.nonce
+  let evalError: unknown
+
+  const runInline = (): boolean => {
+    try {
+      const script = document.createElement('script')
+      if (nonce) script.nonce = nonce
+      script.textContent = code
+      document.head.appendChild(script)
+      script.remove()
+    } catch (err) {
+      console.warn('[slidev-shell] Inline script theme load failed:', err)
+    }
+    return Boolean((window as any).__SLIDEV_THEME__)
   }
 
-  if (!(window as any).__SLIDEV_THEME__) {
+  const runEval = (): boolean => {
     try {
       // Theme IIFE references window.Vue — must be exposed before eval
       // eslint-disable-next-line no-eval
       ;(0, eval)(code)
     } catch (err) {
-      console.error('[slidev-shell] Failed to eval theme code:', err)
-      return undefined
+      evalError = err
     }
+    return Boolean((window as any).__SLIDEV_THEME__)
+  }
+
+  let loaded = false
+  if (nonce) {
+    loaded = runInline() || runEval()
+  } else {
+    loaded = runEval() || runInline()
+  }
+  if (!loaded && evalError) {
+    console.error('[slidev-shell] Failed to eval theme code:', evalError)
   }
 
   return _applyTheme()
