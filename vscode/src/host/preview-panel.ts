@@ -701,53 +701,6 @@ export class MarkdownPreviewPanel {
           response = { success: true };
           break;
 
-        case 'SAVE_SETTING':
-          // Save setting to extension global state
-          if (payload) {
-            const { key, value } = payload as { key: string; value: unknown };
-
-            const globalState = MarkdownPreviewPanel._globalState;
-            if (globalState) {
-              // Theme is stored separately (used by theme-manager.ts and settings-tab.ts)
-              if (key === 'theme' || key === 'selectedTheme') {
-                await globalState.update('storage.selectedTheme', value);
-              } else {
-                // Other settings go into markdownViewerSettings container
-                const existing = (globalState.get<Record<string, unknown>>('storage.markdownViewerSettings') ?? {});
-                const next = { ...existing };
-
-                if (key === 'locale' || key === 'preferredLocale') {
-                  next.preferredLocale = value;
-                } else if (key === 'docxHrDisplay') {
-                  next.docxHrDisplay = value;
-                } else if (key === 'tableMergeEmpty') {
-                  next.tableMergeEmpty = value;
-                } else if (key === 'tableLayout') {
-                  next.tableLayout = value;
-                } else if (key === 'imageLayout') {
-                  next.imageLayout = value;
-                } else if (key === 'diagramLayout') {
-                  next.diagramLayout = value;
-                } else if (key === 'docxEmojiStyle') {
-                  next.docxEmojiStyle = value;
-                } else if (key === 'frontmatterDisplay') {
-                  next.frontmatterDisplay = value;
-                } else if (key === 'firstLineIndent') {
-                  next.firstLineIndent = value;
-                } else {
-                  (next as Record<string, unknown>)[key] = value;
-                }
-
-                await globalState.update('storage.markdownViewerSettings', next);
-              }
-            } else {
-              // Fallback for unexpected initialization issues
-              await this._handleStorageSet({ items: { [key]: value } });
-            }
-          }
-          response = { success: true };
-          break;
-
         default:
           response = null;
       }
@@ -1113,8 +1066,10 @@ export class MarkdownPreviewPanel {
     
     // Get settings from persistent storage
     const settings = globalState?.get<Record<string, unknown>>('storage.markdownViewerSettings') ?? {};
-    // Theme is stored separately at storage.selectedTheme (used by theme-manager.ts and settings-tab.ts)
-    const theme = globalState?.get<string>('storage.selectedTheme') || DEFAULT_SETTINGS.themeId;
+    // Prefer the unified settings container; fall back to the legacy
+    // storage.selectedTheme key used by older profiles.
+    const storedTheme = settings.themeId || globalState?.get<string>('storage.selectedTheme');
+    const theme = normalizeSetting('themeId', storedTheme || DEFAULT_SETTINGS.themeId);
     const locale = normalizeSetting('preferredLocale', settings.preferredLocale);
     const docxHrDisplay = normalizeSetting('docxHrDisplay', settings.docxHrDisplay);
     const tableMergeEmpty = normalizeSetting('tableMergeEmpty', settings.tableMergeEmpty);
@@ -1136,11 +1091,13 @@ export class MarkdownPreviewPanel {
       docxEmojiStyle,
       frontmatterDisplay,
       firstLineIndent,
+      swapPanelSide: normalizeSetting('swapPanelSide', settings.swapPanelSide),
+      readerSidebarWidth: normalizeSetting('readerSidebarWidth', settings.readerSidebarWidth),
       fontSize: config.get('fontSize', 16),
       fontFamily: config.get('fontFamily', ''),
       lineNumbers: config.get('lineNumbers', true),
       scrollSync: config.get('scrollSync', true),
-      deferAsyncRenderUntilFirstPaint: config.get('deferAsyncRenderUntilFirstPaint', false)
+      deferAsyncRenderUntilFirstPaint: config.get('deferAsyncRenderUntilFirstPaint', true)
     };
   }
 
@@ -1194,7 +1151,7 @@ export class MarkdownPreviewPanel {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline' https://fonts.googleapis.com; script-src 'nonce-${nonce}' 'unsafe-eval'; img-src ${webview.cspSource} data: https: blob:; font-src ${webview.cspSource} data: https://fonts.gstatic.com; frame-src ${webview.cspSource} 'self' blob:; connect-src ${webview.cspSource} https:;">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline' https://fonts.googleapis.com; script-src 'nonce-${nonce}' 'unsafe-eval' ${webview.cspSource}; img-src ${webview.cspSource} data: https: blob:; font-src ${webview.cspSource} data: https://fonts.gstatic.com; frame-src ${webview.cspSource} 'self' blob:; connect-src ${webview.cspSource} https:;">
   <link rel="stylesheet" href="${styleUri}">
   <link rel="stylesheet" href="${settingsStyleUri}">
   <link rel="stylesheet" href="${searchStyleUri}">
@@ -1284,7 +1241,7 @@ export class MarkdownPreviewPanel {
     window.VSCODE_NONCE = '${nonce}';
     window.VSCODE_THEME_BOOTSTRAP = ${JSON.stringify(themeBootstrap)};
   </script>
-  <script nonce="${nonce}" src="${scriptUri}"></script>
+  <script type="module" nonce="${nonce}" src="${scriptUri}"></script>
 </body>
 </html>`;
   }

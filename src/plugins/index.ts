@@ -23,7 +23,6 @@ import { EchartsPlugin } from './echarts-plugin';
 import { replacePlaceholderWithImage } from './plugin-html-utils';
 import { createErrorHTML, withNodeSourceInfo } from './plugin-content-utils';
 import { recordRenderDiagnostic } from '../core/render-diagnostics';
-import { convertPluginResultToDOCX, withBlockImageAlignment } from '../exporters/docx-exporter';
 import { syncBlockHtmlFromDOM } from '../core/viewer/viewer-controller';
 import type { BasePlugin } from './base-plugin';
 import type { Processor } from 'unified';
@@ -356,6 +355,7 @@ export async function convertNodeToDOCX(
   }
 
   // Block diagrams/charts should follow the user's diagram alignment setting in DOCX.
+  const { convertPluginResultToDOCX, withBlockImageAlignment } = await import('../exporters/docx-image-utils');
   if (plugin.type !== 'image' && renderResult.type === 'image' && !renderResult.display.inline) {
     const diagramLayout = (docxHelpers.diagramLayout === 'left' ? 'left' : 'center') as 'left' | 'center';
     renderResult = withBlockImageAlignment(renderResult, diagramLayout);

@@ -300,6 +300,13 @@ export class AsyncTaskManager {
   }
 
   /**
+   * Whether any tasks are queued for processAll().
+   */
+  hasPendingTasks(): boolean {
+    return this.queue.length > 0;
+  }
+
+  /**
    * Get current context for callbacks to reference
    */
   getContext(): TaskContext {

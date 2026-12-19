@@ -20,12 +20,12 @@
  */
 
 import type { StorageService } from '../types/platform';
+import { DEFAULT_SETTINGS } from '../config/settings.generated';
 import type { 
-  ISettingsService, 
-  SettingKey, 
-  SettingTypes, 
+  ISettingsService,
+  SettingKey,
+  SettingTypes,
   SetSettingOptions,
-  DEFAULT_SETTINGS 
 } from '../types/settings';
 
 const STORAGE_KEY = 'markdownViewerSettings';
@@ -49,6 +49,13 @@ export interface SettingsServiceConfig {
    * This is platform-specific (e.g., re-render, send message to tabs)
    */
   onRefresh?: RefreshCallback;
+  /**
+   * Optional host-provided snapshot of the current settings.
+   * When present, reads resolve immediately from this snapshot merged with
+   * defaults instead of paying a storage round-trip on cold start; writes
+   * still persist normally and keep the snapshot in sync.
+   */
+  initialValues?: Partial<SettingTypes>;
 }
 
 /**
@@ -60,22 +67,24 @@ export class SettingsService implements ISettingsService {
   private storage: StorageService;
   private onRefresh?: RefreshCallback;
   private listeners: Set<(key: SettingKey, value: unknown) => void> = new Set();
+  private initialValues: Partial<SettingTypes> | null;
 
   constructor(config: SettingsServiceConfig) {
     this.storage = config.storage;
     this.onRefresh = config.onRefresh;
+    this.initialValues = config.initialValues ? { ...config.initialValues } : null;
   }
 
   /**
    * Get all stored settings merged with defaults
    */
   private async getAllSettings(): Promise<SettingTypes> {
-    const result = await this.storage.get([STORAGE_KEY]);
-    const stored = (result[STORAGE_KEY] as Partial<SettingTypes>) || {};
-    
-    // Import defaults at runtime to avoid circular dependency
-    const { DEFAULT_SETTINGS } = await import('../types/settings');
-    
+    let stored = this.initialValues;
+    if (!stored) {
+      const result = await this.storage.get([STORAGE_KEY]);
+      stored = (result[STORAGE_KEY] as Partial<SettingTypes>) || {};
+    }
+
     return {
       ...DEFAULT_SETTINGS,
       ...stored,
@@ -110,7 +119,11 @@ export class SettingsService implements ISettingsService {
     
     // Save to storage
     await this.storage.set({ [STORAGE_KEY]: updated });
-    
+
+    if (this.initialValues) {
+      this.initialValues = { ...this.initialValues, [key]: value };
+    }
+
     // Notify listeners
     this.notifyListeners(key, value);
     
@@ -163,14 +176,17 @@ export class SettingsService implements ISettingsService {
  * 
  * @param storage - Storage service from platform
  * @param onRefresh - Optional callback to trigger refresh after setting change
+ * @param initialValues - Optional host-provided settings snapshot for cold-start reads
  * @returns Settings service instance
  */
 export function createSettingsService(
   storage: StorageService,
-  onRefresh?: RefreshCallback
+  onRefresh?: RefreshCallback,
+  initialValues?: Partial<SettingTypes>
 ): SettingsService {
   return new SettingsService({
     storage,
     onRefresh,
+    initialValues,
   });
 }

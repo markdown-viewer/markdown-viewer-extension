@@ -81,8 +81,10 @@ class LocalizationManager {
 
     this.loadingPromise = (async () => {
       try {
-        await this.ensureFallbackMessages();
-        await this.ensureLocaleRegistry();
+        await Promise.all([
+          this.ensureFallbackMessages(),
+          this.ensureLocaleRegistry(),
+        ]);
         const storageKeys = await this.getStorageSettings();
         const preferredLocale = storageKeys?.preferredLocale || DEFAULT_SETTING_LOCALE;
         if (preferredLocale !== DEFAULT_SETTING_LOCALE) {

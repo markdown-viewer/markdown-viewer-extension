@@ -921,9 +921,11 @@ export async function renderMarkdownFlow(options: RenderMarkdownFlowOptions): Pr
       }
     }
 
-    const shouldDeferAsyncQueue = Boolean(
-      deferAsyncRenderUntilFirstPaint && hasRenderableContent && !hadContentBeforeRender
-    );
+    const shouldDeferAsyncQueue =
+      deferAsyncRenderUntilFirstPaint
+      && hasRenderableContent
+      && !hadContentBeforeRender
+      && renderedTaskManager.hasPendingTasks();
     if (shouldDeferAsyncQueue) {
       await waitForNextPaint();
     }

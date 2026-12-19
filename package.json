@@ -442,8 +442,8 @@
         },
         "markdownViewer.deferAsyncRenderUntilFirstPaint": {
           "type": "boolean",
-          "default": false,
-          "description": "Delay the async render queue until after the first preview paint. Can improve initial responsiveness for heavy documents."
+          "default": true,
+          "description": "Delay the async render queue (diagrams/charts) until after the first preview paint, so text content appears without waiting for the diagram renderer to initialize."
         },
         "markdownViewer.markdownViewerSettings": {
           "type": "object",

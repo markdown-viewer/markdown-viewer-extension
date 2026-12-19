@@ -108,12 +108,15 @@ async function buildExtensionHost() {
 async function buildWebview() {
   console.log('📦 Building webview bundle...');
 
-  // Build JS bundle
+  // Build JS bundle. ESM code splitting keeps the initial webview chunk small;
+  // heavy features (DOCX/EPUB export, OpenAPI/Redoc, Slidev) load on demand.
   await build({
-    entryPoints: ['vscode/src/webview/main.ts'],
+    entryPoints: { 'bundle': 'vscode/src/webview/main.ts' },
     bundle: true,
-    outfile: 'dist/vscode/webview/bundle.js',
-    format: 'iife',
+    outdir: 'dist/vscode/webview',
+    format: 'esm',
+    splitting: true,
+    chunkNames: 'chunks/[name]-[hash]',
     platform: 'browser',
     target: ['chrome120'],
     sourcemap: false,

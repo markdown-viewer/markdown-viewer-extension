@@ -13,7 +13,6 @@ import type { PlatformAPI, PlatformBridgeAPI } from '../../types/platform';
 import Localization from '../../utils/localization';
 import themeManager, { type FontConfigFile, type ThemeRegistry } from '../../utils/theme-manager';
 import { loadAndApplyTheme } from '../../utils/theme-to-css';
-import { initSlidevViewer } from '../../slidev/slidev-viewer';
 import { resolveTocPresentation, type ViewerContainerMode } from './viewer-session-contract';
 import { normalizeSetting, DEFAULT_SETTINGS } from '../../config/settings.generated';
 import {
@@ -56,14 +55,8 @@ export interface PanelContainers {
   content?: HTMLElement | null;
 }
 
-export interface PanelPlatform extends PlatformAPI {
-  renderer: PlatformAPI['renderer'] & {
-    ensureReady?: () => Promise<void>;
-  };
-}
-
 export interface PanelInitOptions {
-  /** Host initialization hook (runs before localization and initial theme load). */
+  /** Host initialization hook (runs concurrently with localization and theme load). */
   init: () => Promise<void>;
   /** Injected DOM containers so the controller does not hardcode host IDs. */
   containers?: PanelContainers;
@@ -142,7 +135,7 @@ interface CurrentDocumentState {
 }
 
 export async function initializePanel(
-  platform: PanelPlatform,
+  platform: PlatformAPI,
   bridge: PlatformBridgeAPI,
   options: PanelInitOptions,
 ): Promise<PanelController> {
@@ -339,6 +332,7 @@ export async function initializePanel(
       }
 
       let themeBundles: Record<string, { code: string; fonts: Record<string, string>; fontUrl?: string; colorSchema?: string }> | null = null;
+      const { initSlidevViewer } = await import('../../slidev/slidev-viewer');
       async function fetchBundles() {
         if (!themeBundles) {
           try {
@@ -977,7 +971,7 @@ export async function initializePanel(
       },
       onLocaleChange: async (locale) => {
         await Localization.setPreferredLocale(locale);
-        bridge.postMessage('SAVE_SETTING', { key: 'locale', value: locale });
+        await platform.settings.set('preferredLocale', locale);
 
         settingsPanel?.updateLabels();
         searchPanel?.updateLocalization();
@@ -988,34 +982,34 @@ export async function initializePanel(
         await loadThemesForSettings();
         await rerenderCurrentDocument();
       },
-      onDocxHrDisplayChange: (display) => {
-        bridge.postMessage('SAVE_SETTING', { key: 'docxHrDisplay', value: display });
+      onDocxHrDisplayChange: async (display) => {
+        await platform.settings.set('docxHrDisplay', display);
       },
       onTableMergeEmptyChange: async (enabled) => {
-        bridge.postMessage('SAVE_SETTING', { key: 'tableMergeEmpty', value: enabled });
+        await platform.settings.set('tableMergeEmpty', enabled);
         await rerenderCurrentDocumentPreservingScroll();
       },
       onTableLayoutChange: async (layout) => {
-        bridge.postMessage('SAVE_SETTING', { key: 'tableLayout', value: layout });
+        await platform.settings.set('tableLayout', layout);
         await rerenderCurrentDocumentPreservingScroll();
       },
       onImageLayoutChange: async (layout) => {
-        bridge.postMessage('SAVE_SETTING', { key: 'imageLayout', value: layout });
+        await platform.settings.set('imageLayout', layout);
         await rerenderCurrentDocumentPreservingScroll();
       },
       onDiagramLayoutChange: async (layout) => {
-        bridge.postMessage('SAVE_SETTING', { key: 'diagramLayout', value: layout });
+        await platform.settings.set('diagramLayout', layout);
         await rerenderCurrentDocumentPreservingScroll();
       },
-      onDocxEmojiStyleChange: (style) => {
-        bridge.postMessage('SAVE_SETTING', { key: 'docxEmojiStyle', value: style });
+      onDocxEmojiStyleChange: async (style) => {
+        await platform.settings.set('docxEmojiStyle', style);
       },
       onFrontmatterDisplayChange: async (display) => {
-        bridge.postMessage('SAVE_SETTING', { key: 'frontmatterDisplay', value: display });
+        await platform.settings.set('frontmatterDisplay', display);
         await rerenderCurrentDocumentPreservingScroll();
       },
       onFirstLineIndentChange: async (indent) => {
-        bridge.postMessage('SAVE_SETTING', { key: 'firstLineIndent', value: indent });
+        await platform.settings.set('firstLineIndent', indent);
         await loadAndApplyTheme(currentThemeId);
         await rerenderCurrentDocumentPreservingScroll();
       },
@@ -1095,15 +1089,29 @@ export async function initializePanel(
     handleExtensionMessage(message as ExtensionMessage);
   });
 
-  await options.init();
-
+  // Theme bootstrap data is already inlined by the host; seed it first so
+  // theme loading can overlap with platform/localization initialization.
   if (options.themeBootstrap?.fontConfig && options.themeBootstrap?.registry) {
     themeManager.initializeWithData(options.themeBootstrap.fontConfig, null, options.themeBootstrap.registry);
   }
 
-  await Localization.init();
+  const initPromise = options.init();
+  const localizationPromise = Localization.init();
+  const configuredThemeId = options.initialThemeId
+    || (typeof initialConfig.theme === 'string' ? initialConfig.theme : undefined);
+  const themeIdPromise = configuredThemeId
+    ? Promise.resolve(configuredThemeId)
+    : themeManager.loadSelectedTheme().catch(() => 'default');
+  // CSS loading overlaps init/localization, but the theme id must be known
+  // before initializeUI() renders the settings panel selection.
+  const themeReadyPromise = themeIdPromise
+    .then((themeId) => loadAndApplyTheme(themeId))
+    .catch((error: Error) => {
+      console.warn('[Panel] Failed to load theme, using defaults:', error);
+    });
 
-  currentThemeId = options.initialThemeId || await themeManager.loadSelectedTheme();
+  currentThemeId = await themeIdPromise;
+  await Promise.all([initPromise, localizationPromise]);
 
   initializeUI();
 
@@ -1116,7 +1124,9 @@ export async function initializePanel(
       translate: (key, subs) => Localization.translate(key, subs),
       persistScroll: false,
       scrollController: scrollSyncController,
-      deferAsyncRenderUntilFirstPaint: initialConfig.deferAsyncRenderUntilFirstPaint === true,
+      // Text content should paint before diagrams start loading the renderer
+      // frame. Async rendering stays opt-out for hosts that need charts first.
+      deferAsyncRenderUntilFirstPaint: initialConfig.deferAsyncRenderUntilFirstPaint !== false,
       onHeadings: (headings) => {
         tocPanel?.setHeadings(headings as HeadingInfo[]);
         updateActiveTocHeading();
@@ -1132,15 +1142,7 @@ export async function initializePanel(
     });
   }
 
-  platform.renderer.ensureReady?.().catch((error: Error) => {
-    console.warn('[Panel] Render frame pre-init failed:', error?.message, error?.stack);
-  });
-
-  try {
-    await loadAndApplyTheme(currentThemeId);
-  } catch (error) {
-    console.warn('[Panel] Failed to load theme, using defaults:', error);
-  }
+  await themeReadyPromise;
 
   bridge.postMessage('READY', {});
 

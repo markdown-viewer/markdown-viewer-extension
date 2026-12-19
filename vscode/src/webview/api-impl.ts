@@ -22,6 +22,7 @@ import type { FileState } from '../../../src/types/core';
 import type { LocaleMessages } from '../../../src/services';
 
 import type { PlatformBridgeAPI } from '../../../src/types/index';
+import { normalizeSetting, type SettingTypes } from '../../../src/config/settings.generated';
 
 import { ServiceChannel } from '../../../src/messaging/channels/service-channel';
 import { VSCodeWebviewTransport } from '../transports/vscode-webview-transport';
@@ -363,8 +364,24 @@ export class VSCodePlatformAPI {
     this.message = new VSCodeMessageService(); // Message service for plugins
     this.document = vsCodeDocumentService; // Unified document service
     
-    // Settings service - refresh callback will be set by main.ts after render function is ready
-    this.settings = createSettingsService(this.storage);
+    // Settings service - seeded from the host-inlined config so cold-start
+    // reads don't pay a storage round-trip before the first render.
+    const webviewConfig = (window as unknown as { VSCODE_CONFIG?: Record<string, unknown> }).VSCODE_CONFIG ?? {};
+    const initialSettings: Partial<SettingTypes> = {
+      themeId: normalizeSetting('themeId', webviewConfig.theme),
+      preferredLocale: normalizeSetting('preferredLocale', webviewConfig.locale),
+      frontmatterDisplay: normalizeSetting('frontmatterDisplay', webviewConfig.frontmatterDisplay),
+      tableMergeEmpty: normalizeSetting('tableMergeEmpty', webviewConfig.tableMergeEmpty),
+      tableLayout: normalizeSetting('tableLayout', webviewConfig.tableLayout),
+      imageLayout: normalizeSetting('imageLayout', webviewConfig.imageLayout),
+      diagramLayout: normalizeSetting('diagramLayout', webviewConfig.diagramLayout),
+      docxHrDisplay: normalizeSetting('docxHrDisplay', webviewConfig.docxHrDisplay),
+      docxEmojiStyle: normalizeSetting('docxEmojiStyle', webviewConfig.docxEmojiStyle),
+      firstLineIndent: normalizeSetting('firstLineIndent', webviewConfig.firstLineIndent),
+      swapPanelSide: normalizeSetting('swapPanelSide', webviewConfig.swapPanelSide),
+      readerSidebarWidth: normalizeSetting('readerSidebarWidth', webviewConfig.readerSidebarWidth),
+    };
+    this.settings = createSettingsService(this.storage, undefined, initialSettings);
     
     // Get nonce from parent window (set by preview-panel.ts)
     const nonce = (window as unknown as { VSCODE_NONCE?: string }).VSCODE_NONCE;
@@ -398,8 +415,7 @@ export class VSCodePlatformAPI {
   }
 
   async init(): Promise<void> {
-    await this.cache.init();
-    await this.i18n.init();
+    await Promise.all([this.cache.init(), this.i18n.init()]);
   }
 
   /**
