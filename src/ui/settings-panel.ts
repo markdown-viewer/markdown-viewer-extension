@@ -7,10 +7,10 @@
  * Languages and themes are loaded dynamically from registry.json files.
  */
 
-import Localization from '../../../src/utils/localization';
-import type { EmojiStyle } from '../../../src/types/docx.js';
-import type { FrontmatterDisplay } from '../../../src/core/viewer/viewer-controller';
-import { DEFAULT_SETTINGS } from '../../../src/config/settings.generated';
+import Localization from '../utils/localization';
+import type { EmojiStyle } from '../types/docx.js';
+import type { FrontmatterDisplay } from '../core/viewer/viewer-controller';
+import { DEFAULT_SETTINGS } from '../config/settings.generated';
 
 /** Table layout mode */
 export type TableLayout = 'left' | 'center' | 'center-full-width';
@@ -136,7 +136,7 @@ export function createSettingsPanel(options: SettingsPanelOptions): SettingsPane
 
   // Create panel container
   const panel = document.createElement('div');
-  panel.className = 'vscode-settings-panel';
+  panel.className = 'mv-settings-panel';
   panel.style.display = 'none';
 
   // Helper to get display code from locale
@@ -152,26 +152,26 @@ export function createSettingsPanel(options: SettingsPanelOptions): SettingsPane
   };
 
   panel.innerHTML = `
-    <div class="vscode-settings-header">
-      <span class="vscode-settings-title" data-i18n="tab_settings">${Localization.translate('tab_settings')}</span>
-      <div class="vscode-language-selector">
-        <button class="vscode-language-btn" data-setting="locale-btn">${getLocaleDisplayCode(currentLocale)}</button>
-        <div class="vscode-language-dropdown" style="display: none;">
-          <div class="vscode-language-option" data-locale="auto" data-i18n="settings_language_auto">${Localization.translate('settings_language_auto')}</div>
+    <div class="mv-settings-header">
+      <span class="mv-settings-title" data-i18n="tab_settings">${Localization.translate('tab_settings')}</span>
+      <div class="mv-language-selector">
+        <button class="mv-language-btn" data-setting="locale-btn">${getLocaleDisplayCode(currentLocale)}</button>
+        <div class="mv-language-dropdown" style="display: none;">
+          <div class="mv-language-option" data-locale="auto" data-i18n="settings_language_auto">${Localization.translate('settings_language_auto')}</div>
         </div>
       </div>
-      <button class="vscode-settings-close" data-i18n-title="close" title="${Localization.translate('close') || 'Close'}">×</button>
+      <button class="mv-settings-close" data-i18n-title="close" title="${Localization.translate('close') || 'Close'}">×</button>
     </div>
-    <div class="vscode-settings-content">
-      <div class="vscode-settings-group">
-        <label class="vscode-settings-label" data-i18n="settings_theme_label">${Localization.translate('settings_theme_label')}</label>
-        <select class="vscode-settings-select" data-setting="theme">
+    <div class="mv-settings-content">
+      <div class="mv-settings-group">
+        <label class="mv-settings-label" data-i18n="settings_theme_label">${Localization.translate('settings_theme_label')}</label>
+        <select class="mv-settings-select" data-setting="theme">
           <option value="default">Default</option>
         </select>
       </div>
-      <div class="vscode-settings-group">
-        <label class="vscode-settings-label" data-i18n="settings_first_line_indent">${Localization.translate('settings_first_line_indent')}</label>
-        <select class="vscode-settings-select" data-setting="firstLineIndent">
+      <div class="mv-settings-group">
+        <label class="mv-settings-label" data-i18n="settings_first_line_indent">${Localization.translate('settings_first_line_indent')}</label>
+        <select class="mv-settings-select" data-setting="firstLineIndent">
           <option value="0" ${firstLineIndent === 0 ? 'selected' : ''} data-i18n="settings_first_line_indent_off">${Localization.translate('settings_first_line_indent_off')}</option>
           <option value="1" ${firstLineIndent === 1 ? 'selected' : ''} data-i18n="settings_first_line_indent_1">${Localization.translate('settings_first_line_indent_1')}</option>
           <option value="2" ${firstLineIndent === 2 ? 'selected' : ''} data-i18n="settings_first_line_indent_2">${Localization.translate('settings_first_line_indent_2')}</option>
@@ -179,81 +179,81 @@ export function createSettingsPanel(options: SettingsPanelOptions): SettingsPane
           <option value="4" ${firstLineIndent === 4 ? 'selected' : ''} data-i18n="settings_first_line_indent_4">${Localization.translate('settings_first_line_indent_4')}</option>
         </select>
       </div>
-      <div class="vscode-settings-group">
-        <label class="vscode-settings-label" data-i18n="settings_table_layout">${Localization.translate('settings_table_layout')}</label>
-        <select class="vscode-settings-select" data-setting="tableLayout">
+      <div class="mv-settings-group">
+        <label class="mv-settings-label" data-i18n="settings_table_layout">${Localization.translate('settings_table_layout')}</label>
+        <select class="mv-settings-select" data-setting="tableLayout">
           <option value="left" ${tableLayout === 'left' ? 'selected' : ''} data-i18n="settings_table_layout_left">${Localization.translate('settings_table_layout_left')}</option>
           <option value="center" ${tableLayout === 'center' ? 'selected' : ''} data-i18n="settings_table_layout_center">${Localization.translate('settings_table_layout_center')}</option>
           <option value="center-full-width" ${tableLayout === 'center-full-width' ? 'selected' : ''} data-i18n="settings_table_layout_full_width">${Localization.translate('settings_table_layout_full_width')}</option>
         </select>
       </div>
-      <div class="vscode-settings-group">
-        <label class="vscode-settings-label" data-i18n="settings_image_layout">${Localization.translate('settings_image_layout')}</label>
-        <select class="vscode-settings-select" data-setting="imageLayout">
+      <div class="mv-settings-group">
+        <label class="mv-settings-label" data-i18n="settings_image_layout">${Localization.translate('settings_image_layout')}</label>
+        <select class="mv-settings-select" data-setting="imageLayout">
           <option value="left" ${imageLayout === 'left' ? 'selected' : ''} data-i18n="settings_image_layout_left">${Localization.translate('settings_image_layout_left')}</option>
           <option value="center" ${imageLayout === 'center' ? 'selected' : ''} data-i18n="settings_image_layout_center">${Localization.translate('settings_image_layout_center')}</option>
         </select>
       </div>
-      <div class="vscode-settings-group">
-        <label class="vscode-settings-label" data-i18n="settings_diagram_layout">${Localization.translate('settings_diagram_layout')}</label>
-        <select class="vscode-settings-select" data-setting="diagramLayout">
+      <div class="mv-settings-group">
+        <label class="mv-settings-label" data-i18n="settings_diagram_layout">${Localization.translate('settings_diagram_layout')}</label>
+        <select class="mv-settings-select" data-setting="diagramLayout">
           <option value="left" ${diagramLayout === 'left' ? 'selected' : ''} data-i18n="settings_diagram_layout_left">${Localization.translate('settings_diagram_layout_left')}</option>
           <option value="center" ${diagramLayout === 'center' ? 'selected' : ''} data-i18n="settings_diagram_layout_center">${Localization.translate('settings_diagram_layout_center')}</option>
         </select>
       </div>
-      <div class="vscode-settings-group">
-        <span class="vscode-settings-label" data-i18n="settings_table_merge_empty">${Localization.translate('settings_table_merge_empty')}</span>
-        <label class="vscode-settings-switch">
+      <div class="mv-settings-group">
+        <span class="mv-settings-label" data-i18n="settings_table_merge_empty">${Localization.translate('settings_table_merge_empty')}</span>
+        <label class="mv-settings-switch">
           <input type="checkbox" data-setting="tableMergeEmpty" ${tableMergeEmpty ? 'checked' : ''}>
-          <span class="vscode-settings-switch-slider" aria-hidden="true"></span>
+          <span class="mv-settings-switch-slider" aria-hidden="true"></span>
         </label>
       </div>
-      <div class="vscode-settings-group">
-        <label class="vscode-settings-label" data-i18n="settings_frontmatter_display">${Localization.translate('settings_frontmatter_display')}</label>
-        <select class="vscode-settings-select" data-setting="frontmatterDisplay">
+      <div class="mv-settings-group">
+        <label class="mv-settings-label" data-i18n="settings_frontmatter_display">${Localization.translate('settings_frontmatter_display')}</label>
+        <select class="mv-settings-select" data-setting="frontmatterDisplay">
           <option value="hide" ${frontmatterDisplay === 'hide' ? 'selected' : ''} data-i18n="settings_frontmatter_hide">${Localization.translate('settings_frontmatter_hide')}</option>
           <option value="table" ${frontmatterDisplay === 'table' ? 'selected' : ''} data-i18n="settings_frontmatter_table">${Localization.translate('settings_frontmatter_table')}</option>
           <option value="raw" ${frontmatterDisplay === 'raw' ? 'selected' : ''} data-i18n="settings_frontmatter_raw">${Localization.translate('settings_frontmatter_raw')}</option>
         </select>
       </div>
-      <div class="vscode-settings-group">
-        <label class="vscode-settings-label" data-i18n="settings_docx_emoji_style">${Localization.translate('settings_docx_emoji_style')}</label>
-        <select class="vscode-settings-select" data-setting="emojiStyle">
+      <div class="mv-settings-group">
+        <label class="mv-settings-label" data-i18n="settings_docx_emoji_style">${Localization.translate('settings_docx_emoji_style')}</label>
+        <select class="mv-settings-select" data-setting="emojiStyle">
           <option value="system" ${docxEmojiStyle === 'system' ? 'selected' : ''} data-i18n="settings_docx_emoji_style_system">${Localization.translate('settings_docx_emoji_style_system')}</option>
           <option value="windows" ${docxEmojiStyle === 'windows' ? 'selected' : ''} data-i18n="settings_docx_emoji_style_windows">${Localization.translate('settings_docx_emoji_style_windows')}</option>
           <option value="apple" ${docxEmojiStyle === 'apple' ? 'selected' : ''} data-i18n="settings_docx_emoji_style_apple">${Localization.translate('settings_docx_emoji_style_apple')}</option>
         </select>
       </div>
-      <div class="vscode-settings-group">
-        <label class="vscode-settings-label" data-i18n="settings_docx_hr_display">${Localization.translate('settings_docx_hr_display')}</label>
-        <select class="vscode-settings-select" data-setting="docxHrDisplay">
+      <div class="mv-settings-group">
+        <label class="mv-settings-label" data-i18n="settings_docx_hr_display">${Localization.translate('settings_docx_hr_display')}</label>
+        <select class="mv-settings-select" data-setting="docxHrDisplay">
           <option value="hide" ${docxHrDisplay === 'hide' ? 'selected' : ''} data-i18n="settings_docx_hr_display_hide">${Localization.translate('settings_docx_hr_display_hide')}</option>
           <option value="line" ${docxHrDisplay === 'line' ? 'selected' : ''} data-i18n="settings_docx_hr_display_line">${Localization.translate('settings_docx_hr_display_line')}</option>
           <option value="pageBreak" ${docxHrDisplay === 'pageBreak' ? 'selected' : ''} data-i18n="settings_docx_hr_display_page_break">${Localization.translate('settings_docx_hr_display_page_break')}</option>
         </select>
       </div>
-      <div class="vscode-settings-divider"></div>
-      <div class="vscode-settings-group vscode-cache-group">
-        <div class="vscode-cache-stats">
-          <div class="vscode-cache-stat-item">
-            <span class="vscode-cache-stat-label" data-i18n="cache_stat_item_label">${Localization.translate('cache_stat_item_label')}</span>
-            <span class="vscode-cache-stat-value" data-cache-stat="items">-</span>
+      <div class="mv-settings-divider"></div>
+      <div class="mv-settings-group mv-cache-group">
+        <div class="mv-cache-stats">
+          <div class="mv-cache-stat-item">
+            <span class="mv-cache-stat-label" data-i18n="cache_stat_item_label">${Localization.translate('cache_stat_item_label')}</span>
+            <span class="mv-cache-stat-value" data-cache-stat="items">-</span>
           </div>
-          <div class="vscode-cache-stat-item">
-            <span class="vscode-cache-stat-label" data-i18n="cache_stat_size_label">${Localization.translate('cache_stat_size_label')}</span>
-            <span class="vscode-cache-stat-value" data-cache-stat="size">-</span>
+          <div class="mv-cache-stat-item">
+            <span class="mv-cache-stat-label" data-i18n="cache_stat_size_label">${Localization.translate('cache_stat_size_label')}</span>
+            <span class="mv-cache-stat-value" data-cache-stat="size">-</span>
           </div>
         </div>
-        <button class="vscode-cache-clear-btn" data-i18n="cache_clear">${Localization.translate('cache_clear')}</button>
+        <button class="mv-cache-clear-btn" data-i18n="cache_clear">${Localization.translate('cache_clear')}</button>
       </div>
     </div>
   `;
 
   // Get elements
-  const closeBtn = panel.querySelector('.vscode-settings-close') as HTMLButtonElement;
+  const closeBtn = panel.querySelector('.mv-settings-close') as HTMLButtonElement;
   const themeSelect = panel.querySelector('[data-setting="theme"]') as HTMLSelectElement;
-  const languageBtn = panel.querySelector('.vscode-language-btn') as HTMLButtonElement;
-  const languageDropdown = panel.querySelector('.vscode-language-dropdown') as HTMLDivElement;
+  const languageBtn = panel.querySelector('.mv-language-btn') as HTMLButtonElement;
+  const languageDropdown = panel.querySelector('.mv-language-dropdown') as HTMLDivElement;
   const docxHrDisplaySelect = panel.querySelector('[data-setting="docxHrDisplay"]') as HTMLSelectElement;
   const tableMergeEmptyCheckbox = panel.querySelector('[data-setting="tableMergeEmpty"]') as HTMLInputElement;
   const tableLayoutSelect = panel.querySelector('[data-setting="tableLayout"]') as HTMLSelectElement;
@@ -262,7 +262,7 @@ export function createSettingsPanel(options: SettingsPanelOptions): SettingsPane
   const emojiStyleSelect = panel.querySelector('[data-setting="emojiStyle"]') as HTMLSelectElement;
   const frontmatterDisplaySelect = panel.querySelector('[data-setting="frontmatterDisplay"]') as HTMLSelectElement;
   const firstLineIndentSelect = panel.querySelector('[data-setting="firstLineIndent"]') as HTMLSelectElement;
-  const clearCacheBtn = panel.querySelector('.vscode-cache-clear-btn') as HTMLButtonElement;
+  const clearCacheBtn = panel.querySelector('.mv-cache-clear-btn') as HTMLButtonElement;
   const cacheItemsValue = panel.querySelector('[data-cache-stat="items"]') as HTMLElement;
   const cacheSizeValue = panel.querySelector('[data-cache-stat="size"]') as HTMLElement;
 
@@ -469,11 +469,11 @@ export function createSettingsPanel(options: SettingsPanelOptions): SettingsPane
     if (!languageDropdown) return;
 
     // Clear and rebuild dropdown options
-    languageDropdown.innerHTML = `<div class="vscode-language-option${activeLocale === 'auto' ? ' selected' : ''}" data-locale="auto" data-i18n="settings_language_auto">${Localization.translate('settings_language_auto')}</div>`;
+    languageDropdown.innerHTML = `<div class="mv-language-option${activeLocale === 'auto' ? ' selected' : ''}" data-locale="auto" data-i18n="settings_language_auto">${Localization.translate('settings_language_auto')}</div>`;
     
     locales.forEach(loc => {
       const option = document.createElement('div');
-      option.className = `vscode-language-option${loc.code === activeLocale ? ' selected' : ''}`;
+      option.className = `mv-language-option${loc.code === activeLocale ? ' selected' : ''}`;
       option.setAttribute('data-locale', loc.code);
       option.textContent = loc.name;
       option.addEventListener('click', (e) => {
@@ -482,7 +482,7 @@ export function createSettingsPanel(options: SettingsPanelOptions): SettingsPane
         if (languageBtn) languageBtn.textContent = getLocaleDisplayCode(loc.code);
         languageDropdown.style.display = 'none';
         // Update selected state
-        languageDropdown.querySelectorAll('.vscode-language-option').forEach(opt => {
+        languageDropdown.querySelectorAll('.mv-language-option').forEach(opt => {
           opt.classList.toggle('selected', opt.getAttribute('data-locale') === loc.code);
         });
         onLocaleChange?.(loc.code);
@@ -498,7 +498,7 @@ export function createSettingsPanel(options: SettingsPanelOptions): SettingsPane
       if (languageBtn) languageBtn.textContent = getLocaleDisplayCode('auto');
       languageDropdown.style.display = 'none';
       // Update selected state
-      languageDropdown.querySelectorAll('.vscode-language-option').forEach(opt => {
+      languageDropdown.querySelectorAll('.mv-language-option').forEach(opt => {
         opt.classList.toggle('selected', opt.getAttribute('data-locale') === 'auto');
       });
       onLocaleChange?.('auto');

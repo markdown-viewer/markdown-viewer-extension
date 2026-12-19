@@ -54,7 +54,7 @@ const VISIBLE_JS = `(node) => Boolean(node && getComputedStyle(node).display !==
 /** Theme selector of the settings panel, when that panel is on screen. */
 const SETTINGS_PANEL_JS = `() => {
   const isVisible = ${VISIBLE_JS};
-  const panel = document.querySelector('.vscode-settings-panel');
+  const panel = document.querySelector('.mv-settings-panel');
   if (!isVisible(panel)) return null;
   const select = panel.querySelector('select[data-setting="theme"]');
   return { themeValues: Array.from(select?.querySelectorAll('option') || []).map((o) => o.value) };

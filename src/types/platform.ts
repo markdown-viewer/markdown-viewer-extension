@@ -13,6 +13,15 @@ import type { FileState } from './core';
 
 export type PlatformType = 'chrome' | 'firefox' | 'mobile' | 'vscode' | 'obsidian';
 
+/**
+ * Optional host capability flags for shared render/theme code.
+ * Prefer checking capabilities here rather than switching on `platform.platform`.
+ */
+export interface PlatformCapabilities {
+  /** Whether pre-resolved theme bundle JSON files (`themes/bundles/<id>.json`) are shipped. */
+  themeBundles?: boolean;
+}
+
 // =============================================================================
 // Platform Service Interfaces
 // =============================================================================
@@ -241,6 +250,8 @@ export interface DocumentService {
  */
 export interface PlatformAPI {
   platform: PlatformType;
+  /** Optional host capabilities used by shared render/theme pipelines */
+  capabilities?: PlatformCapabilities;
   cache: CacheService;
   renderer: RendererService;
   storage: StorageService;
