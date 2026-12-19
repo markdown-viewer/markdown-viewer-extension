@@ -11,7 +11,7 @@ import { applyRoughEffect, type RoughSvgOptions } from './libs/rough-svg';
 // Get mermaid from global scope (loaded by lib-mermaid.ts)
 type MermaidAPI = {
   initialize: (config: object) => void;
-  render: (id: string, code: string) => Promise<{ svg: string }>;
+  render: (id: string, code: string, container?: Element) => Promise<{ svg: string }>;
 };
 
 function getMermaid(): MermaidAPI {
@@ -28,7 +28,7 @@ export class MermaidRenderer extends BaseRenderer {
     bowing: 0.5,
   };
 
-  constructor() {
+  constructor(private readonly securityLevel: 'loose' | 'strict' = 'loose') {
     super('mermaid');
   }
 
@@ -58,7 +58,8 @@ export class MermaidRenderer extends BaseRenderer {
 
     getMermaid().initialize({
       startOnLoad: false,
-      securityLevel: 'loose',
+      suppressErrorRendering: true,
+      securityLevel: this.securityLevel,
       theme: mermaidTheme,
       look: isHandDrawn ? 'handDrawn' : 'classic',
       themeVariables: {
@@ -204,13 +205,20 @@ export class MermaidRenderer extends BaseRenderer {
     // Apply theme configuration before each render
     this.applyThemeConfig(themeConfig);
 
-    // Render Mermaid diagram to DOM
-    const container = this.createContainer();
-    container.style.cssText = 'position: absolute; left: -9999px; top: -9999px; display: inline-block; background: transparent; padding: 0; margin: 0;';
-
     // Use unique ID with timestamp + random string to support parallel rendering
     const diagramId = 'mermaid-diagram-' + Date.now() + '-' + Math.random().toString(36).substr(2, 9);
-    const { svg } = await getMermaid().render(diagramId, code);
+    const scratch = this.createContainer();
+    scratch.style.cssText = 'position: absolute; left: -9999px; top: -9999px; visibility: hidden; pointer-events: none;';
+    let svg: string;
+    try {
+      ({ svg } = await getMermaid().render(diagramId, code, scratch));
+    } finally {
+      this.removeContainer(scratch);
+      if (typeof document !== 'undefined') {
+        document.getElementById('d' + diagramId)?.remove();
+        document.getElementById(diagramId)?.remove();
+      }
+    }
 
     // Validate SVG content
     if (!svg || svg.length < 100) {
@@ -221,20 +229,24 @@ export class MermaidRenderer extends BaseRenderer {
       throw new Error('Generated content is not valid SVG');
     }
 
-    // Insert SVG into container
-    container.innerHTML = svg;
+    // Render Mermaid diagram to DOM
+    const container = this.createContainer();
+    container.style.cssText = 'position: absolute; left: -9999px; top: -9999px; display: inline-block; background: transparent; padding: 0; margin: 0;';
 
-    // Add padding to prevent text clipping
-    const svgElement = container.querySelector('svg');
-    if (!svgElement) {
-      throw new Error('SVG element not found in rendered content');
+    let svgSize: { width: number; height: number };
+    let exportSvg = svg;
+    try {
+      container.innerHTML = svg;
+      const svgElement = container.querySelector('svg');
+      if (!svgElement) throw new Error('SVG element not found in rendered content');
+      svgSize = await waitForRenderableSvg(svgElement);
+      await waitForFontsReady();
+      // Strict-mode sanitization returns HTML serialization, including unclosed HTML
+      // void elements in foreignObject labels. The image decoder requires SVG XML.
+      if (this.securityLevel === 'strict') exportSvg = new XMLSerializer().serializeToString(svgElement);
+    } finally {
+      this.removeContainer(container);
     }
-
-    // Wait until SVG reports a valid render size instead of using fixed sleeps.
-    const svgSize = await waitForRenderableSvg(svgElement);
-
-    // Wait for fonts with timeout, to avoid blocking forever in restricted contexts.
-    await waitForFontsReady();
 
     const captureWidth = Math.ceil(svgSize.width);
     const captureHeight = Math.ceil(svgSize.height);
@@ -249,11 +261,11 @@ export class MermaidRenderer extends BaseRenderer {
     // - Sequence diagrams: full rough effect (Mermaid's native handDrawn doesn't support them well)
     // - Diagrams with arrows (flowchart, graph, classDiagram, stateDiagram): only process arrow markers
     // - Other diagrams: no processing needed
-    let processedSvg = svg;
+    let processedSvg = exportSvg;
     if (this.isSequenceDiagram(code)) {
-      processedSvg = this.applyRoughEffectToSvg(svg, themeConfig, false);
+      processedSvg = this.applyRoughEffectToSvg(exportSvg, themeConfig, false);
     } else if (this.hasArrows(code)) {
-      processedSvg = this.applyRoughEffectToSvg(svg, themeConfig, true);
+      processedSvg = this.applyRoughEffectToSvg(exportSvg, themeConfig, true);
     }
 
     // Render SVG to canvas as PNG
@@ -261,9 +273,6 @@ export class MermaidRenderer extends BaseRenderer {
 
     const pngDataUrl = canvas.toDataURL('image/png', 1.0);
     const base64Data = pngDataUrl.replace(/^data:image\/png;base64,/, '');
-
-    // Cleanup container
-    this.removeContainer(container);
 
     return {
       base64: base64Data,
