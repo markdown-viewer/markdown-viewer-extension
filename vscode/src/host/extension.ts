@@ -12,6 +12,8 @@ import { SUPPORTED_LANGUAGE_IDS } from '../../../src/types/formats';
 let cacheStorage: CacheStorage;
 let renderStatusBarItem: vscode.StatusBarItem;
 let renderStatusTimeout: ReturnType<typeof setTimeout> | null = null;
+let editorScrollThrottleTimer: ReturnType<typeof setTimeout> | undefined;
+let pendingEditorScrollLine: number | undefined;
 
 const YAML_FILE_RE = /\.ya?ml$/i;
 
@@ -29,6 +31,22 @@ export const isSupportedDocument = (document: vscode.TextDocument): boolean => {
   const fileName = document.fileName;
   return YAML_FILE_RE.test(fileName) || fileName.endsWith('.md');
 };
+
+/**
+ * The topmost visible line, including wrapped-line progress within that line.
+ * Matches VS Code's built-in markdown preview (TopmostLineMonitor).
+ */
+function getVisibleLine(editor: vscode.TextEditor): number | undefined {
+  const visibleRanges = editor.visibleRanges;
+  if (visibleRanges.length === 0) return undefined;
+
+  const start = visibleRanges[0].start;
+  const line = editor.document.lineAt(start.line);
+  const progress = line.text.length > 0
+    ? start.character / (line.text.length + 2)
+    : 0;
+  return start.line + Math.max(0, Math.min(1, progress));
+}
 
 /**
  * Tracks the topmost visible line for each document
@@ -57,9 +75,8 @@ class TopmostLineMonitor {
    */
   saveCurrentEditorPosition(): void {
     if (this._previousActiveEditor) {
-      const visibleRanges = this._previousActiveEditor.visibleRanges;
-      if (visibleRanges.length > 0) {
-        const line = visibleRanges[0].start.line;
+      const line = getVisibleLine(this._previousActiveEditor);
+      if (line !== undefined) {
         this._positions.set(this._previousActiveEditor.document.uri.toString(), line);
       }
     }
@@ -82,8 +99,7 @@ class TopmostLineMonitor {
       return saved;
     }
     // Fallback to current visible range
-    const visibleRanges = editor.visibleRanges;
-    return visibleRanges.length > 0 ? visibleRanges[0].start.line : 0;
+    return getVisibleLine(editor) ?? 0;
   }
 }
 
@@ -276,9 +292,6 @@ export function activate(context: vscode.ExtensionContext) {
   // Disabled for .slides.md files — Slidev handles its own navigation
   // Uses 50ms throttle (matching VSCode's built-in preview) to coalesce
   // rapid visibleRanges events into a single update with the latest value.
-  let editorScrollThrottleTimer: ReturnType<typeof setTimeout> | undefined;
-  let pendingEditorScrollLine: number | undefined;
-
   context.subscriptions.push(
     vscode.window.onDidChangeTextEditorVisibleRanges((event) => {
       if (isSupportedDocument(event.textEditor.document)) {
@@ -286,9 +299,8 @@ export function activate(context: vscode.ExtensionContext) {
         if (event.textEditor.document.fileName.endsWith('.slides.md')) return;
 
         // Always save the position for this document
-        const visibleRanges = event.visibleRanges;
-        if (visibleRanges.length > 0) {
-          const topLine = visibleRanges[0].start.line;
+        const topLine = getVisibleLine(event.textEditor);
+        if (topLine !== undefined) {
           topmostLineMonitor.setPendingScrollPosition(event.textEditor.document.uri, topLine);
           
           const panel = MarkdownPreviewPanel.currentPanel;
@@ -316,4 +328,9 @@ export function deactivate() {
   if (renderStatusTimeout) {
     clearTimeout(renderStatusTimeout);
   }
+  if (editorScrollThrottleTimer) {
+    clearTimeout(editorScrollThrottleTimer);
+    editorScrollThrottleTimer = undefined;
+  }
+  pendingEditorScrollLine = undefined;
 }

@@ -315,7 +315,7 @@ export function attachMarkdownViewerElementRuntime(
         setFrameVisible(shouldShow);
         if (shouldShow) {
           const rawLine = target.getAttribute('scroll-line');
-          const line = rawLine ? Number.parseInt(rawLine, 10) : Number.NaN;
+          const line = rawLine ? Number.parseFloat(rawLine) : Number.NaN;
           syncRender(Number.isFinite(line) ? line : undefined);
         }
         return;
@@ -753,7 +753,7 @@ export function attachMarkdownViewerElementRuntime(
     }
 
     const targetLineAttr = target.getAttribute('scroll-line');
-    const targetLine = targetLineAttr ? Number.parseInt(targetLineAttr, 10) : Number.NaN;
+    const targetLine = targetLineAttr ? Number.parseFloat(targetLineAttr) : Number.NaN;
     await viewerAssembler.updateContent(markdown, Number.isFinite(targetLine) ? targetLine : undefined);
   };
 
@@ -856,7 +856,7 @@ export function attachMarkdownViewerElementRuntime(
 
     const scrollLineAttr = target.getAttribute('scroll-line');
     if (scrollLineAttr) {
-      const line = Number.parseInt(scrollLineAttr, 10);
+      const line = Number.parseFloat(scrollLineAttr);
       if (Number.isFinite(line)) {
         setScrollLine(line);
       }
@@ -880,7 +880,7 @@ export function attachMarkdownViewerElementRuntime(
       if (name === 'scroll-line') {
         const rawLine = target.getAttribute('scroll-line');
         if (!rawLine) continue;
-        const line = Number.parseInt(rawLine, 10);
+        const line = Number.parseFloat(rawLine);
         if (Number.isFinite(line)) {
           setScrollLine(line);
         }
@@ -1015,7 +1015,7 @@ export function createMarkdownViewerElementClass(options: MarkdownViewerElementF
     get scrollLine(): number | undefined {
       const value = this.getAttribute('scroll-line');
       if (!value) return undefined;
-      const line = Number.parseInt(value, 10);
+      const line = Number.parseFloat(value);
       return Number.isFinite(line) ? line : undefined;
     }
 

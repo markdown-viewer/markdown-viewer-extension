@@ -9,6 +9,8 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   createScrollSyncController,
+  getLineForScrollPosition,
+  scrollToLine,
   type LineMapper,
 } from '../../../src/core/line-based-scroll.ts';
 
@@ -108,5 +110,236 @@ describe('line-based scroll sync settle behavior', () => {
     } finally {
       harness.controller.dispose();
     }
+  });
+});
+
+interface GeometryBlockConfig {
+  id: string;
+  line: number;
+  lineCount: number;
+  top: number;
+  height: number;
+  pre?: { top: number; height: number };
+}
+
+function createGeometryHarness() {
+  const listeners = new Map<string, Array<() => void>>();
+  const scrollToCalls: number[] = [];
+  const scrollContainer = {
+    scrollTop: 0,
+    getBoundingClientRect() {
+      return { top: 0, left: 0, width: 600, height: 600 };
+    },
+    scrollTo(options: { top: number }) {
+      scrollToCalls.push(options.top);
+      scrollContainer.scrollTop = options.top;
+    },
+    addEventListener(type: string, listener: () => void) {
+      const list = listeners.get(type) ?? [];
+      list.push(listener);
+      listeners.set(type, list);
+    },
+    removeEventListener(type: string, listener: () => void) {
+      const list = listeners.get(type) ?? [];
+      listeners.set(type, list.filter((entry) => entry !== listener));
+    },
+  };
+
+  const makeRect = (layoutTop: number, height: number) => ({
+    top: layoutTop - scrollContainer.scrollTop,
+    left: 0,
+    width: 600,
+    height,
+  });
+
+  const configs: GeometryBlockConfig[] = [
+    { id: 'b0', line: 0, lineCount: 1, top: 50, height: 40 },
+    { id: 'b1', line: 2, lineCount: 1, top: 100, height: 60 },
+    { id: 'b2', line: 4, lineCount: 3, top: 180, height: 60, pre: { top: 190, height: 40 } },
+    { id: 'b3', line: 8, lineCount: 1, top: 260, height: 40 },
+  ];
+
+  const blocks = configs.map((cfg) => {
+    const pre = cfg.pre
+      ? {
+          __pre: true,
+          getBoundingClientRect: () => makeRect(cfg.pre!.top, cfg.pre!.height),
+        }
+      : null;
+    return {
+      getAttribute(name: string) {
+        if (name === 'data-block-id') return cfg.id;
+        if (name === 'data-line') return String(cfg.line);
+        if (name === 'data-line-count') return String(cfg.lineCount);
+        return null;
+      },
+      getBoundingClientRect: () => makeRect(cfg.top, cfg.height),
+      querySelector(selector: string) {
+        return selector === 'pre' ? pre : null;
+      },
+      querySelectorAll() {
+        return [];
+      },
+    };
+  });
+
+  const container = {
+    querySelectorAll(selector: string) {
+      return selector === '[data-block-id]' ? blocks : [];
+    },
+    querySelector(selector: string) {
+      if (selector === '.mv-source-line') return null;
+      const match = /^\[data-block-id="(.+)"\]$/.exec(selector);
+      if (!match) return null;
+      return blocks.find((block) => block.getAttribute('data-block-id') === match[1]) ?? null;
+    },
+  };
+
+  const mapper: LineMapper = {
+    getLineFromBlockId() {
+      return null;
+    },
+    getBlockPositionFromLine() {
+      return null;
+    },
+  };
+
+  return {
+    container: container as unknown as HTMLElement,
+    scrollContainer: scrollContainer as unknown as HTMLElement,
+    scrollController: scrollContainer,
+    mapper,
+    scrollToCalls,
+    fire(type: string) {
+      for (const listener of listeners.get(type) ?? []) {
+        listener();
+      }
+    },
+  };
+}
+
+function withPaddingStyle<T>(fn: () => T): T {
+  const globalObject = globalThis as unknown as Record<string, unknown>;
+  const previous = globalObject.getComputedStyle;
+  globalObject.getComputedStyle = (el: { __pre?: boolean }) => ({
+    paddingTop: el && el.__pre ? '5px' : '0px',
+    paddingBottom: el && el.__pre ? '5px' : '0px',
+  });
+  try {
+    return fn();
+  } finally {
+    if (previous === undefined) {
+      delete globalObject.getComputedStyle;
+    } else {
+      globalObject.getComputedStyle = previous;
+    }
+  }
+}
+
+function assertClose(actual: number | null, expected: number, epsilon = 0.01): void {
+  assert.ok(actual !== null && Math.abs(actual - expected) < epsilon,
+    `expected ${expected}, got ${actual}`);
+}
+
+describe('line-based scroll fractional geometry mapping', () => {
+  it('maps rendered element bounds and gaps to fractional source lines', () => {
+    withPaddingStyle(() => {
+      const harness = createGeometryHarness();
+      const options = {
+        container: harness.container,
+        scrollContainer: harness.scrollContainer,
+      };
+      const samples: Array<[number, number]> = [
+        [10, 0],
+        [70, 0.5],
+        [95, 1.5],
+        [130, 2.5],
+        [160, 3],
+        [170, 3.5],
+        [180, 4],
+        [195, 4],
+        [210, 5],
+        [220, 5 + 2 / 3],
+        [225, 6],
+        [242.5, 7],
+        [260, 8],
+        [280, 8.5],
+      ];
+      for (const [scrollTop, expectedLine] of samples) {
+        harness.scrollController.scrollTop = scrollTop;
+        assertClose(getLineForScrollPosition(harness.mapper, options), expectedLine);
+      }
+    });
+  });
+
+  it('scrolls to fractional source lines and round-trips through element geometry', () => {
+    withPaddingStyle(() => {
+      const harness = createGeometryHarness();
+      const options = {
+        container: harness.container,
+        scrollContainer: harness.scrollContainer,
+      };
+      const samples: Array<[number, number]> = [
+        [0, 0],
+        [0.5, 70],
+        [1.5, 95],
+        [2.5, 130],
+        [3.5, 170],
+        [4, 195],
+        [5, 210],
+        [5 + 2 / 3, 220],
+        [6, 225],
+        [7, 242.5],
+        [8.5, 280],
+      ];
+      for (const [line, expectedTop] of samples) {
+        harness.scrollController.scrollTop = 0;
+        assert.equal(scrollToLine(line, harness.mapper, options), true);
+        assertClose(harness.scrollController.scrollTop, expectedTop);
+        if (line > 0) {
+          assertClose(getLineForScrollPosition(harness.mapper, options), line);
+        }
+      }
+    });
+  });
+
+  it('reports fractional line changes and lets real user input cancel programmatic suppression', () => {
+    withPaddingStyle(() => {
+      const harness = createGeometryHarness();
+      const reported: number[] = [];
+      const controller = createScrollSyncController({
+        container: harness.container,
+        scrollContainer: harness.scrollContainer,
+        getLineMapper: () => harness.mapper,
+        onUserScroll: (line) => reported.push(line),
+      });
+      controller.start();
+      try {
+        // Initial resting sample at the top is ignored.
+        harness.fire('scroll');
+        assert.deepEqual(reported, []);
+
+        // Programmatic target scroll suppresses its own scroll event echo.
+        controller.setTargetLine(2.5);
+        assertClose(harness.scrollController.scrollTop, 130);
+        harness.fire('scroll');
+        assert.deepEqual(reported, []);
+
+        // Real user input immediately cancels the suppression window.
+        harness.fire('wheel');
+        harness.scrollController.scrollTop = 140;
+        harness.fire('scroll');
+        assert.equal(reported.length, 1);
+        assertClose(reported[0], 2 + 40 / 60);
+
+        // A sub-line change on the same integer line is still reported.
+        harness.scrollController.scrollTop = 150;
+        harness.fire('scroll');
+        assert.equal(reported.length, 2);
+        assertClose(reported[1], 2 + 50 / 60);
+      } finally {
+        controller.dispose();
+      }
+    });
   });
 });

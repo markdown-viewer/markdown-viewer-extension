@@ -24,6 +24,9 @@ interface ThemeBootstrapData {
 const PREVIEW_OPEN_CONTEXT = 'markdownViewerPreviewOpen';
 const PREVIEW_FOCUSED_CONTEXT = 'markdownViewerPreviewFocused';
 
+// Matches VS Code's built-in markdown preview feedback-loop window.
+const PREVIEW_TO_EDITOR_SUPPRESS_MS = 200;
+
 function setPreviewPanelOpen(open: boolean): void {
   void vscode.commands.executeCommand('setContext', PREVIEW_OPEN_CONTEXT, open);
 }
@@ -78,6 +81,7 @@ export class MarkdownPreviewPanel {
   // onDidChangeTextEditorVisibleRanges and onDidChangeActiveTextEditor,
   // which would bounce the (possibly offset) line back. Use a timestamp
   // so ALL events within the window are suppressed, not just the first.
+  // 200ms matches VS Code's built-in markdown preview window.
   private _previewScrolledEditorUntil = 0;
 
   // Suppress editor-driven scroll sync during anchor navigation.
@@ -383,13 +387,7 @@ export class MarkdownPreviewPanel {
     if (Date.now() < this._suppressEditorScrollUntil) {
       return;
     }
-    // Compensate for Sticky Scroll: visibleRanges reports a line that is
-    // lower by the sticky header height. Compute the actual heading ancestor
-    // depth at this position and add it so the preview stays aligned with
-    // the actual editor content below the sticky header.
-    const stickyHeight = this._getEstimatedStickyHeight(Math.floor(line));
-    const adjustedLine = line + stickyHeight;
-    this._postToWebview('SYNC_HOST_NAVIGATION', { line: adjustedLine });
+    this._postToWebview('SYNC_HOST_NAVIGATION', { line });
   }
 
   /**
@@ -411,52 +409,19 @@ export class MarkdownPreviewPanel {
   }
 
   /**
-   * Estimate the number of sticky scroll header lines at the given editor line.
-   * Counts the ancestor heading levels that VSCode's sticky scroll would display.
-   * Returns 0 if sticky scroll is disabled or no headings are found.
-   */
-  private _getEstimatedStickyHeight(line: number): number {
-    if (!this._document) return 0;
-
-    const config = vscode.workspace.getConfiguration('editor');
-    if (!config.get<boolean>('stickyScroll.enabled', true)) return 0;
-
-    const maxLines = config.get<number>('stickyScroll.maxLineCount', 5);
-    let stickyCount = 0;
-    let minLevel = 7; // higher than max heading level (6)
-
-    for (let i = line - 1; i >= 0 && stickyCount < maxLines; i--) {
-      const text = this._document.lineAt(i).text;
-      const match = text.match(/^(#{1,6})\s/);
-      if (match) {
-        const level = match[1].length;
-        if (level < minLevel) {
-          minLevel = level;
-          stickyCount++;
-          if (level === 1) break; // h1 is the top-level ancestor
-        }
-      }
-    }
-
-    return stickyCount;
-  }
-
-  /**
-   * Scroll editor to specified line
+   * Scroll editor to a fractional source line.
+   * Matches VS Code's built-in markdown preview: the fractional part maps to a
+   * character column on the source line so wrapped/sub-line progress survives
+   * the round trip through revealRange(AtTop).
    */
   private _scrollEditorToLine(line: number, editor: vscode.TextEditor): void {
-    // Suppress editor-to-preview scroll for a window after we programmatically
-    // scroll the editor. With Sticky Scroll, visibleRanges reports a line
-    // offset by the sticky header height; the timestamp window ensures all
-    // resulting events (visibleRanges, activeTextEditor) are suppressed.
-    this._previewScrolledEditorUntil = Date.now() + 500;
-    
-    const sourceLine = Math.max(0, Math.floor(line));
+    this._previewScrolledEditorUntil = Date.now() + PREVIEW_TO_EDITOR_SUPPRESS_MS;
+
     const lineCount = editor.document.lineCount;
-    const previewText = sourceLine < lineCount
-      ? editor.document.lineAt(sourceLine).text.trim().slice(0, 120)
-      : '<out-of-range>';
-    
+    if (lineCount <= 0) return;
+
+    const clampedLine = Math.max(0, line);
+    const sourceLine = Math.floor(clampedLine);
     if (sourceLine >= lineCount) {
       const lastLine = lineCount - 1;
       editor.revealRange(
@@ -466,7 +431,12 @@ export class MarkdownPreviewPanel {
       return;
     }
 
-    const range = new vscode.Range(sourceLine, 0, sourceLine + 1, 0);
+    const fraction = clampedLine - sourceLine;
+    const text = editor.document.lineAt(sourceLine).text;
+    const start = Math.floor(fraction * text.length);
+    const endLine = sourceLine + 1 < lineCount ? sourceLine + 1 : sourceLine;
+    const endColumn = endLine === sourceLine ? text.length : 0;
+    const range = new vscode.Range(sourceLine, start, endLine, endColumn);
     editor.revealRange(range, vscode.TextEditorRevealType.AtTop);
   }
 

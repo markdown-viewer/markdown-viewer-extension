@@ -142,6 +142,160 @@ function scrollToSourceLine(
   return true;
 }
 
+interface BlockGeometry {
+  lineStart: number;
+  lineSpan: number;
+  endLine: number;
+  top: number;
+  contentTop: number;
+  contentBottom: number;
+  contentHeight: number;
+}
+
+/**
+ * Measure rendered blocks carrying source line metadata.
+ *
+ * Mapping is piecewise-continuous and fractional:
+ * - inside a block, its content bounds map linearly from lineStart to endLine
+ *   (lineSpan lines; single-line blocks span exactly one source line)
+ * - gaps between blocks map linearly from the previous endLine to the next
+ *   block's lineStart
+ * - fenced code blocks use the code content bounds, excluding <pre> padding
+ */
+function collectBlockGeometries(
+  container: HTMLElement,
+  scrollContainer?: HTMLElement,
+): BlockGeometry[] {
+  const geometries: BlockGeometry[] = [];
+  const blocks = container.querySelectorAll<HTMLElement>('[data-block-id]');
+
+  for (const block of Array.from(blocks)) {
+    const lineAttr = block.getAttribute('data-line');
+    if (!block.getAttribute('data-block-id') || lineAttr === null || lineAttr.trim() === '') {
+      continue;
+    }
+
+    const lineStart = Number(lineAttr);
+    if (!Number.isFinite(lineStart)) {
+      continue;
+    }
+
+    const lineCountAttr = block.getAttribute('data-line-count');
+    const parsedLineCount = lineCountAttr ? parseInt(lineCountAttr, 10) : 1;
+    const lineCount = Number.isFinite(parsedLineCount) && parsedLineCount > 0
+      ? parsedLineCount
+      : 1;
+    const lineSpan = lineCount > 1 ? lineCount - 1 : 1;
+
+    const rect = block.getBoundingClientRect();
+    const top = getBlockTop(block, scrollContainer);
+    const height = Math.max(rect.height, 0);
+
+    let contentTop = top;
+    let contentHeight = Math.max(1, height);
+    const pre = block.querySelector<HTMLElement>('pre');
+    if (pre) {
+      const preRect = pre.getBoundingClientRect();
+      const style = typeof getComputedStyle === 'function' ? getComputedStyle(pre) : null;
+      const paddingTop = style ? parseFloat(style.paddingTop) || 0 : 0;
+      const paddingBottom = style ? parseFloat(style.paddingBottom) || 0 : 0;
+      contentTop = getBlockTop(pre, scrollContainer) + paddingTop;
+      contentHeight = Math.max(1, preRect.height - paddingTop - paddingBottom);
+    }
+
+    geometries.push({
+      lineStart,
+      lineSpan,
+      endLine: lineStart + lineSpan,
+      top,
+      contentTop,
+      contentBottom: contentTop + contentHeight,
+      contentHeight,
+    });
+  }
+
+  return geometries;
+}
+
+function getLineForGeometry(geometries: BlockGeometry[], y: number): number | null {
+  if (geometries.length === 0) return null;
+  if (y < geometries[0].top) return 0;
+
+  let previous: BlockGeometry | null = null;
+  let next: BlockGeometry | null = null;
+  for (const geometry of geometries) {
+    if (geometry.top <= y) {
+      previous = geometry;
+    } else {
+      next = geometry;
+      break;
+    }
+  }
+  if (!previous) return 0;
+
+  if (y <= previous.contentTop) {
+    return previous.lineStart;
+  }
+
+  if (y < previous.contentBottom) {
+    const progress = (y - previous.contentTop) / previous.contentHeight;
+    return previous.lineStart + Math.max(0, Math.min(1, progress)) * previous.lineSpan;
+  }
+
+  // Past the block content: interpolate through the gap to the next block.
+  if (next) {
+    if (next.lineStart <= previous.endLine || next.top <= previous.contentBottom) {
+      return previous.endLine;
+    }
+    const progress = (y - previous.contentBottom) / (next.top - previous.contentBottom);
+    return previous.endLine
+      + Math.max(0, Math.min(1, progress)) * (next.lineStart - previous.endLine);
+  }
+
+  return previous.endLine;
+}
+
+function getGeometryScrollTop(
+  geometries: BlockGeometry[],
+  line: number,
+  topOffset: number,
+): number | null {
+  if (geometries.length === 0) return null;
+
+  let previous: BlockGeometry | null = null;
+  let next: BlockGeometry | null = null;
+  for (const geometry of geometries) {
+    if (geometry.lineStart <= line) {
+      previous = geometry;
+    } else {
+      next = geometry;
+      break;
+    }
+  }
+
+  if (!previous) {
+    return 0;
+  }
+
+  if (line <= previous.endLine) {
+    const progress = Math.max(0, Math.min(1, (line - previous.lineStart) / previous.lineSpan));
+    const y = previous.contentTop + progress * previous.contentHeight;
+    return Math.max(0, y - topOffset);
+  }
+
+  // In the gap between this block and the next block.
+  if (next && next.lineStart > previous.endLine && next.top > previous.contentBottom) {
+    const progress = Math.max(
+      0,
+      Math.min(1, (line - previous.endLine) / (next.lineStart - previous.endLine)),
+    );
+    const y = previous.contentBottom + progress * (next.top - previous.contentBottom);
+    return Math.max(0, y - topOffset);
+  }
+
+  return Math.max(0, previous.contentBottom - topOffset);
+}
+
 /**
  * Find the block element at current scroll position
  * @returns blockId and progress (0-1) within that block
@@ -235,27 +389,36 @@ export function getLineForScrollPosition(
   if (!lineMapper) return null;
 
   const effectiveScrollTop = getScrollTop(options.scrollContainer) + (options.topOffset ?? 0);
-  const blocks = options.container.querySelectorAll<HTMLElement>('[data-block-id]');
-  let targetBlock: HTMLElement | null = null;
-  for (const block of Array.from(blocks)) {
-    const blockTop = getBlockTop(block, options.scrollContainer);
-    if (blockTop > effectiveScrollTop) {
-      break;
+
+  // Preserve source-view logical line mapping when source line elements exist.
+  if (typeof options.container.querySelector === 'function' && options.container.querySelector('.mv-source-line')) {
+    const blocks = options.container.querySelectorAll<HTMLElement>('[data-block-id]');
+    let targetBlock: HTMLElement | null = null;
+    for (const block of Array.from(blocks)) {
+      const blockTop = getBlockTop(block, options.scrollContainer);
+      if (blockTop > effectiveScrollTop) {
+        break;
+      }
+      targetBlock = block;
     }
-    targetBlock = block;
+
+    if (!targetBlock && blocks.length > 0) {
+      targetBlock = blocks[0] as HTMLElement;
+    }
+
+    if (targetBlock) {
+      const sourceLogicalLine = getSourceLogicalLine(targetBlock, effectiveScrollTop, options.scrollContainer);
+      if (sourceLogicalLine !== null) {
+        return sourceLogicalLine;
+      }
+    }
   }
 
-  if (!targetBlock && blocks.length > 0) {
-    targetBlock = blocks[0] as HTMLElement;
+  const geometries = collectBlockGeometries(options.container, options.scrollContainer);
+  if (geometries.length > 0) {
+    return getLineForGeometry(geometries, effectiveScrollTop);
   }
 
-  if (targetBlock) {
-    const sourceLogicalLine = getSourceLogicalLine(targetBlock, effectiveScrollTop, options.scrollContainer);
-    if (sourceLogicalLine !== null) {
-      return sourceLogicalLine;
-    }
-  }
-  
   const pos = getBlockAtScrollPosition(options);
   if (!pos) return null;
   
@@ -279,6 +442,15 @@ export function scrollToLine(
   if (line <= 0) {
     scrollToPosition(0, behavior, options.scrollContainer);
     return true;
+  }
+
+  const geometries = collectBlockGeometries(options.container, options.scrollContainer);
+  if (geometries.length > 0) {
+    const top = getGeometryScrollTop(geometries, line, options.topOffset ?? 0);
+    if (top !== null) {
+      scrollToPosition(top, behavior, options.scrollContainer);
+      return true;
+    }
   }
   
   // If no lineMapper, can't scroll to line
@@ -339,15 +511,12 @@ export interface ScrollSyncControllerOptions {
 }
 
 /**
- * Create a scroll sync controller
+ * Create a scroll sync controller.
  *
- * NOTE:
- * The original implementation used a 4-state machine (INITIAL/RESTORING/TRACKING/LOCKED)
- * to handle async rendering and programmatic scroll interactions.
- *
- * The current implementation is intentionally simplified: always attempt to scroll to the
- * latest target line immediately, and rely on browser scroll anchoring to preserve viewport
- * stability during async DOM growth.
+ * Content mutations start a short settle window that suppresses reverse-sync
+ * reports, mirroring VS Code's built-in preview. Programmatic scrolls are
+ * suppressed for a short window too; real user input cancels both windows so
+ * fast direction reversals are never swallowed.
  */
 export function createScrollSyncController(options: ScrollSyncControllerOptions): ScrollSyncController {
   const {
@@ -358,21 +527,32 @@ export function createScrollSyncController(options: ScrollSyncControllerOptions)
     topOffset,
   } = options;
 
+  // Mirror VS Code's built-in markdown preview: content updates settle for
+  // 200ms and programmatic scrolls suppress echo reporting for 200ms. Real
+  // user input cancels both immediately so fast reversals are never swallowed.
+  const PROGRAMMATIC_SUPPRESS_MS = 200;
+  const CONTENT_SETTLE_MS = 200;
+  const LINE_CHANGE_EPSILON = 0.001;
+
   let targetLine: number | undefined;
   let disposed = false;
+  let started = false;
 
   // Once we successfully scroll to targetLine, stop re-scrolling in onStreamingComplete.
   // This prevents fighting browser scroll anchoring while later chunks/diagrams are loading.
   // onRenderComplete() resets this for the final post-processAll re-scroll.
   let scrollSettled = false;
 
-  // Prevent feedback loop between programmatic scroll (host-driven) and user scroll reporting.
-  // When we scroll due to setTargetLine/onStreamingComplete, we temporarily suppress
-  // onUserScroll emissions triggered by the resulting scroll event.
-  let suppressUserScrollUntilMs = 0;
+  // Scroll events caused by our own programmatic scroll, and by DOM/layout
+  // changes (streaming, async diagrams, fonts).
+  let programmaticScrollUntilMs = 0;
+  let contentSettlingUntilMs = 0;
 
   // Reduce noisy reverse-sync messages by only emitting when the line meaningfully changes.
   let lastReportedLine: number | null = null;
+
+  let mutationObserver: MutationObserver | null = null;
+  let inputTarget: EventTarget | null = null;
 
   const scrollOptions: ScrollOptions = {
     container,
@@ -385,51 +565,59 @@ export function createScrollSyncController(options: ScrollSyncControllerOptions)
    */
   const doScroll = (line: number): boolean => {
     const result = scrollToLine(line, getLineMapper(), scrollOptions);
+    if (result) {
+      programmaticScrollUntilMs = Date.now() + PROGRAMMATIC_SUPPRESS_MS;
+    }
     return result;
+  };
+
+  const handleUserInput = (): void => {
+    programmaticScrollUntilMs = 0;
+    contentSettlingUntilMs = 0;
+  };
+
+  const handleContentMutation = (): void => {
+    contentSettlingUntilMs = Date.now() + CONTENT_SETTLE_MS;
   };
 
   /**
    * Update targetLine from current scroll position and report to host
    */
   const handleUserScroll = (): void => {
-    // Ignore scroll events caused by our own programmatic scroll.
-    if (Date.now() < suppressUserScrollUntilMs) {
+    if (Date.now() < contentSettlingUntilMs) {
+      return;
+    }
+    if (Date.now() < programmaticScrollUntilMs) {
       return;
     }
 
     const currentLine = getLineForScrollPosition(getLineMapper(), scrollOptions);
-    if (currentLine === null || isNaN(currentLine)) return;
+    if (currentLine === null || !Number.isFinite(currentLine)) return;
 
-    // Only report when the line changes enough to matter.
-    const normalizedLine = Math.max(0, Math.floor(currentLine));
-    if (lastReportedLine !== null && Math.floor(lastReportedLine) === normalizedLine) {
-      // Exception: detect scroll-to-top. Transitions like 0.5 → 0.0 are
-      // normally swallowed (both floor to 0), but we must report 0 so that
-      // restore uses the fast scrollTo({top:0}) path instead of scrollToLine(0.5).
-      const scrollTop = getScrollTop(scrollContainer);
-      if (scrollTop >= 1 || lastReportedLine <= 0) {
-        if (targetLine === undefined && currentLine <= 0) {
-          return;
-        }
-        targetLine = currentLine;
-        scrollSettled = true;
-        return;
-      }
-    }
+    const line = Math.max(0, currentLine);
 
-    // No explicit scroll target has been set yet. Ignore passive top-position
-    // samples (line<=0) so initial render/streaming does not trigger forced
-    // scroll-to-top retries.
-    if (targetLine === undefined && currentLine <= 0) {
+    // Ignore the initial resting sample at the top of the document so initial
+    // rendering does not report a bogus reverse-sync event.
+    if (lastReportedLine === null && line <= 0) {
+      lastReportedLine = 0;
       return;
     }
-    
-    targetLine = currentLine;
+
+    if (
+      lastReportedLine !== null
+      && Math.abs(line - lastReportedLine) < LINE_CHANGE_EPSILON
+    ) {
+      targetLine = line;
+      scrollSettled = true;
+      return;
+    }
+
+    targetLine = line;
     scrollSettled = true;
-    lastReportedLine = currentLine;
-    
+    lastReportedLine = line;
+
     if (onUserScroll) {
-      onUserScroll(currentLine);
+      onUserScroll(line);
     }
   };
 
@@ -438,29 +626,64 @@ export function createScrollSyncController(options: ScrollSyncControllerOptions)
    */
   const handleScroll = (): void => {
     if (disposed) return;
-    
-    // Call handleUserScroll on every scroll event
     handleUserScroll();
   };
 
+  const scrollEventTarget: EventTarget = (scrollContainer ?? window) as EventTarget;
+
   const setupListeners = (): void => {
-    const target = scrollContainer ?? window;
-    target.addEventListener('scroll', handleScroll, { passive: true });
+    scrollEventTarget.addEventListener('scroll', handleScroll, { passive: true });
+
+    if (
+      typeof window !== 'undefined'
+      && typeof window.addEventListener === 'function'
+      && window !== scrollEventTarget
+    ) {
+      inputTarget = window;
+    } else {
+      inputTarget = scrollEventTarget;
+    }
+
+    if (inputTarget) {
+      for (const eventName of ['wheel', 'pointerdown', 'touchstart', 'keydown']) {
+        inputTarget.addEventListener(eventName, handleUserInput, true);
+      }
+    }
+
+    if (
+      typeof MutationObserver !== 'undefined'
+      && container
+      && (container as unknown as { nodeType?: number }).nodeType === 1
+    ) {
+      mutationObserver = new MutationObserver(handleContentMutation);
+      mutationObserver.observe(container, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+    }
   };
 
   const removeListeners = (): void => {
-    const target = scrollContainer ?? window;
-    target.removeEventListener('scroll', handleScroll);
+    scrollEventTarget.removeEventListener('scroll', handleScroll);
+
+    if (inputTarget) {
+      for (const eventName of ['wheel', 'pointerdown', 'touchstart', 'keydown']) {
+        inputTarget.removeEventListener(eventName, handleUserInput, true);
+      }
+      inputTarget = null;
+    }
+
+    if (mutationObserver) {
+      mutationObserver.disconnect();
+      mutationObserver = null;
+    }
   };
 
   return {
     setTargetLine(line: number): void {
       targetLine = line;
       scrollSettled = false;
-
-      // Suppress reverse-sync for a short window; window.scrollTo triggers 'scroll'.
-      // Keep this small to preserve legitimate user scroll reporting.
-      suppressUserScrollUntilMs = Date.now() + 200;
       if (doScroll(line)) {
         scrollSettled = true;
       }
@@ -480,7 +703,6 @@ export function createScrollSyncController(options: ScrollSyncControllerOptions)
       // as scroll anchoring adjusts for content changes (font load, early diagram render).
       if (scrollSettled) return;
 
-      suppressUserScrollUntilMs = Date.now() + 200;
       if (doScroll(targetLine)) {
         scrollSettled = true;
       }
@@ -494,7 +716,6 @@ export function createScrollSyncController(options: ScrollSyncControllerOptions)
       // Force one final re-scroll after async rendering (diagrams etc.) finishes.
       // At this point all block heights are final, so the position is accurate.
       scrollSettled = false;
-      suppressUserScrollUntilMs = Date.now() + 200;
       if (doScroll(targetLine)) {
         scrollSettled = true;
       }
@@ -504,16 +725,22 @@ export function createScrollSyncController(options: ScrollSyncControllerOptions)
       targetLine = undefined;
       scrollSettled = false;
       lastReportedLine = null;
+      programmaticScrollUntilMs = 0;
+      contentSettlingUntilMs = 0;
     },
 
     start(): void {
-      if (disposed) return;
+      if (disposed || started) return;
+      started = true;
       setupListeners();
     },
 
     dispose(): void {
       disposed = true;
-      removeListeners();
+      if (started) {
+        removeListeners();
+        started = false;
+      }
     },
   };
 }
