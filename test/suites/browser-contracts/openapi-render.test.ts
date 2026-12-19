@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import { isOpenapiFile, isOpenapiSource } from '../../../src/utils/openapi.ts';
+import { isOpenapiFile, isOpenapiJsonFilePath, isOpenapiJsonSource, isOpenapiSource } from '../../../src/utils/openapi.ts';
 import { isSafeUrl } from '../../../src/utils/url-safety.ts';
 import { createBrowserRenderHarness, type BrowserRenderHarness } from '../../helpers/browser-render-harness.ts';
 
@@ -38,6 +38,11 @@ describe('OpenAPI preview', () => {
     assert.equal(isOpenapiSource('description: |\n  openapi: 3.1.0\n'), false);
     assert.equal(isOpenapiSource('openapi: false\n'), false);
     assert.equal(isOpenapiFile('openapi: 3.1.0\n', 'example.txt'), false);
+    assert.equal(isOpenapiFile('{"openapi":"3.1.0","info":{"title":"Pets","version":"1.0"},"paths":{}}', 'api.json'), true);
+    assert.equal(isOpenapiJsonSource('\uFEFF{"swagger":"2.0","info":{"title":"Legacy","version":"1"}}'), true);
+    assert.equal(isOpenapiFile('{"name":"not-openapi"}', 'package.json'), false);
+    assert.equal(isOpenapiJsonFilePath('https://example.test/spec.openapi.json?raw=1#top'), true);
+    assert.equal(isOpenapiJsonFilePath('package.json'), false);
   });
 
   it('renders endpoints and referenced schemas locally under the renderer CSP', async () => {
