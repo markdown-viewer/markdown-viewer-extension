@@ -248,7 +248,7 @@ function extensionForMediaType(mediaType: string): string {
   return map[normalized] || 'bin';
 }
 
-function rewriteImagesForEpub(html: string, chapterIndex: number): { html: string; images: PackagedImage[] } {
+export function rewriteImagesForEpub(html: string, chapterIndex: number): { html: string; images: PackagedImage[] } {
   const seen = new Map<string, PackagedImage>();
   let imageCounter = 0;
 
@@ -272,7 +272,8 @@ function rewriteImagesForEpub(html: string, chapterIndex: number): { html: strin
     }
 
     return tag
-      .replace(src, image.href + fragment)
+      // Function replacement keeps `$` sequences in the fragment literal.
+      .replace(src, () => image.href + fragment)
       .replace(/\s+srcset=(['"])[^'"]*\1/gi, '');
   });
 

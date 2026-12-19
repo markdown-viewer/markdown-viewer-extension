@@ -173,7 +173,7 @@ function blobToDataUrl(blob: Blob): Promise<string> {
 }
 
 async function fetchAsDataUrl(url: string): Promise<string | null> {
-  if (url.startsWith('data:')) return url;
+  if (/^data:/i.test(url)) return url;
   try {
     const response = await fetch(url);
     if (!response.ok) {

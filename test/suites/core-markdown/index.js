@@ -13,3 +13,4 @@ import './markdown-table-code.test.ts';
 import './remark-github-alerts.test.js';
 import './remark-inline-html.test.js';
 import './remark-mode.test.ts';
+import './line-based-scroll.test.ts';
