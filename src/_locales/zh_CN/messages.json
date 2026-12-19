@@ -192,7 +192,7 @@
     "description": "Context menu item to view any file as markdown"
   },
   "contextMenu_viewAsRaw": {
-    "message": "View as Raw",
+    "message": "查看原文",
     "description": "Context menu item to restore the page to its original state"
   },
   "copy_as_png": {

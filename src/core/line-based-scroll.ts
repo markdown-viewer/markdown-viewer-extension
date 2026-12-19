@@ -412,6 +412,7 @@ export function createScrollSyncController(options: ScrollSyncControllerOptions)
           return;
         }
         targetLine = currentLine;
+        scrollSettled = true;
         return;
       }
     }
@@ -424,6 +425,7 @@ export function createScrollSyncController(options: ScrollSyncControllerOptions)
     }
     
     targetLine = currentLine;
+    scrollSettled = true;
     lastReportedLine = currentLine;
     
     if (onUserScroll) {

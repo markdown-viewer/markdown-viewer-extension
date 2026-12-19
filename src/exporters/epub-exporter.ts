@@ -253,9 +253,12 @@ function rewriteImagesForEpub(html: string, chapterIndex: number): { html: strin
   let imageCounter = 0;
 
   const rewritten = html.replace(/<img\b[^>]*\bsrc=(['"])(data:[^'"]+)\1[^>]*>/gi, (tag, quote: string, src: string) => {
-    let image = seen.get(src);
+    const hashIndex = src.indexOf('#');
+    const dataUrl = hashIndex < 0 ? src : src.slice(0, hashIndex);
+    const fragment = hashIndex < 0 ? '' : src.slice(hashIndex);
+    let image = seen.get(dataUrl);
     if (!image) {
-      const decoded = dataUrlToBytes(src);
+      const decoded = dataUrlToBytes(dataUrl);
       const extension = extensionForMediaType(decoded.mediaType);
       const id = `img-${chapterIndex + 1}-${imageCounter + 1}`;
       image = {
@@ -264,12 +267,12 @@ function rewriteImagesForEpub(html: string, chapterIndex: number): { html: strin
         mediaType: decoded.mediaType,
         data: decoded.bytes,
       };
-      seen.set(src, image);
+      seen.set(dataUrl, image);
       imageCounter += 1;
     }
 
     return tag
-      .replace(src, image.href)
+      .replace(src, image.href + fragment)
       .replace(/\s+srcset=(['"])[^'"]*\1/gi, '');
   });
 
