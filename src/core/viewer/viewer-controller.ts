@@ -208,6 +208,24 @@ export async function renderMarkdownDocument(options: RenderMarkdownOptions): Pr
   // Get or create document
   const doc = getDocument();
 
+  // Incremental DOM commands are computed against the block list currently
+  // held by `doc`, so verify the container still mirrors that pre-update list
+  // BEFORE `doc.update()` replaces it with the new document. A render that was
+  // aborted mid-way (because a newer render superseded it) can leave the
+  // container with a PARTIAL set of blocks — or with ONLY the footnote section
+  // appended — so the diff commands (computed against the full block list)
+  // would silently no-op and the body would never be rebuilt: the page ends up
+  // showing nothing but the footnote section. Detect that mismatch and fall
+  // back to a full rebuild.
+  const containerMatchesCurrentDocument = !isFirstRender && (() => {
+    const expected = doc.getBlocks();
+    const present = container.querySelectorAll<HTMLElement>(':scope > .md-block:not(.md-footnotes-container)');
+    if (present.length !== expected.length) return false;
+    return expected.every((block, index) =>
+      present[index]?.getAttribute('data-block-id') === block.id
+    );
+  })();
+
   // Update document and get DOM commands. The hash a block is diffed by
   // includes the definitions it references, so editing `[label]: url` rebuilds
   // exactly the blocks that use that label — their own text never changes.
@@ -220,28 +238,13 @@ export async function renderMarkdownDocument(options: RenderMarkdownOptions): Pr
   const slugger = new GithubSlugger();
   const processor = createMarkdownProcessor(renderer, taskManager, translate, { tableMergeEmpty, slugger });
 
-  // Incremental updates are only safe when the container's DOM still mirrors
-  // the document's block list 1:1. A render that was aborted mid-way (because
-  // a newer render superseded it) can leave the container with a PARTIAL set
-  // of blocks — or with ONLY the footnote section appended — so the diff
-  // commands (computed against the full block list) would silently no-op and
-  // the body would never be rebuilt: the page ends up showing nothing but the
-  // footnote section. Detect that mismatch and fall back to a full rebuild.
-  const containerMatchesDocument = (): boolean => {
-    const expected = doc.getBlocks();
-    const present = container.querySelectorAll<HTMLElement>(':scope > .md-block:not(.md-footnotes-container)');
-    if (present.length !== expected.length) return false;
-    const presentIds = new Set(Array.from(present, (el) => el.getAttribute('data-block-id') || ''));
-    return expected.every((block) => presentIds.has(block.id));
-  };
-
   if (isFirstRender) {
     // First render: render all blocks with streaming (slugger accumulates state)
     await renderAllBlocksStreaming(doc, processor, container, taskManager, frontmatterDisplay, linkDefinitions, onHeadings, onChunkComplete);
-  } else if (!containerMatchesDocument()) {
-    // The DOM no longer mirrors the document (partial blocks or a stale
-    // footnote section left behind by an aborted render). A diff would be
-    // wrong — rebuild the body from scratch.
+  } else if (!containerMatchesCurrentDocument) {
+    // The DOM no longer mirrors the pre-update document (partial blocks or a
+    // stale footnote section left behind by an aborted render). A diff would
+    // be wrong — rebuild the body from scratch.
     container.innerHTML = '';
     await renderAllBlocksStreaming(doc, processor, container, taskManager, frontmatterDisplay, linkDefinitions, onHeadings, onChunkComplete);
   } else {
