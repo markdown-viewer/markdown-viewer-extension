@@ -178,7 +178,6 @@ export async function initializePanel(
   let searchPanel: SearchPanel | null = null;
   let tocPanel: TocPanel | null = null;
   let exportMenu: ExportMenu | null = null;
-  const currentHighlights: Map<HTMLElement, HTMLElement> = new Map();
   const VIEWER_CONTAINER_MODE: ViewerContainerMode = 'panel';
 
   const pluginRenderer = createPluginRenderer(platform);
@@ -836,7 +835,6 @@ export async function initializePanel(
         parent.normalize();
       }
     });
-    currentHighlights.clear();
   }
 
   function scrollToHighlight(index: number): void {

@@ -58,7 +58,7 @@ function escapeHtmlText(value: string): string {
 }
 
 function removeEphemeralUi(root: HTMLElement): void {
-  root.querySelectorAll('mark.mv-search-highlight, mark.vscode-search-highlight').forEach((el) => {
+  root.querySelectorAll('mark.mv-search-highlight').forEach((el) => {
     const parent = el.parentNode;
     if (!parent) return;
     const text = document.createTextNode(el.textContent || '');
