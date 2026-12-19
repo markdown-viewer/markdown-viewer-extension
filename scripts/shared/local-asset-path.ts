@@ -1,12 +1,11 @@
 import path from 'node:path';
 import { ALL_SUPPORTED_EXTENSIONS } from '../../src/types/formats.ts';
 
+// Image types and document-ish assets not covered by the viewer formats below.
 const SAFE_LOCAL_ASSET_EXTENSIONS = new Set([
   '.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif', '.svg', '.bmp', '.ico',
-  '.md', '.markdown', '.mdown', '.mkd', '.txt', '.csv', '.tsv',
+  '.mdown', '.mkd', '.txt', '.csv', '.tsv',
   '.json', '.yaml', '.yml', '.xml',
-  '.mmd', '.mermaid', '.puml', '.plantuml', '.dot', '.gv',
-  '.vega', '.vl', '.vega-lite', '.drawio', '.canvas', '.echarts', '.infographic',
 ]);
 
 export function isWithinRoot(root: string, target: string, paths = path): boolean {

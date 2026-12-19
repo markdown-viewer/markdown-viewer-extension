@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import http from 'node:http';
@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 
 import { isWithinRoot, hasHiddenPathSegment, isAllowedAssetFile } from './shared/local-asset-path.ts';
+import { isDirectExecution } from './shared/is-direct-execution.js';
 import { DEFAULT_RENDER_SETTINGS } from '../src/config/defaults.ts';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
@@ -63,7 +64,7 @@ exports anyway).
 Options:
       --format <f>          html, epub, docx, pdf, svg, png or drawio
                             (with --assets: png or svg, the figure format)
-      --batch-output <f=p>  Export multiple formats in one browser run (repeatable, e.g. docx=out.docx)
+      --batch-output <f=p>  Export html, epub, docx or pdf in one browser run (repeatable, e.g. docx=out.docx)
   -b, --book                Whole-book export: input is a GitBook SUMMARY.md
       --assets <dir>        Export the document's figures and images into <dir>
       --kind <k>            With --assets: all (default), diagrams or images
@@ -85,6 +86,14 @@ Options:
       --chrome <path>       Explicit Chrome/Chromium binary (DOCUMD_CHROME_PATH)
       --browser-arg <flag>  Extra Chromium flag, repeatable (DOCUMD_CHROME_ARGS)
       --timeout <seconds>   Overall render timeout (default: 120)
+
+Environment:
+      DOCUMD_CHROME_PATH    Explicit Chrome/Chromium binary
+      DOCUMD_CHROME_ARGS    Extra Chromium flags (whitespace separated)
+      DOCUMD_DOCUMENT_ROOT  Restrict local document/asset reads to this directory:
+                            blocks hidden path segments and non-asset extensions
+      DOCUMD_DOCUMENT_DIR   Directory used as the relative-URL base for a staged
+                            document (must lie inside DOCUMD_DOCUMENT_ROOT)
   -v, --version             Print the version and exit
   -h, --help                Show this help
 
@@ -495,15 +504,16 @@ function mimeType(filePath) {
 
 function isWithin(root, candidate) {
   const relative = path.relative(root, candidate);
-  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+  return relative === '' || isWithinRoot(root, candidate);
 }
 
-async function sendFile(response, filePath, root, restrictAssets = false) {
+async function sendFile(response, filePath, root) {
   try {
     if (root) {
       filePath = await fs.realpath(filePath);
-      if (!isWithinRoot(root, filePath) || (restrictAssets &&
-          (hasHiddenPathSegment(path.relative(root, filePath)) || !isAllowedAssetFile(filePath)))) {
+      if (!isWithinRoot(root, filePath)
+          || hasHiddenPathSegment(path.relative(root, filePath))
+          || !isAllowedAssetFile(filePath)) {
         response.writeHead(403).end('Forbidden document resource');
         return;
       }
@@ -576,18 +586,42 @@ function localPathFromVirtual(value) {
   return value.replace(/\//g, path.sep);
 }
 
-async function startAssetServer(documentDir) {
-  const token = crypto.randomBytes(18).toString('hex');
-  const basePath = `/__documd/${token}`;
-  // Embedded callers can supply an explicit root when the input is a staged document.
-  const documentRoot = process.env.DOCUMD_DOCUMENT_ROOT ? await fs.realpath(process.env.DOCUMD_DOCUMENT_ROOT) : undefined;
-  // Keep the source directory as the URL base, even when the read boundary is a repository.
-  const sourceDir = process.env.DOCUMD_DOCUMENT_DIR;
-  const restrictAssets = Boolean(sourceDir && documentRoot);
-  documentDir = restrictAssets ? await fs.realpath(sourceDir) : documentRoot ?? documentDir;
+/**
+ * Resolve the local asset-server directory and its read boundary.
+ *
+ * - `DOCUMD_DOCUMENT_ROOT` enables the boundary: every served file must
+ *   resolve inside it and pass the hidden-segment/extension allowlist.
+ * - `DOCUMD_DOCUMENT_DIR` overrides the directory used as the relative-URL
+ *   base (for hosts serving a staged copy of a document); it must stay inside
+ *   the root when one is set.
+ * Without a root, behavior matches a plain local CLI run.
+ */
+export async function resolveDocumentDirs(inputDir, env = process.env, realpath = fs.realpath) {
+  const documentRoot = env.DOCUMD_DOCUMENT_ROOT ? await realpath(env.DOCUMD_DOCUMENT_ROOT) : undefined;
+  const restrictAssets = Boolean(documentRoot);
+  let documentDir = inputDir;
+
+  if (env.DOCUMD_DOCUMENT_DIR) {
+    documentDir = await realpath(env.DOCUMD_DOCUMENT_DIR);
+  } else if (documentRoot) {
+    const resolvedInput = await realpath(inputDir);
+    const inputInsideRoot = resolvedInput === documentRoot || isWithinRoot(documentRoot, resolvedInput);
+    // A staged input copy outside the boundary keeps the root as URL base;
+    // inputs inside the boundary keep their own directory so relative assets
+    // resolve from the document, not from the repository root.
+    documentDir = inputInsideRoot ? resolvedInput : documentRoot;
+  }
+
   if (documentRoot && documentRoot !== documentDir && !isWithinRoot(documentRoot, documentDir)) {
     throw new Error('Document directory is outside its access boundary');
   }
+  return { documentRoot, documentDir, restrictAssets };
+}
+
+async function startAssetServer(inputDir) {
+  const token = crypto.randomBytes(18).toString('hex');
+  const basePath = `/__documd/${token}`;
+  const { documentRoot, documentDir } = await resolveDocumentDirs(inputDir);
   const virtualDirectory = virtualDocumentDirectory(documentDir);
   const rendererPath = `${basePath}/fs/${virtualDirectory}/__documd_renderer__.html`;
 
@@ -616,7 +650,7 @@ async function startAssetServer(documentDir) {
         } else if (!path.isAbsolute(localPath)) {
           localPath = path.resolve(documentDir, localPath);
         }
-        await sendFile(response, localPath, documentRoot, restrictAssets);
+        await sendFile(response, localPath, documentRoot);
         return;
       }
 
@@ -627,13 +661,13 @@ async function startAssetServer(documentDir) {
           response.writeHead(403).end('Outside document directory');
           return;
         }
-        await sendFile(response, localPath, documentRoot, restrictAssets);
+        await sendFile(response, localPath, documentRoot);
         return;
       }
 
       if (decodedPathname.startsWith(`${basePath}/fs/`)) {
         const virtualPath = decodedPathname.slice(`${basePath}/fs/`.length);
-        await sendFile(response, localPathFromVirtual(virtualPath), documentRoot, restrictAssets);
+        await sendFile(response, localPathFromVirtual(virtualPath), documentRoot);
         return;
       }
 
@@ -1667,6 +1701,7 @@ export async function exportMarkdownBatch(options) {
       ...targets.filter((t) => t.format === 'pdf'),
     ];
     const diagnostics = [];
+    const seenDiagnostics = new Set();
     const outputs = [];
     for (const target of ordered) {
       await ensureOutputDirectory(target.outputPath);
@@ -1685,10 +1720,24 @@ export async function exportMarkdownBatch(options) {
         await fs.writeFile(target.outputPath, pdf);
       }
       outputs.push({ format: target.format, outputPath: target.outputPath });
+      // Each format re-renders the document with a fresh diagnostics sink, so
+      // the same failure would otherwise be reported once per format.
       const stepDiagnostics = await readPageDiagnostics(page);
-      for (const item of stepDiagnostics) diagnostics.push(item);
+      for (const item of stepDiagnostics) {
+        const key = JSON.stringify([
+          item.level,
+          item.kind,
+          item.type ?? null,
+          item.line ?? null,
+          item.blockId ?? null,
+          item.message,
+        ]);
+        if (seenDiagnostics.has(key)) continue;
+        seenDiagnostics.add(key);
+        diagnostics.push(item);
+      }
     }
-    return { outputs, outputPath: outputs.map((o) => o.outputPath).join('\n'), browserErrors, diagnostics };
+    return { outputs, browserErrors, diagnostics };
   } finally {
     await browser?.close();
     await server.close();
@@ -1890,7 +1939,12 @@ function applyFailOnError(failureCount, options) {
 function finishExport(action, result, options) {
   printBrowserMessages(result.browserErrors);
   const failures = printRenderErrors(result.diagnostics);
-  console.log(doneMessage(action, result.outputPath));
+  const outputPaths = Array.isArray(result.outputs)
+    ? result.outputs.map((output) => output.outputPath)
+    : [result.outputPath];
+  for (const outputPath of outputPaths) {
+    console.log(doneMessage(action, outputPath));
+  }
   applyFailOnError(failures, options);
 }
 
@@ -1974,17 +2028,5 @@ async function main() {
   }
 }
 
-// Only run as a CLI entry point when this file is the invoked script.
-// Compare REAL paths: process.argv[1] keeps symlinks (e.g. macOS /tmp ->
-// /private/tmp, pnpm/yarn stores, npm link), while import.meta.url is the
-// resolved module path. A plain path.resolve() comparison silently skipped
-// main() in those layouts and the CLI exited 0 without doing anything.
-const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : '';
-let isEntry = false;
-try {
-  isEntry = realpathSync(invokedPath) === realpathSync(fileURLToPath(import.meta.url));
-} catch {
-  // Fall back to the plain comparison if realpath fails (e.g. missing file).
-  isEntry = invokedPath === fileURLToPath(import.meta.url);
-}
-if (isEntry) await main();
+// Only run as a CLI entry point when this file is the invoked script (symlink safe).
+if (isDirectExecution(import.meta.url)) await main();

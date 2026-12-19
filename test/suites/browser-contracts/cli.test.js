@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import fs from 'node:fs';
+import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 
@@ -11,6 +12,7 @@ import {
   formatAssetReport,
   parseArgs,
   parseSummaryPages,
+  resolveDocumentDirs,
 } from '../../../scripts/documd.js';
 import {
   hasHiddenPathSegment,
@@ -421,5 +423,84 @@ describe('local-asset-path boundary helpers', () => {
     assert.equal(isAllowedAssetFile('deck.slides.md'), true);
     assert.equal(isAllowedAssetFile('secrets.pem'), false);
     assert.equal(isAllowedAssetFile('script.sh'), false);
+  });
+});
+
+describe('resolveDocumentDirs (embedded asset boundary)', () => {
+  it('keeps plain local behavior without environment variables', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'documd-dirs-'));
+    try {
+      const docDir = path.join(tempRoot, 'docs');
+      const subDir = path.join(docDir, 'sub');
+      fs.mkdirSync(subDir, { recursive: true });
+      const result = await resolveDocumentDirs(subDir, {});
+      assert.equal(result.restrictAssets, false);
+      assert.equal(result.documentRoot, undefined);
+      assert.equal(result.documentDir, subDir);
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('enables restrictions for DOCUMD_DOCUMENT_ROOT alone', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'documd-root-'));
+    const stagedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'documd-staged-'));
+    try {
+      const rootReal = fs.realpathSync(tempRoot);
+      const docs = path.join(tempRoot, 'docs');
+      fs.mkdirSync(docs, { recursive: true });
+      const docsReal = fs.realpathSync(docs);
+      const env = { DOCUMD_DOCUMENT_ROOT: tempRoot };
+
+      // Input inside the root keeps its own directory as the relative base.
+      const inside = await resolveDocumentDirs(docs, env);
+      assert.equal(inside.documentRoot, rootReal);
+      assert.equal(inside.documentDir, docsReal);
+      assert.equal(inside.restrictAssets, true);
+
+      // A staged copy outside the root falls back to the root as URL base.
+      const outside = await resolveDocumentDirs(stagedRoot, env);
+      assert.equal(outside.documentDir, rootReal);
+      assert.equal(outside.restrictAssets, true);
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+      fs.rmSync(stagedRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('uses DOCUMD_DOCUMENT_DIR as base and rejects a base outside the root', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'documd-dir-root-'));
+    const otherRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'documd-dir-other-'));
+    try {
+      const docs = path.join(tempRoot, 'docs');
+      const staged = path.join(tempRoot, 'staged');
+      fs.mkdirSync(docs, { recursive: true });
+      fs.mkdirSync(staged, { recursive: true });
+      const docsReal = fs.realpathSync(docs);
+
+      // DOCUMD_DOCUMENT_DIR alone overrides the URL base without restriction.
+      const baseOnly = await resolveDocumentDirs(staged, { DOCUMD_DOCUMENT_DIR: docs });
+      assert.equal(baseOnly.documentDir, docsReal);
+      assert.equal(baseOnly.restrictAssets, false);
+      assert.equal(baseOnly.documentRoot, undefined);
+
+      const allowed = await resolveDocumentDirs(staged, {
+        DOCUMD_DOCUMENT_ROOT: tempRoot,
+        DOCUMD_DOCUMENT_DIR: docs,
+      });
+      assert.equal(allowed.documentDir, docsReal);
+      assert.equal(allowed.restrictAssets, true);
+
+      await assert.rejects(
+        () => resolveDocumentDirs(staged, {
+          DOCUMD_DOCUMENT_ROOT: tempRoot,
+          DOCUMD_DOCUMENT_DIR: otherRoot,
+        }),
+        /Document directory is outside its access boundary/,
+      );
+    } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+      fs.rmSync(otherRoot, { recursive: true, force: true });
+    }
   });
 });

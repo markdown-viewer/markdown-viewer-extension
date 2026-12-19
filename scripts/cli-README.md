@@ -46,7 +46,11 @@ documd notes.md                      # notes.html
 documd notes.md --format epub        # notes.epub
 documd notes.md report.pdf           # PDF (inferred from the extension)
 documd notes.md --format docx        # notes.docx
+documd notes.md --batch-output html=out/notes.html --batch-output pdf=out/notes.pdf
 ```
+
+`--batch-output <format>=<path>` can be repeated to export several formats
+(html, epub, docx, pdf) from one browser session; PDF always runs last.
 
 ## Diagrams
 
@@ -144,13 +148,22 @@ e.g. when a missing optional image should not stop a batch conversion.
 | `--table-layout <mode>` | left, center, center-full-width |
 | `--image-layout <mode>` | left, center |
 | `--diagram-layout <mode>` | left, center |
-| `--merge-empty-cells` | Merge empty table cells (on by default) |
+| `--merge-empty-cells` / `--no-merge-empty-cells` | Merge empty Markdown table cells (on by default; `--no-merge-empty-cells` disables) |
 | `--first-line-indent <n>` | First-line indent in characters, 0-4 (default 2) |
-| `--merge-empty-cells` | Merge empty Markdown table cells |
+| `--batch-output <format>=<path>` | Export html, epub, docx or pdf in one browser run; repeatable, PDF runs last |
 | `--chrome <path>` | Explicit Chrome/Chromium binary (or `DOCUMD_CHROME_PATH`) |
 | `--browser-arg <flag>` | Extra Chromium flag, repeatable (or `DOCUMD_CHROME_ARGS`) |
 | `--timeout <seconds>` | Render timeout (default 120) |
 | `-h, --help` | Show help |
+
+## Environment
+
+| Variable | Description |
+|---|---|
+| `DOCUMD_CHROME_PATH` | Explicit Chrome/Chromium binary (same as `--chrome`) |
+| `DOCUMD_CHROME_ARGS` | Extra Chromium flags, whitespace separated |
+| `DOCUMD_DOCUMENT_ROOT` | Restrict local document/asset reads to this directory: resolves real paths, rejects paths outside the root, hidden path segments (except `.github` / `.agents`) and non-asset/document extensions |
+| `DOCUMD_DOCUMENT_DIR` | Directory used as the relative-URL base for a staged document; when `DOCUMD_DOCUMENT_ROOT` is set it must lie inside that root |
 
 ## Browser
 
