@@ -18,6 +18,7 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { isDirectExecution } from './shared/is-direct-execution.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(__dirname, '..');
@@ -242,7 +243,7 @@ export default function syncSettings({ check = false } = {}) {
 }
 
 // Allow direct execution: node scripts/sync-settings.js [--check]
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
+if (isDirectExecution(import.meta.url)) {
   const check = process.argv.includes('--check');
   const outOfDate = syncSettings({ check });
   if (check && outOfDate) {
