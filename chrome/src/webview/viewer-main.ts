@@ -1029,6 +1029,7 @@ export async function initializeViewerMain(options: ViewerMainOptions): Promise<
     getFileState,
     isMobile,
     rawMarkdown: initialToolbarMarkdown,
+    onSetTheme: handleSetTheme,
     getRawContent: () => liveRawContent,
     // "Save File" writes the document's own source, so the name follows the
     // document: markdown keeps the markdown spelling, a code/diagram file keeps

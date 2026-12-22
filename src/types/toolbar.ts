@@ -50,6 +50,7 @@ export interface ToolbarManagerOptions {
    * pass the document's own name so the saved file keeps its format.
    */
   getSaveTarget?: () => SaveFileTarget;
+  onSetTheme: (themeId: string) => Promise<void>;
   docxExporter: DocxExporter;
   cancelScrollRestore: () => void;
   updateActiveTocItem: () => void;
