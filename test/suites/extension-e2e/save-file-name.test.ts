@@ -1,5 +1,5 @@
 /**
- * Toolbar → "Save File" keeps the document's own name.
+ * Toolbar → "Save File" uses the Markdown title or the original filename.
  *
  * The bytes the action saves are the document's *source*: markdown for a
  * markdown file, the raw text for a code/diagram file. Renaming a `.txt`,
@@ -18,6 +18,7 @@
  */
 
 import assert from 'node:assert/strict';
+import JSZip from 'jszip';
 import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -128,13 +129,13 @@ const FIXTURES: Fixture[] = [
   {
     route: '/notes/guide.md',
     contentType: 'text/markdown; charset=utf-8',
-    body: '# Guide\n\nBody.\n',
-    saveName: 'guide.md',
+    body: '# **项目** v1.2: 指南\n\nBody.\n',
+    saveName: '项目 v1.2 指南.md',
   },
   {
     route: '/notes/legacy.markdown',
     contentType: 'text/markdown; charset=utf-8',
-    body: '# Legacy\n\nBody.\n',
+    body: '## Legacy\n\nBody.\n',
     // The reader normalises the .markdown spelling, and always has.
     saveName: 'legacy.md',
   },
@@ -153,7 +154,7 @@ const HTML_FIXTURE = {
   contentType: 'text/html; charset=utf-8',
   body: '<!doctype html><html><head><title>Converted page</title></head>'
     + '<body><main><h1>Converted page</h1><p>Body text.</p></main></body></html>',
-  saveName: 'page.md',
+  saveName: 'Converted page.md',
 } as const;
 
 describe('installed Chrome extension — "Save File" naming', { skip: SKIP_EXT }, () => {
@@ -216,6 +217,7 @@ describe('installed Chrome extension — "Save File" naming', { skip: SKIP_EXT }
   async function saveFromToolbar(
     target: Page | Frame,
     downloadSource: Page = page,
+    menuItem = SAVE_MENU_ITEM,
   ): Promise<{ filename: string; body: string }> {
     const downloadPromise = downloadSource.waitForEvent('download', { timeout: 30000 });
 
@@ -228,10 +230,10 @@ describe('installed Chrome extension — "Save File" naming', { skip: SKIP_EXT }
         await target.click('#download-btn');
       },
       check: async () => {
-        await target.waitForSelector(SAVE_MENU_ITEM, { timeout: 3000 });
+        await target.waitForSelector(menuItem, { timeout: 3000 });
       },
     });
-    await target.click(SAVE_MENU_ITEM);
+    await target.click(menuItem);
 
     const download = await downloadPromise;
     const filename = download.suggestedFilename();
@@ -305,10 +307,10 @@ describe('installed Chrome extension — "Save File" naming', { skip: SKIP_EXT }
     assert.strictEqual(download.body.trimEnd(), 'export const local: number = 1;');
   });
 
-  it('saves a .ts file opened in the workspace under its own name', async () => {
+  async function openWorkspaceFile(name: string, content: string) {
     const workspacePage = await harness.context.newPage();
     await workspacePage.addInitScript(
-      `(${MOCK_DIRECTORY_PICKER_JS})(${JSON.stringify({ 'app.ts': 'export const app: number = 7;\n' })})`,
+      `(${MOCK_DIRECTORY_PICKER_JS})(${JSON.stringify({ [name]: content })})`,
     );
     await workspacePage.goto(
       `chrome-extension://${harness.extensionId}/ui/workspace/workspace.html`,
@@ -320,15 +322,46 @@ describe('installed Chrome extension — "Save File" naming', { skip: SKIP_EXT }
       const item = Array.from(document.querySelectorAll('.tree-item')).find((el) => el.textContent.includes(name));
       if (item) item.dispatchEvent(new MouseEvent('click', { bubbles: true }));
       return Boolean(item);
-    }`, 'app.ts');
-    assert.ok(clicked, 'workspace tree item for app.ts not found');
+    }`, name);
+    assert.ok(clicked, 'workspace tree item not found');
 
     // The workspace hosts the viewer (and its toolbar) in the preview iframe.
     const frame = await waitForFrame(workspacePage, 'viewer-embed');
     await waitFor(frame, VIEWER_EMBED_READY_JS);
-    await waitFor(frame, `() => document.documentElement.dataset.viewerFilename === 'app.ts'`);
+    await waitFor(frame, `() => document.documentElement.dataset.viewerFilename === ${JSON.stringify(name)}`);
     await waitFor(frame, WAIT_RENDERED_JS);
 
+    return { frame, workspacePage };
+  }
+
+  it('uses the heading for workspace downloads and the PDF print title', async () => {
+    const { frame, workspacePage } = await openWorkspaceFile('notes.md', '# 项目指南\n\nBody');
+    const md = await saveFromToolbar(frame, workspacePage);
+    assert.strictEqual(md.filename, '项目指南.md');
+    const html = await saveFromToolbar(frame, workspacePage, 'button.mv-action-menu-item:has-text("Export to HTML")');
+    assert.strictEqual(html.filename, '项目指南.html');
+    assert.ok(html.body.includes('项目指南'));
+    const word = await saveFromToolbar(frame, workspacePage, 'button.mv-action-menu-item:has-text("Export to DOCX")');
+    assert.strictEqual(word.filename, '项目指南.docx');
+    const zip = await JSZip.loadAsync(fs.readFileSync(path.join(downloadsDir, word.filename)));
+    assert.match(await zip.file('word/document.xml')!.async('string'), /项目指南/);
+
+    const originalTitle = await workspacePage.title();
+    await evalJs(frame, `() => {
+      window.print = () => {
+        window.dispatchEvent(new Event('beforeprint'));
+        document.body.dataset.printTitle = window.parent.document.title;
+      };
+    }`);
+    await frame.click('#download-btn');
+    await frame.click('button.mv-action-menu-item:has-text("Print to PDF")');
+    assert.strictEqual(await frame.getAttribute('body', 'data-print-title'), '项目指南');
+    assert.strictEqual(await workspacePage.title(), originalTitle);
+    await workspacePage.close();
+  });
+
+  it('saves a .ts file opened in the workspace under its own name', async () => {
+    const { frame, workspacePage } = await openWorkspaceFile('app.ts', 'export const app: number = 7;\n');
     const download = await saveFromToolbar(frame, workspacePage);
 
     assert.strictEqual(download.filename, 'app.ts');

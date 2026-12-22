@@ -61,6 +61,13 @@ describe('toMarkdownFilename', () => {
 });
 
 describe('toSaveFilename', () => {
+  it('uses a safe heading only for markdown and preserves the slide suffix', () => {
+    assert.strictEqual(toSaveFilename('notes.md', true, '项目 / v1.2?'), '项目 v1.2.md');
+    assert.strictEqual(toSaveFilename('deck.slides.md', true, 'Talk.md'), 'Talk.slides.md');
+    assert.strictEqual(toSaveFilename('notes.md', true, '.../**'), 'notes.md');
+    assert.strictEqual(toSaveFilename('app.ts', false, 'Title'), 'app.ts');
+  });
+
   it('should keep the document name when the content is not markdown', () => {
     // The saved bytes are the file's own source: a .txt log renamed to .md
     // would claim a conversion that never happened.

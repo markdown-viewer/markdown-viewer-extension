@@ -200,7 +200,7 @@ describe('installed Chrome extension — export menu', { skip: SKIP_EXT }, () =>
     const download = await exportViaMenu('Export to DOCX');
     await waitForToolbarIdle();
 
-    assert.strictEqual(download.filename, 'export-fixture.docx');
+    assert.strictEqual(download.filename, 'Export Fixture.docx');
     assert.strictEqual(download.bytes.subarray(0, 2).toString('latin1'), 'PK', 'a .docx is a ZIP container');
 
     const zip = await JSZip.loadAsync(download.bytes);
@@ -222,10 +222,7 @@ describe('installed Chrome extension — export menu', { skip: SKIP_EXT }, () =>
     const download = await exportViaMenu('Export to EPUB');
     await waitForToolbarIdle();
 
-    // Unlike DOCX and HTML, EPUB keeps the source extension and appends
-    // (`toEpubFilename` is append-only by design — pinned by its own unit
-    // test), so the name here is `.md.epub`.
-    assert.strictEqual(download.filename, 'export-fixture.md.epub');
+    assert.strictEqual(download.filename, 'Export Fixture.epub');
     assert.strictEqual(download.bytes.subarray(0, 2).toString('latin1'), 'PK', 'an .epub is a ZIP container');
 
     const zip = await JSZip.loadAsync(download.bytes);
@@ -245,7 +242,7 @@ describe('installed Chrome extension — export menu', { skip: SKIP_EXT }, () =>
     const download = await exportViaMenu('Export to HTML');
     await waitForToolbarIdle();
 
-    assert.strictEqual(download.filename, 'export-fixture.html');
+    assert.strictEqual(download.filename, 'Export Fixture.html');
     const html = download.bytes.toString('utf8');
     assert.match(html, /^<!doctype html>/i, 'the export must be a complete HTML document');
     assert.match(html, /Export Fixture/, 'the rendered heading must reach the page');
@@ -312,7 +309,7 @@ describe('installed Chrome extension — export menu', { skip: SKIP_EXT }, () =>
       `the ring must advance while the export runs (first ${firstOffset}, last ${lastOffset})`,
     );
 
-    assert.strictEqual(docx.filename, 'local-stalled-image.docx');
+    assert.strictEqual(docx.filename, 'Local Export.docx');
     const zip = await JSZip.loadAsync(docx.bytes);
     assert.match(
       await zip.files['word/document.xml']!.async('string'),

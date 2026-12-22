@@ -186,9 +186,16 @@ export async function printElement(element: HTMLElement, title = document.title,
   const beforePrintHandler = () => { printTriggered = true; };
   window.addEventListener('beforeprint', beforePrintHandler);
 
-  window.print();
-
-  window.removeEventListener('beforeprint', beforePrintHandler);
+  // Chrome derives the PDF name from the outer tab, even when printing a frame.
+  const tab = window.frameElement ? window.parent.document : document;
+  const previousTitle = tab.title;
+  try {
+    tab.title = title;
+    window.print();
+  } finally {
+    tab.title = previousTitle;
+    window.removeEventListener('beforeprint', beforePrintHandler);
+  }
 
   if (!printTriggered) {
     cleanup();

@@ -17,7 +17,8 @@ import {
   createSettingsService,
 } from '../../../src/services';
 
-import type { LocaleMessages } from '../../../src/services';
+import { deliverFile } from '../../../src/utils/file-download';
+import type { DownloadOptions, LocaleMessages } from '../../../src/services';
 
 import { OffscreenRenderHost } from './hosts/offscreen-render-host';
 import { requestDownloadsPermission } from './download-permission';
@@ -73,6 +74,17 @@ const storageService = new StorageService(serviceChannel);
  * .com). The plain message is the one the export menu already uses.
  */
 class ChromeFileService extends FileService {
+  override async download(data: Blob | string, filename: string, options: DownloadOptions = {}): Promise<void> {
+    // The workspace owns the download. Its preview iframe cannot reliably save data URLs.
+    if (location.protocol !== 'chrome-extension:' || window.parent === window || !window.frameElement) {
+      return super.download(data, filename, options);
+    }
+
+    const content = typeof data === 'string' ? data : await this.blobToBase64(data);
+    const mimeType = options.mimeType || (data instanceof Blob && data.type) || 'application/octet-stream';
+    await deliverFile({ filename, mimeType, content, encoding: 'base64' });
+  }
+
   requestDownloadPermission(): Promise<boolean> {
     // Bounded: a prompt the service worker cannot show never answers, and its
     // caller is the last-ditch download path of a sandboxed document.
