@@ -67,12 +67,7 @@ export type { ThemeRegistry };
 /**
  * Theme metadata
  */
-interface ThemeMetadata {
-  id: string;
-  name: string;
-  name_en?: string;
-  description?: string;
-  description_en?: string;
+interface ThemeMetadata extends Theme {
   category: string;
   featured: boolean;
 }
@@ -362,11 +357,7 @@ class ThemeManager {
           const theme = await fetchJSON<Theme>(platform.resource.getURL(`themes/presets/${themeInfo.file}`));
           
           return {
-            id: theme.id,
-            name: theme.name,
-            name_en: theme.name_en,
-            description: theme.description,
-            description_en: theme.description_en,
+            ...theme,
             category: themeInfo.category,
             featured: themeInfo.featured || false
           };

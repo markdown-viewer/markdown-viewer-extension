@@ -23,6 +23,7 @@ import type { BookExportPhase } from '../../../../src/types/book-export';
 import { createRemarkMode } from '../../../../src/ui/remark-mode';
 import type { RemarkModeController } from '../../../../src/ui/remark-mode';
 import { LAYOUT_MAX_WIDTHS } from '../../../../src/ui/layout-presets';
+import { setupThemePicker } from './theme-picker';
 import { BookExportProgressModel } from './book-export-progress';
 import { requestDownloadsPermission } from '../download-permission';
 import { PROGRESS_RING_CIRCUMFERENCE, ringOffsetFor } from './progress-ring';
@@ -573,6 +574,8 @@ export function createToolbarManager(options: ToolbarManagerOptions): ToolbarMan
       sourceMode: Boolean(getSourceMode?.()),
     });
 
+    setupThemePicker(options.onSetTheme);
+
     // Remark Mode toggle button
     const remarkToggleBtn = document.getElementById('toggle-remark-btn');
     function updateRemarkToggleUI(): void {
@@ -847,6 +850,7 @@ export function createToolbarManager(options: ToolbarManagerOptions): ToolbarMan
     setTitle('toggle-toc-btn', translate('toolbar_toggle_toc_title'));
     setTitle('zoom-out-btn', translate('toolbar_zoom_out_title'));
     setTitle('zoom-in-btn', translate('toolbar_zoom_in_title'));
+    setTitle('theme-btn', translate('theme'));
     setTitle('download-btn', translate('toolbar_download_title'));
     setTitle('book-export-btn', translate('book_export_title'));
 
@@ -949,6 +953,7 @@ export function generateToolbarHTML(options: GenerateToolbarHTMLOptions): string
   const toolbarZoomInTitle = translate('toolbar_zoom_in_title');
   const toolbarDownloadTitle = translate('toolbar_download_title');
   const toolbarPrintTitle = translate('toolbar_print_title');
+  const themeTitle = escapeHtml(translate('theme'));
   const remarkModeTitle = translate('remark_mode');
   const toolbarToggleGitbookTitle = 'Toggle GitBook Panel';
 
@@ -999,6 +1004,16 @@ export function generateToolbarHTML(options: GenerateToolbarHTMLOptions): string
               <line x1="3" y1="7" x2="17" y2="7" stroke-width="2"/>
             </svg>
           </button>
+          <button id="theme-btn" class="toolbar-btn" title="${themeTitle}" aria-label="${themeTitle}" popovertarget="theme-picker">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M12 22a10 10 0 1 1 10-10c0 3-2 4-4 4h-2a2 2 0 0 0-2 3c1 2 0 3-2 3Z"/>
+              <g fill="currentColor" stroke="none">
+                <circle cx="6.5" cy="12" r="1.4"/><circle cx="9" cy="7.5" r="1.4"/>
+                <circle cx="14" cy="7" r="1.4"/><circle cx="17.5" cy="11" r="1.4"/>
+              </g>
+            </svg>
+          </button>
+          <div id="theme-picker" popover role="group" aria-labelledby="theme-btn"></div>
           ${'' /* The source toggle is always rendered: workspace mode reuses one
                 toolbar for many files, so visibility is per document
                 (setSourceToggleState). */}

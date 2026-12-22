@@ -115,6 +115,9 @@ const COLLECT_CSS_JS = `() => {
   return chunks.join('\\n');
 }`;
 
+// The viewer can be interactive before its theme stylesheet has been injected.
+const WAIT_THEME_CSS_JS = `() => document.getElementById('theme-dynamic-style')?.textContent.includes('--md-page-bg')`;
+
 /**
  * Sample the theme background coverage contract in the LIVE page:
  *  - `expected`  — the theme's page background resolved from its CSS variable
@@ -658,6 +661,54 @@ describe('installed Chrome extension (three open modes × full fixture matrix)',
     });
   }
 
+  for (const mode of ['workspace', 'standalone']) {
+    it(`[${mode}] toolbar theme picker previews and applies a saved theme`, async (t) => {
+      const viewport = standalonePage.viewportSize();
+      if (mode === 'standalone' && viewport) {
+        t.after(() => standalonePage.setViewportSize(viewport));
+        await standalonePage.setViewportSize({ width: 390, height: 480 });
+      }
+      await openFixture(mode, 'body-text.md', { themeId: 'default', preferredLocale: 'zh_CN' });
+      const target = modeTarget(mode);
+      assert.ok(await evalJs(target, `() => document.querySelector('#download-btn').getBoundingClientRect().right <= innerWidth`));
+      const readBackground = `() => getComputedStyle(document.querySelector('#markdown-content')).backgroundColor`;
+      await waitFor(target, WAIT_THEME_CSS_JS);
+      const originalBackground = await evalJs<string>(target, readBackground);
+      await target.click('.toolbar-center #theme-btn');
+      const picker = target.locator('#theme-picker');
+      const midnight = picker.locator('[data-theme="midnight"]');
+      await midnight.waitFor({ timeout: 5000 });
+      assert.ok(await evalJs(target, `() => {
+        const button = document.querySelector('#theme-btn').getBoundingClientRect();
+        const menu = document.querySelector('#theme-picker').getBoundingClientRect();
+        return menu.top >= button.bottom && menu.left >= 0 && menu.right <= innerWidth
+          && menu.left <= button.left && menu.right >= button.right;
+      }`));
+      assert.equal(await picker.locator('[aria-pressed="true"]').getAttribute('data-theme'), 'default');
+      const preview = await evalJs<string>(target, `() => {
+        const sample = document.querySelector('[data-theme="midnight"] .theme-sample');
+        return getComputedStyle(sample).backgroundColor;
+      }`);
+      assert.equal(await evalJs(target, readBackground), originalBackground, 'previewing themes must not restyle the document');
+      assert.notEqual(preview, originalBackground);
+      await midnight.click();
+      await picker.waitFor({ state: 'hidden' });
+      await waitFor(target, `() => getComputedStyle(document.querySelector('#markdown-content')).backgroundColor === ${JSON.stringify(preview)}`, 5000);
+      await waitFor(embedPage, `async () => (await chrome.storage.local.get('markdownViewerSettings')).markdownViewerSettings.themeId === 'midnight'`, 5000);
+      await target.click('#theme-btn');
+      await picker.locator('[data-theme="midnight"][aria-pressed="true"]').waitFor({ timeout: 3000 });
+      await midnight.press('Escape');
+      await picker.waitFor({ state: 'hidden' });
+      assert.equal(await evalJs(target, readBackground), preview);
+
+      // Restore the shared viewer and its saved preference for subsequent cases.
+      await target.click('#theme-btn');
+      await picker.locator('[data-theme="default"]').click();
+      await waitFor(target, `() => (${readBackground})() === ${JSON.stringify(originalBackground)}`, 5000);
+      await waitFor(embedPage, `async () => (await chrome.storage.local.get('markdownViewerSettings')).markdownViewerSettings.themeId === 'default'`, 5000);
+    });
+  }
+
   // ──────────────────────────────────────────────────────────────────────────
   // Theme background coverage (web preview)
   //
@@ -683,12 +734,7 @@ describe('installed Chrome extension (three open modes × full fixture matrix)',
         it(`[${mode}] ${label} theme (${themeId}): no white gutter between content and container`, async () => {
           const ctx = (n: string) => `[${mode}/${themeId}] ${n}`;
           await openFixture(mode, 'body-text.md', { themeId });
-          // Theme CSS is injected asynchronously — wait for the dynamic style
-          // that declares --md-page-bg before sampling backgrounds.
-          await waitFor(modeTarget(mode), `() => {
-            const s = document.getElementById('theme-dynamic-style');
-            return Boolean(s && s.textContent.includes('--md-page-bg'));
-          }`);
+          await waitFor(modeTarget(mode), WAIT_THEME_CSS_JS);
           const bg = await evalJs<{ expected: string | null; contentBg: string | null; pageBg: string | null; hasPage: boolean }>(
             modeTarget(mode),
             READ_BG_COVERAGE_JS,

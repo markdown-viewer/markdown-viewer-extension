@@ -236,6 +236,75 @@ body {
   justify-content: flex-end;
 }
 
+#theme-picker {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  box-sizing: border-box;
+  --picker-width: min(296px, 100vw - 16px);
+  width: var(--picker-width);
+  left: clamp(8px, var(--anchor-center) - var(--picker-width) / 2, 100vw - var(--picker-width) - 8px);
+  max-height: min(480px, 100vh - 72px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 5px;
+  background: var(--color-bg-surface);
+  color: var(--color-text-primary);
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  box-shadow: var(--shadow-popover);
+}
+
+#theme-picker button {
+  display: grid;
+  grid-template-columns: 98px 1fr 16px;
+  align-items: center;
+  gap: 3px 12px;
+  width: 100%;
+  padding: 6px 9px 6px 6px;
+  border: 0;
+  border-radius: 6px;
+  text-align: left;
+  font: 500 13px/1.35 system-ui, sans-serif;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+#theme-picker button:hover { background: var(--gray-100); }
+#theme-picker button:focus-visible { outline: 2px solid var(--color-theme-accent); outline-offset: -2px; }
+#theme-picker button[aria-pressed="true"] { background: var(--color-nav-active-bg); }
+#theme-picker button[aria-pressed="true"]::after {
+  content: '✓';
+  grid-area: 1 / 3 / 3;
+  color: var(--color-nav-active-text);
+  font-size: 16px;
+}
+
+#theme-picker .theme-name { align-self: end; }
+#theme-picker small {
+  grid-area: 2 / 2;
+  align-self: start;
+  font-size: 11px;
+  color: var(--color-text-secondary);
+}
+
+#theme-picker .theme-sample {
+  grid-row: 1 / 3;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 0 9px;
+  height: 56px;
+  overflow: hidden;
+  white-space: nowrap;
+  border-radius: 5px;
+  box-shadow: inset 0 0 0 1px rgb(128 128 128 / 25%);
+}
+
+#theme-picker .theme-sample b { line-height: 1.1; }
+#theme-picker .theme-sample span::first-letter { color: var(--sample-link); }
+
 .toolbar-menu-container {
   position: relative;
 }
@@ -1245,6 +1314,17 @@ html[data-source-view] #markdown-page {
     min-width: 45px;
     font-size: 13px;
   }
+}
+
+@media (max-width: 480px) {
+  #toolbar {
+    padding: 0 6px;
+    column-gap: 4px;
+  }
+
+  #toolbar .toolbar-btn { padding-inline: clamp(3px, 2.5vw - 5px, 7px); }
+  #toolbar .zoom-level { min-width: 0; padding-inline: 2px; }
+  .toolbar-left, .toolbar-center, .toolbar-right { gap: 4px; }
 }
 
 /* Processing indicator for TOC */
