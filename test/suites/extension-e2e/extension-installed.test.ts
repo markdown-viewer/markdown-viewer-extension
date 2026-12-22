@@ -668,6 +668,8 @@ describe('installed Chrome extension (three open modes × full fixture matrix)',
       await openFixture(mode, 'body-text.md', { themeId: 'default', preferredLocale: 'zh_CN' });
       const target = modeTarget(mode);
       assert.ok(await evalJs(target, `() => document.querySelector('#download-btn').getBoundingClientRect().right <= innerWidth`));
+      const readBackground = `() => getComputedStyle(document.querySelector('#markdown-content')).backgroundColor`;
+      const originalBackground = await evalJs<string>(target, readBackground);
       await target.click('.toolbar-center #theme-btn');
       const picker = target.locator('#theme-picker');
       const midnight = picker.locator('[data-theme="midnight"]');
@@ -683,6 +685,8 @@ describe('installed Chrome extension (three open modes × full fixture matrix)',
         const sample = document.querySelector('[data-theme="midnight"] .theme-sample');
         return getComputedStyle(sample).backgroundColor;
       }`);
+      assert.equal(await evalJs(target, readBackground), originalBackground, 'previewing themes must not restyle the document');
+      assert.notEqual(preview, originalBackground);
       await midnight.click();
       await picker.waitFor({ state: 'hidden' });
       await waitFor(target, `() => getComputedStyle(document.querySelector('#markdown-content')).backgroundColor === ${JSON.stringify(preview)}`, 5000);
@@ -691,6 +695,13 @@ describe('installed Chrome extension (three open modes × full fixture matrix)',
       await picker.locator('[data-theme="midnight"][aria-pressed="true"]').waitFor({ timeout: 3000 });
       await midnight.press('Escape');
       await picker.waitFor({ state: 'hidden' });
+      assert.equal(await evalJs(target, readBackground), preview);
+
+      // Restore the shared viewer and its saved preference for subsequent cases.
+      await target.click('#theme-btn');
+      await picker.locator('[data-theme="default"]').click();
+      await waitFor(target, `() => (${readBackground})() === ${JSON.stringify(originalBackground)}`, 5000);
+      await waitFor(embedPage, `async () => (await chrome.storage.local.get('markdownViewerSettings')).markdownViewerSettings.themeId === 'default'`, 5000);
     });
   }
 
