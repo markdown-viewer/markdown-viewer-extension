@@ -5,12 +5,100 @@
  * their equivalent MDAST nodes (strong, emphasis, superscript), ensuring
  * consistent rendering in both web preview and DOCX export.
  * 
- * Block-level HTML (parent is root) is left unchanged for HtmlPlugin to handle.
+ * Block-level HTML (parent is root) is left for HtmlPlugin to handle; root
+ * fragments that belong to one closed element are merged across blank lines.
  * Unknown tags (like <M>) are converted to text nodes showing the original HTML.
  */
 
 import { visit } from 'unist-util-visit';
 import type { Root, Parent, Html, PhrasingContent, Text } from 'mdast';
+import { scanBalancedHtmlElement } from '../core/html-block-scanner';
+
+function findLineEndOffset(source: string, fromOffset: number): number {
+  const newline = source.indexOf('\n', fromOffset);
+  return newline === -1 ? source.length : newline;
+}
+
+interface BalancedHtmlMerge {
+  startOffset: number;
+  lastIndex: number;
+  lineEnd: number;
+}
+
+/**
+ * Find the root children a balanced HTML element opened at `index` spans.
+ * Returns null when there is nothing to merge or the span would cut through a
+ * node that continues past the closing line.
+ */
+function findBalancedHtmlMerge(
+  children: Root['children'],
+  index: number,
+  source: string,
+): BalancedHtmlMerge | null {
+  const child = children[index];
+  const startOffset = child.position?.start?.offset;
+  if (child.type !== 'html' || typeof startOffset !== 'number') return null;
+
+  const endOffset = scanBalancedHtmlElement(source, startOffset);
+  if (endOffset === null) return null;
+
+  const lineEnd = findLineEndOffset(source, endOffset);
+  let lastIndex = index;
+  while (lastIndex + 1 < children.length) {
+    const nextStart = children[lastIndex + 1].position?.start?.offset;
+    if (typeof nextStart !== 'number' || nextStart >= lineEnd) break;
+    lastIndex++;
+  }
+
+  if (lastIndex === index) return null;
+
+  const lastEnd = children[lastIndex].position?.end?.offset;
+  if (typeof lastEnd !== 'number' || lastEnd > lineEnd) return null;
+
+  return { startOffset, lastIndex, lineEnd };
+}
+
+/**
+ * Merge root-level HTML fragments that belong to one explicitly closed element.
+ *
+ * CommonMark ends type-6 HTML blocks at blank lines, so an embedded element
+ * containing blank lines arrives as several root nodes (sometimes with
+ * markdown nodes in between). When the opening tag is balanced by a closing
+ * tag, rebuild the element from the original source so the HTML plugin
+ * receives it as one block.
+ */
+function mergeBalancedRootHtmlNodes(tree: Root, source: string | undefined): void {
+  if (!source) return;
+
+  const children = tree.children;
+  const merged: Root['children'] = [];
+  let changed = false;
+  let index = 0;
+
+  while (index < children.length) {
+    const child = children[index];
+    const merge = findBalancedHtmlMerge(children, index, source);
+    if (!merge) {
+      merged.push(child);
+      index++;
+      continue;
+    }
+
+    const htmlChild = child as Html;
+    htmlChild.value = source.slice(merge.startOffset, merge.lineEnd);
+    const lastPositionEnd = children[merge.lastIndex].position?.end;
+    if (htmlChild.position && lastPositionEnd) {
+      htmlChild.position.end = lastPositionEnd;
+    }
+    merged.push(htmlChild);
+    index = merge.lastIndex + 1;
+    changed = true;
+  }
+
+  if (changed) {
+    tree.children = merged;
+  }
+}
 
 function mergeContiguousRootHtmlNodes(tree: Root): void {
   const mergedChildren = [] as Root['children'];
@@ -323,7 +411,7 @@ function isSelfClosingBreak(html: string): boolean {
  * Remark plugin to convert inline HTML to MDAST nodes
  */
 export default function remarkInlineHtml() {
-  return (tree: Root) => {
+  return (tree: Root, file?: { value?: unknown }) => {
     // Visit all nodes that can contain inline content
     visit(tree, (node, _index, parent) => {
       if (!parent || !Array.isArray((node as Parent).children)) return;
@@ -384,6 +472,7 @@ export default function remarkInlineHtml() {
       nodeWithChildren.children = newChildren;
     });
 
+    mergeBalancedRootHtmlNodes(tree, typeof file?.value === 'string' ? file.value : undefined);
     mergeContiguousRootHtmlNodes(tree);
   };
 }

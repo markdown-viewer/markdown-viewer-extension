@@ -667,8 +667,9 @@ class DocxExporter {
       .use(remarkGemoji)
       .use(remarkGithubAlerts);  // GitHub-style alert syntax
 
-    const ast = processor.parse(escapePipesInTableCodeSpans(footnoteAwareMarkdown));
-    const transformed = processor.runSync(ast);
+    const source = escapePipesInTableCodeSpans(footnoteAwareMarkdown);
+    const ast = processor.parse(source);
+    const transformed = processor.runSync(ast, { value: source });
 
     this.linkDefinitions = new Map();
     visit(transformed, 'definition', (node) => {

@@ -1301,6 +1301,105 @@ Paragraph 3`;
   // HTML Sanitization Tests
   // ==========================================================================
 
+  describe('HTML blocks across blank lines', () => {
+    it('should emit one placeholder for an embedded html element with blank lines', async () => {
+      const processor = createMarkdownProcessor(
+        { render: async () => null },
+        new AsyncTaskManager(),
+      );
+      const input = [
+        '<div class="card">',
+        '  <h2>Title</h2>',
+        '',
+        '  <p>Body</p>',
+        '</div>',
+      ].join('\n');
+
+      const output = String(await processor.process(input));
+      const placeholders = output.match(/data-plugin-type="html"/g) || [];
+      assert.strictEqual(placeholders.length, 1, 'the whole element must reach the html plugin as one task');
+    });
+
+    it('should emit one placeholder for a table with blank lines and indented rows', async () => {
+      const processor = createMarkdownProcessor(
+        { render: async () => null },
+        new AsyncTaskManager(),
+      );
+      const input = [
+        '<table>',
+        '',
+        '    <tr>',
+        '',
+        '        <td>Hi</td>',
+        '',
+        '    </tr>',
+        '',
+        '</table>',
+      ].join('\n');
+
+      const output = String(await processor.process(input));
+      const placeholders = output.match(/data-plugin-type="html"/g) || [];
+      assert.strictEqual(placeholders.length, 1);
+    });
+
+    it('should emit one placeholder for markdown-looking content inside html', async () => {
+      const processor = createMarkdownProcessor(
+        { render: async () => null },
+        new AsyncTaskManager(),
+      );
+      const input = [
+        '<div>',
+        '',
+        '# not a heading',
+        '',
+        '- not a list',
+        '',
+        '</div>',
+      ].join('\n');
+
+      const output = String(await processor.process(input));
+      const placeholders = output.match(/data-plugin-type="html"/g) || [];
+      assert.strictEqual(placeholders.length, 1);
+    });
+
+    it('should emit one placeholder for an adjacent style block and card with blank lines', async () => {
+      const processor = createMarkdownProcessor(
+        { render: async () => null },
+        new AsyncTaskManager(),
+      );
+      const input = [
+        '<style>',
+        '.card { color: red; }',
+        '</style>',
+        '<div class="card">',
+        '',
+        '  <p>hi</p>',
+        '',
+        '</div>',
+      ].join('\n');
+
+      const output = String(await processor.process(input));
+      const placeholders = output.match(/data-plugin-type="html"/g) || [];
+      assert.strictEqual(placeholders.length, 1);
+    });
+
+    it('should keep independent html blocks separated by a blank line as separate placeholders', async () => {
+      const processor = createMarkdownProcessor(
+        { render: async () => null },
+        new AsyncTaskManager(),
+      );
+      const input = [
+        '<div>A</div>',
+        '',
+        '<div>B</div>',
+      ].join('\n');
+
+      const output = String(await processor.process(input));
+      const placeholders = output.match(/data-plugin-type="html"/g) || [];
+      assert.strictEqual(placeholders.length, 2);
+    });
+  });
+
   describe('sanitizeRenderedHtml', () => {
     it('should remove script tags', () => {
       const html = '<div>Hello</div><script>alert(1)</script>';

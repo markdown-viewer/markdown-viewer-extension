@@ -58,7 +58,8 @@ function parseToAst(input) {
     .use(remarkParse)
     .use(remarkInlineHtml);
   
-  return processor.runSync(processor.parse(input));
+  const tree = processor.parse(input);
+  return processor.runSync(tree, { value: input });
 }
 
 describe('remarkInlineHtml', () => {
@@ -210,6 +211,111 @@ describe('remarkInlineHtml', () => {
       assert.strictEqual(htmlNodes.length, 2);
       assert.strictEqual(htmlNodes[0].value, '<style>\n.kb-wireframe { color: #333; }\n</style>');
       assert.strictEqual(htmlNodes[1].value, '<div class="kb-wireframe">\n  <div>Hello</div>\n</div>');
+    });
+
+    it('should merge root html fragments of one element separated by a blank line', () => {
+      const input = [
+        '<div class="card">',
+        '  <h2>Title</h2>',
+        '',
+        '  <p>Body</p>',
+        '</div>'
+      ].join('\n');
+
+      const ast = parseToAst(input);
+      assert.strictEqual(ast.children.length, 1);
+      assert.strictEqual(ast.children[0].type, 'html');
+      assert.strictEqual(ast.children[0].value, input);
+    });
+
+    it('should absorb markdown nodes between blank lines inside one html element', () => {
+      const input = [
+        '<div>',
+        '',
+        '  plain *text*',
+        '',
+        '</div>'
+      ].join('\n');
+
+      const ast = parseToAst(input);
+      assert.strictEqual(ast.children.length, 1);
+      assert.strictEqual(ast.children[0].type, 'html');
+      assert.strictEqual(ast.children[0].value, input);
+    });
+
+    it('should keep separate closed html elements separated by a blank line apart', () => {
+      const input = '<div>A</div>\n\n<div>B</div>';
+      const ast = parseToAst(input);
+      assert.strictEqual(ast.children.length, 2);
+      assert.deepStrictEqual(ast.children.map(n => n.value), ['<div>A</div>', '<div>B</div>']);
+    });
+
+    it('should not merge an unclosed html element across a blank line', () => {
+      const input = '<div>\ntext\n\n<p>after</p>';
+      const ast = parseToAst(input);
+      assert.strictEqual(ast.children.length, 2);
+      assert.deepStrictEqual(ast.children.map(n => n.value), ['<div>\ntext', '<p>after</p>']);
+    });
+
+    it('should not merge a void root element across a blank line', () => {
+      const input = '<hr>\n\n<div>x</div>';
+      const ast = parseToAst(input);
+      assert.strictEqual(ast.children.length, 2);
+      assert.deepStrictEqual(ast.children.map(n => n.value), ['<hr>', '<div>x</div>']);
+    });
+
+    it('should merge one element containing omitted end tags and update its end position', () => {
+      const input = [
+        '<div>',
+        '  <ul>',
+        '    <li>one',
+        '    <li>two',
+        '  </ul>',
+        '',
+        '  <p>para one',
+        '  <p>para two',
+        '</div>'
+      ].join('\n');
+
+      const ast = parseToAst(input);
+      assert.strictEqual(ast.children.length, 1);
+      assert.strictEqual(ast.children[0].type, 'html');
+      assert.strictEqual(ast.children[0].value, input);
+      assert.strictEqual(ast.children[0].position.end.line, input.split('\n').length);
+    });
+
+    it('should merge case-insensitive tags and closing tags with trailing whitespace', () => {
+      const input = '<DIV>\n\ncontent\n</div >';
+      const ast = parseToAst(input);
+      assert.strictEqual(ast.children.length, 1);
+      assert.strictEqual(ast.children[0].type, 'html');
+      assert.strictEqual(ast.children[0].value, input);
+    });
+
+    it('should preserve CRLF source when merging an element across blank lines', () => {
+      const input = ['<div>', '', '  <p>x</p>', '', '</div>'].join('\r\n');
+      const ast = parseToAst(input);
+      assert.strictEqual(ast.children.length, 1);
+      assert.strictEqual(ast.children[0].type, 'html');
+      assert.strictEqual(ast.children[0].value, input);
+    });
+
+    it('should keep an adjacent style block together with a card that has blank lines', () => {
+      const input = [
+        '<style>',
+        '.card { color: red; }',
+        '</style>',
+        '<div class="card">',
+        '',
+        '  <p>hi</p>',
+        '',
+        '</div>'
+      ].join('\n');
+
+      const ast = parseToAst(input);
+      assert.strictEqual(ast.children.length, 1);
+      assert.strictEqual(ast.children[0].type, 'html');
+      assert.strictEqual(ast.children[0].value, input);
     });
   });
 

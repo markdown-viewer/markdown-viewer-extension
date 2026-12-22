@@ -1,7 +1,9 @@
 /**
- * Standalone markdown block splitter with no dependencies.
+ * Standalone markdown block splitter with no external dependencies.
  * Each block type has its own detection logic.
  */
+
+import { countNewlines, scanBalancedHtmlElement } from './html-block-scanner';
 
 export interface BlockWithLine {
   content: string;
@@ -12,13 +14,19 @@ export interface BlockWithContent {
   content: string;
 }
 
+/** Source text plus per-line offsets, for detectors that scan across lines. */
+interface SplitSource {
+  markdown: string;
+  lineOffsets: number[];
+}
+
 // Block type detectors
 interface BlockDetector {
   name: string;
   // Check if this line starts the block (given lines and current index)
   isStart: (lines: string[], index: number) => boolean;
   // Find the end index (inclusive) of this block starting from startIndex
-  findEnd: (lines: string[], startIndex: number) => number;
+  findEnd: (lines: string[], startIndex: number, source?: SplitSource) => number;
 }
 
 // Fenced code block: ```lang or ~~~
@@ -76,7 +84,7 @@ const frontMatterDetector: BlockDetector = {
   }
 };
 
-// HTML block: starts with a recognized raw/block HTML tag, ends with empty line
+// HTML block: starts with a recognized raw/block HTML tag
 const HTML_CONTAINER_TAGS = /^<(script|style|pre)(\s|>|\/|$)/i;
 const HTML_BLOCK_TAGS = /^<(address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h1|h2|h3|h4|h5|h6|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|pre|section|source|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(\s|>|\/|$)/i;
 const HTML_RAW_START = /^<(!--|!DOCTYPE|\?|!\[CDATA\[)/i;
@@ -121,55 +129,50 @@ function isHtmlBlockStart(line: string): boolean {
   return HTML_CONTAINER_TAGS.test(trimmed) || HTML_BLOCK_TAGS.test(trimmed) || HTML_RAW_START.test(trimmed);
 }
 
-function findContiguousHtmlEnd(lines: string[], startIndex: number): number {
-  let endIndex = startIndex;
-
-  while (endIndex + 1 < lines.length && isHtmlBlockStart(lines[endIndex + 1])) {
-    const nextStart = endIndex + 1;
-    const nextContainerTag = getHtmlContainerTagName(lines[nextStart]);
-
-    if (nextContainerTag) {
-      const closingTagRegex = new RegExp(`</${nextContainerTag}>`, 'i');
-      let nextEnd = nextStart;
-      for (; nextEnd < lines.length; nextEnd++) {
-        if (closingTagRegex.test(lines[nextEnd])) {
-          break;
-        }
-      }
-      endIndex = nextEnd < lines.length ? nextEnd : lines.length - 1;
-      continue;
-    }
-
-    const rawEnd = findRawHtmlEnd(lines, nextStart);
-    if (rawEnd !== null) {
-      endIndex = rawEnd;
-      continue;
-    }
-
-    for (let nextEnd = nextStart + 1; nextEnd < lines.length; nextEnd++) {
-      if (lines[nextEnd].trim() === '') {
-        endIndex = nextEnd;
-        return endIndex;
-      }
-      if (isHtmlBlockStart(lines[nextEnd])) {
-        endIndex = nextEnd - 1;
-        break;
-      }
-      if (nextEnd === lines.length - 1) {
-        endIndex = nextEnd;
+/**
+ * Find the end of a single HTML construct, without absorbing adjacent ones.
+ *
+ * - script/style/pre and raw markers (comments, PI, CDATA, doctype) end at
+ *   their closing marker and may contain blank lines.
+ * - Other block tags stay together while the root element opened on the start
+ *   line is explicitly closed (scanBalancedHtmlElement), so blank lines inside
+ *   an embedded element do not split it.
+ * - An unclosed block tag falls back to CommonMark's blank-line terminator.
+ */
+function findHtmlConstructEnd(lines: string[], startIndex: number, source?: SplitSource): number {
+  const containerTag = getHtmlContainerTagName(lines[startIndex]);
+  if (containerTag) {
+    const closingTagRegex = new RegExp(`</${containerTag}\\s*>`, 'i');
+    for (let i = startIndex; i < lines.length; i++) {
+      if (closingTagRegex.test(lines[i])) {
+        return i;
       }
     }
+    return lines.length - 1;
+  }
 
-    if (endIndex < nextStart) {
-      endIndex = nextStart;
-    }
+  // Raw HTML blocks (comments etc.) end at their closing marker
+  const rawEnd = findRawHtmlEnd(lines, startIndex);
+  if (rawEnd !== null) {
+    return rawEnd;
+  }
 
-    if (endIndex === nextStart) {
-      continue;
+  if (source) {
+    const line = lines[startIndex];
+    const startOffset = source.lineOffsets[startIndex] + (line.length - line.trimStart().length);
+    const endOffset = scanBalancedHtmlElement(source.markdown, startOffset);
+    if (endOffset !== null) {
+      return startIndex + countNewlines(source.markdown, startOffset, endOffset);
     }
   }
 
-  return endIndex;
+  // Unclosed HTML block ends at empty line (inclusive) or EOF
+  for (let i = startIndex + 1; i < lines.length; i++) {
+    if (lines[i].trim() === '') {
+      return i; // Include the empty line
+    }
+  }
+  return lines.length - 1;
 }
 
 const htmlBlockDetector: BlockDetector = {
@@ -177,43 +180,26 @@ const htmlBlockDetector: BlockDetector = {
   isStart: (lines, index) => {
     return isHtmlBlockStart(lines[index]);
   },
-  findEnd: (lines, startIndex) => {
-    const containerTag = getHtmlContainerTagName(lines[startIndex]);
-    if (containerTag) {
-      const closingTagRegex = new RegExp(`</${containerTag}>`, 'i');
-      let endIndex = startIndex;
-      for (; endIndex < lines.length; endIndex++) {
-        if (closingTagRegex.test(lines[endIndex])) {
-          break;
-        }
+  findEnd: (lines, startIndex, source) => {
+    let endIndex = findHtmlConstructEnd(lines, startIndex, source);
+
+    // Keep immediately adjacent HTML constructs (no blank line between them)
+    // in one block, as the splitter has always done. A blank-line-terminated
+    // fallback already consumed its blank line, so stop absorbing there.
+    if (lines[endIndex].trim() !== '') {
+      while (endIndex + 1 < lines.length && isHtmlBlockStart(lines[endIndex + 1])) {
+        const nextEnd = findHtmlConstructEnd(lines, endIndex + 1, source);
+        if (nextEnd <= endIndex) break;
+        endIndex = nextEnd;
+        if (lines[endIndex].trim() === '') break;
       }
-      if (endIndex >= lines.length) {
-        endIndex = lines.length - 1;
-      }
-      endIndex = findContiguousHtmlEnd(lines, endIndex);
-      if (endIndex + 1 < lines.length && lines[endIndex + 1].trim() === '') {
-        return endIndex + 1;
-      }
-      return endIndex;
     }
 
-    // Raw HTML blocks (comments etc.) end at their closing marker
-    const rawEnd = findRawHtmlEnd(lines, startIndex);
-    if (rawEnd !== null) {
-      const contiguousEnd = findContiguousHtmlEnd(lines, rawEnd);
-      if (contiguousEnd + 1 < lines.length && lines[contiguousEnd + 1].trim() === '') {
-        return contiguousEnd + 1; // Include the empty line
-      }
-      return contiguousEnd;
+    // Include one trailing blank line, matching the container/raw blocks.
+    if (lines[endIndex].trim() !== '' && endIndex + 1 < lines.length && lines[endIndex + 1].trim() === '') {
+      return endIndex + 1;
     }
-
-    // HTML block ends at empty line or EOF
-    for (let i = startIndex + 1; i < lines.length; i++) {
-      if (lines[i].trim() === '') {
-        return i; // Include the empty line
-      }
-    }
-    return lines.length - 1;
+    return endIndex;
   }
 };
 
@@ -427,6 +413,13 @@ const DETECTORS: BlockDetector[] = [
  */
 export function splitMarkdownIntoBlocksWithLines(markdown: string): BlockWithLine[] {
   const lines = markdown.split('\n');
+  const lineOffsets: number[] = new Array(lines.length);
+  let offset = 0;
+  for (let index = 0; index < lines.length; index++) {
+    lineOffsets[index] = offset;
+    offset += lines[index].length + 1; // +1 for the '\n' removed by split
+  }
+  const source: SplitSource = { markdown, lineOffsets };
   const blocks: BlockWithLine[] = [];
   
   let i = 0;
@@ -444,7 +437,7 @@ export function splitMarkdownIntoBlocksWithLines(markdown: string): BlockWithLin
     let matched = false;
     for (const detector of DETECTORS) {
       if (detector.isStart(lines, i)) {
-        const endIndex = detector.findEnd(lines, i);
+        const endIndex = detector.findEnd(lines, i, source);
         const blockLines = lines.slice(i, endIndex + 1);
         blocks.push({
           content: blockLines.join('\n'),

@@ -362,6 +362,439 @@ describe('markdown-block-splitter', () => {
       const result = splitMarkdownIntoBlocks('#### Title\n\n<div>\n  Text\n</div>\n');
       assert.deepStrictEqual(result, ['#### Title', '<div>\n  Text\n</div>\n']);
     });
+
+    it('should keep a div with blank lines as one block', () => {
+      const markdown = [
+        '<div class="card">',
+        '  <h2>Title</h2>',
+        '',
+        '  <p>Body</p>',
+        '</div>',
+        '',
+        'After'
+      ].join('\n');
+
+      const result = splitMarkdownIntoBlocksWithLines(markdown);
+
+      assert.deepStrictEqual(result, [
+        {
+          content: [
+            '<div class="card">',
+            '  <h2>Title</h2>',
+            '',
+            '  <p>Body</p>',
+            '</div>',
+            ''
+          ].join('\n'),
+          startLine: 0,
+        },
+        {
+          content: 'After',
+          startLine: 6,
+        }
+      ]);
+    });
+
+    it('should keep markdown-looking lines inside html with blank lines as raw html', () => {
+      const markdown = [
+        '<div>',
+        '',
+        '  plain text',
+        '',
+        '</div>',
+        '',
+        'After'
+      ].join('\n');
+
+      const result = splitMarkdownIntoBlocksWithLines(markdown);
+
+      assert.deepStrictEqual(result, [
+        {
+          content: ['<div>', '', '  plain text', '', '</div>', ''].join('\n'),
+          startLine: 0,
+        },
+        {
+          content: 'After',
+          startLine: 6,
+        }
+      ]);
+    });
+
+    it('should keep nested elements with blank lines as one block', () => {
+      const markdown = [
+        '<div title="a > b">',
+        '  <div>',
+        '',
+        '    inner',
+        '  </div>',
+        '</div>',
+        '',
+        'After'
+      ].join('\n');
+
+      const result = splitMarkdownIntoBlocksWithLines(markdown);
+
+      assert.strictEqual(result.length, 2);
+      assert.strictEqual(result[0].startLine, 0);
+      assert.ok(result[0].content.includes('    inner'));
+      assert.ok(result[0].content.trimEnd().endsWith('</div>'));
+      assert.strictEqual(result[1].content, 'After');
+      assert.strictEqual(result[1].startLine, 7);
+    });
+
+    it('should ignore tags inside nested raw-text elements and comments', () => {
+      const markdown = [
+        '<div>',
+        '  <style>',
+        '    .a { color: red; }',
+        '',
+        '    .b { color: blue; }',
+        '  </style>',
+        '  <!-- </div> -->',
+        '',
+        '  <p>ok</p>',
+        '</div>'
+      ].join('\n');
+
+      const result = splitMarkdownIntoBlocks(markdown);
+      assert.deepStrictEqual(result, [markdown]);
+    });
+
+    it('should end a closed html element before a following heading without a blank line', () => {
+      const markdown = '<div>\ncontent\n</div>\n## Heading';
+      const result = splitMarkdownIntoBlocks(markdown);
+      assert.deepStrictEqual(result, ['<div>\ncontent\n</div>', '## Heading']);
+    });
+
+    it('should fall back to a blank-line end when html is never closed', () => {
+      const result = splitMarkdownIntoBlocks('<div>\nline\n\nAfter');
+      assert.deepStrictEqual(result, ['<div>\nline\n', 'After']);
+    });
+  });
+
+  describe('HTML Block Splitting Edge Cases', () => {
+    it('should keep a table with blank lines and indented rows as one block', () => {
+      const markdown = [
+        '<table>',
+        '',
+        '    <tr>',
+        '',
+        '        <td>Hi</td>',
+        '',
+        '    </tr>',
+        '',
+        '</table>',
+        '',
+        'After'
+      ].join('\n');
+
+      const result = splitMarkdownIntoBlocksWithLines(markdown);
+      assert.strictEqual(result.length, 2);
+      assert.strictEqual(result[0].startLine, 0);
+      assert.strictEqual(result[0].content, [
+        '<table>',
+        '',
+        '    <tr>',
+        '',
+        '        <td>Hi</td>',
+        '',
+        '    </tr>',
+        '',
+        '</table>',
+        ''
+      ].join('\n'));
+      assert.strictEqual(result[1].content, 'After');
+      assert.strictEqual(result[1].startLine, 10);
+    });
+
+    it('should keep a table with blank lines and unindented rows as one block', () => {
+      const markdown = '<table>\n\n<tr>\n\n<td>Hi</td>\n\n</tr>\n\n</table>';
+      assert.deepStrictEqual(splitMarkdownIntoBlocks(markdown), [markdown]);
+    });
+
+    it('should keep a style block adjacent to a card with blank lines as one block', () => {
+      const markdown = [
+        '<style>',
+        '.card { color: red; }',
+        '</style>',
+        '<div class="card">',
+        '',
+        '  <p>hi</p>',
+        '',
+        '</div>'
+      ].join('\n');
+
+      assert.deepStrictEqual(splitMarkdownIntoBlocks(markdown), [markdown]);
+    });
+
+    it('should keep a style block and a following card separated by a blank line as separate blocks', () => {
+      const markdown = [
+        '<style>',
+        '.card { color: red; }',
+        '</style>',
+        '',
+        '<div class="card">',
+        '',
+        '  <p>hi</p>',
+        '',
+        '</div>'
+      ].join('\n');
+
+      const result = splitMarkdownIntoBlocksWithLines(markdown);
+      assert.deepStrictEqual(result, [
+        {
+          content: ['<style>', '.card { color: red; }', '</style>', ''].join('\n'),
+          startLine: 0,
+        },
+        {
+          content: ['<div class="card">', '', '  <p>hi</p>', '', '</div>'].join('\n'),
+          startLine: 4,
+        },
+      ]);
+    });
+
+    it('should keep heading, fence, and list syntax inside html with blank lines as raw html', () => {
+      const markdown = [
+        '<div class="note">',
+        '',
+        '# not a heading',
+        '',
+        '```js',
+        'const x = 1;',
+        '```',
+        '',
+        '- not a list',
+        '',
+        '</div>'
+      ].join('\n');
+
+      assert.deepStrictEqual(splitMarkdownIntoBlocks(markdown), [markdown]);
+    });
+
+    it('should tolerate omitted end tags inside a closed html element', () => {
+      const markdown = [
+        '<div>',
+        '  <ul>',
+        '    <li>one',
+        '    <li>two',
+        '  </ul>',
+        '',
+        '  <p>para one',
+        '  <p>para two',
+        '</div>'
+      ].join('\n');
+
+      assert.deepStrictEqual(splitMarkdownIntoBlocks(markdown), [markdown]);
+    });
+
+    it('should ignore closing tags inside attributes, scripts, and textareas', () => {
+      const markdown = [
+        '<div data-x="</div>">',
+        '  <script>',
+        '    if (a < b) { /* </div> */ }',
+        '',
+        '    const s = "</div>";',
+        '  </script>',
+        '  <textarea>',
+        '',
+        '    </div>',
+        '  </textarea>',
+        '</div>'
+      ].join('\n');
+
+      assert.deepStrictEqual(splitMarkdownIntoBlocks(markdown), [markdown]);
+    });
+
+    it('should skip comments and CDATA sections while balancing html', () => {
+      const markdown = [
+        '<div>',
+        '  <!--',
+        '  <p>commented out</p>',
+        '',
+        '  </div>',
+        '  -->',
+        '  <![CDATA[',
+        '    <div>not markup</div>',
+        '  ]]>',
+        '',
+        '  still inside',
+        '</div>'
+      ].join('\n');
+
+      assert.deepStrictEqual(splitMarkdownIntoBlocks(markdown), [markdown]);
+    });
+
+    it('should handle multiline opening tags and case-insensitive closing tags', () => {
+      const markdown = [
+        '<DIV',
+        '  class="card"',
+        '  title="a > b"',
+        '>',
+        '',
+        '  content',
+        '',
+        '</div >',
+        '',
+        'After'
+      ].join('\n');
+
+      const result = splitMarkdownIntoBlocksWithLines(markdown);
+      assert.strictEqual(result.length, 2);
+      assert.strictEqual(result[0].content, [
+        '<DIV',
+        '  class="card"',
+        '  title="a > b"',
+        '>',
+        '',
+        '  content',
+        '',
+        '</div >',
+        ''
+      ].join('\n'));
+      assert.strictEqual(result[1].content, 'After');
+      assert.strictEqual(result[1].startLine, 9);
+    });
+
+    it('should treat whitespace-only lines inside html as blank lines', () => {
+      const markdown = '<div>\n   \n\t\ncontent\n \n</div>';
+      assert.deepStrictEqual(splitMarkdownIntoBlocks(markdown), [markdown]);
+    });
+
+    it('should keep html with blank lines across CRLF line endings as one block', () => {
+      const markdown = ['<div>', '', '<p>a</p>', '', '</div>', '', 'After'].join('\r\n');
+      const result = splitMarkdownIntoBlocksWithLines(markdown);
+      assert.strictEqual(result.length, 2);
+      assert.strictEqual(result[0].content.replace(/\r/g, ''), '<div>\n\n<p>a</p>\n\n</div>\n');
+      assert.strictEqual(result[1].content, 'After');
+      assert.strictEqual(result[1].startLine, 6);
+    });
+
+    it('should end a closed html element before a following plain paragraph without a blank line', () => {
+      const result = splitMarkdownIntoBlocks('<div>\ncontent\n</div>\nAfter');
+      assert.deepStrictEqual(result, ['<div>\ncontent\n</div>', 'After']);
+    });
+
+    it('should keep adjacent sibling html elements without blank line in one block', () => {
+      const markdown = '<div>A</div>\n<div>B</div>';
+      assert.deepStrictEqual(splitMarkdownIntoBlocks(markdown), [markdown]);
+    });
+
+    it('should keep sibling html elements separated by a blank line as separate blocks', () => {
+      assert.deepStrictEqual(
+        splitMarkdownIntoBlocks('<div>A</div>\n\n<div>B</div>'),
+        ['<div>A</div>\n', '<div>B</div>']
+      );
+    });
+
+    it('should fall back to blank-line splitting when nested tags are unbalanced', () => {
+      const result = splitMarkdownIntoBlocks('<div>\n<div>\n</div>\n\nAfter');
+      assert.deepStrictEqual(result, ['<div>\n<div>\n</div>\n', 'After']);
+    });
+
+    it('should ignore stray closing tags inside an otherwise closed root element', () => {
+      const markdown = '<div>\n</span>\n\ncontent\n</div>';
+      assert.deepStrictEqual(splitMarkdownIntoBlocks(markdown), [markdown]);
+    });
+
+    it('should not let an unclosed html element swallow the next html block', () => {
+      const result = splitMarkdownIntoBlocks('<div>\nline\n\n<p>next</p>');
+      assert.deepStrictEqual(result, ['<div>\nline\n', '<p>next</p>']);
+    });
+
+    it('should fall back for void and self-closing root elements', () => {
+      assert.deepStrictEqual(
+        splitMarkdownIntoBlocks('<hr>\n\nAfter'),
+        ['<hr>\n', 'After']
+      );
+      assert.deepStrictEqual(
+        splitMarkdownIntoBlocks('<div />\n\nAfter'),
+        ['<div />\n', 'After']
+      );
+    });
+
+    it('should ignore void and self-closing tags inside an html element', () => {
+      const markdown = [
+        '<div>',
+        '  <br>',
+        '  <img src="x.png">',
+        '  <hr />',
+        '',
+        '  <span>text</span>',
+        '</div>'
+      ].join('\n');
+
+      assert.deepStrictEqual(splitMarkdownIntoBlocks(markdown), [markdown]);
+    });
+
+    it('should keep accurate line numbers across multiple html blocks with blank lines', () => {
+      const markdown = [
+        '<div>',
+        'a',
+        '',
+        'b',
+        '</div>',
+        '',
+        'Middle',
+        '',
+        '<section>',
+        'c',
+        '',
+        'd',
+        '</section>'
+      ].join('\n');
+
+      const result = splitMarkdownIntoBlocksWithLines(markdown);
+      assert.strictEqual(result.length, 3);
+      assert.strictEqual(result[0].startLine, 0);
+      assert.strictEqual(result[1].startLine, 6);
+      assert.strictEqual(result[1].content, 'Middle');
+      assert.strictEqual(result[2].startLine, 8);
+      assert.strictEqual(result[2].content, ['<section>', 'c', '', 'd', '</section>'].join('\n'));
+    });
+
+    it('should keep CDATA and processing-instruction blocks across blank lines', () => {
+      const cdata = '<![CDATA[\n\nfoo\n\n]]>\n\nAfter';
+      assert.deepStrictEqual(splitMarkdownIntoBlocks(cdata), ['<![CDATA[\n\nfoo\n\n]]>\n', 'After']);
+
+      const pi = '<?php\n\n$foo = 1;\n\n?>\n\nAfter';
+      assert.deepStrictEqual(splitMarkdownIntoBlocks(pi), ['<?php\n\n$foo = 1;\n\n?>\n', 'After']);
+    });
+
+    it('should not treat html inside a fenced code block as an html block', () => {
+      const markdown = [
+        '```html',
+        '<div class="card">',
+        '',
+        '  <p>hi</p>',
+        '</div>',
+        '```',
+        '',
+        'After'
+      ].join('\n');
+
+      assert.deepStrictEqual(splitMarkdownIntoBlocks(markdown), [
+        ['```html', '<div class="card">', '', '  <p>hi</p>', '</div>', '```'].join('\n'),
+        'After'
+      ]);
+    });
+
+    it('should not treat inline html tags as block-level html', () => {
+      const result = splitMarkdownIntoBlocks('<span>inline</span>\n\n<span>more</span>');
+      assert.deepStrictEqual(result, ['<span>inline</span>', '<span>more</span>']);
+    });
+
+    it('should keep details with summary and blank lines as one block', () => {
+      const markdown = [
+        '<details>',
+        '  <summary>More</summary>',
+        '',
+        '  <p>Body</p>',
+        '',
+        '</details>'
+      ].join('\n');
+
+      assert.deepStrictEqual(splitMarkdownIntoBlocks(markdown), [markdown]);
+    });
   });
 
   describe('Front Matter', () => {
