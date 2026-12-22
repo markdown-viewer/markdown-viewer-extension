@@ -248,7 +248,9 @@ export function createToolbarManager(options: ToolbarManagerOptions): ToolbarMan
 
       await exportHtmlFlow({
         container: page,
-        filename: exportBaseName() + '.html',
+        // exportToHtml normalizes the extension itself; appending `.html` here
+        // would double it for a filename that already ends with one.
+        filename: exportBaseName(),
         title: document.title || getFilenameFromURL(),
         platform: globalThis.platform,
         onProgress: (completed, total) => {

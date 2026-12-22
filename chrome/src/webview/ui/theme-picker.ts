@@ -1,8 +1,12 @@
-import type { ColorScheme } from '../../../../src/types/theme';
-import type { LayoutScheme } from '../../../../src/utils/theme-to-css';
+import type { ColorScheme, LayoutScheme } from '../../../../src/types/theme';
 import { fetchJSON } from '../../../../src/utils/fetch-utils';
 import Localization from '../../../../src/utils/localization';
 import themeManager from '../../../../src/utils/theme-manager';
+
+/** Layout schemes store font sizes in pt — convert to CSS px before scaling. */
+function previewFontSize(ptSize: string, scale: number): number {
+  return parseFloat(themeManager.ptToPx(ptSize)) * scale;
+}
 
 async function loadPreviews() {
   const themes = await themeManager.getAvailableThemes();
@@ -30,12 +34,19 @@ export function setupThemePicker(onSetTheme: (id: string) => Promise<void>): voi
     picker.style.setProperty('--anchor-center', `${rect.left + rect.width / 2}px`);
   });
 
-  picker.addEventListener('toggle', async () => {
+  async function renderThemeRows(): Promise<void> {
     if (!picker.matches(':popover-open')) return;
     const chinese = Localization.getLocale().startsWith('zh');
     const current = themeManager.getCurrentTheme()?.id;
     previews ??= loadPreviews();
-    const entries = await previews;
+    let entries: Awaited<ReturnType<typeof loadPreviews>>;
+    try {
+      entries = await previews;
+    } catch (error) {
+      // Never cache a rejected load — reopening the picker should retry.
+      previews = undefined;
+      throw error;
+    }
     if (!picker.matches(':popover-open')) return;
     const rows = entries.map(({ theme, color, layout }) => {
       const row = document.createElement('button');
@@ -55,14 +66,14 @@ export function setupThemePicker(onSetTheme: (id: string) => Promise<void>): voi
         background: color.background.page || '#fff',
         color: color.text.primary,
         fontFamily: themeManager.buildFontFamily(body.fontFamily),
-        fontSize: `${parseFloat(layout.body.fontSize) * 0.8}px`,
+        fontSize: `${previewFontSize(layout.body.fontSize, 0.8)}px`,
         lineHeight: String(layout.body.lineHeight),
       });
       sample.style.setProperty('--sample-link', color.accent.link);
       Object.assign(sample.querySelector('b')!.style, {
         fontFamily: themeManager.buildFontFamily(headings.h1?.fontFamily || headings.fontFamily || body.fontFamily),
         fontWeight: headings.h1?.fontWeight || headings.fontWeight || 'bold',
-        fontSize: `${Math.min(19, parseFloat(h1.fontSize) * 0.8)}px`,
+        fontSize: `${Math.min(19, previewFontSize(h1.fontSize, 0.8))}px`,
         textAlign: h1.alignment || 'left',
         color: color.headings?.h1 || color.text.primary,
         marginBottom: `${parseFloat(h1.spacingAfter) * 0.35}px`,
@@ -75,5 +86,11 @@ export function setupThemePicker(onSetTheme: (id: string) => Promise<void>): voi
     });
     picker.replaceChildren(...rows);
     picker.querySelector<HTMLButtonElement>('[aria-pressed="true"]')?.focus();
+  }
+
+  picker.addEventListener('toggle', () => {
+    void renderThemeRows().catch((error) => {
+      console.warn('[ThemePicker] failed to load theme previews:', error);
+    });
   });
 }
