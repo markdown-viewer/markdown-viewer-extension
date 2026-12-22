@@ -3,7 +3,7 @@
  * Handles toolbar initialization and button event handlers
  */
 
-import { getFilenameFromURL, getDocumentFilename, toMarkdownFilename } from '../../../../src/core/document-utils';
+import { getFilenameFromURL, toMarkdownFilename } from '../../../../src/core/document-utils';
 import { deliverFile, documentCannotDownload } from '../../../../src/utils/file-download';
 import { applyZoom as applyZoomCore, exportEpubFlow, exportHtmlFlow } from '../../../../src/core/viewer/viewer-host';
 import { createExportMenu } from '../../../../src/ui/export-menu';
@@ -173,6 +173,11 @@ export function createToolbarManager(options: ToolbarManagerOptions): ToolbarMan
     });
   }
 
+  function exportBaseName(): string {
+    const filename = getSaveTarget?.().filename || getFilenameFromURL();
+    return filename.replace(/\.(md|markdown)$/i, '');
+  }
+
   async function exportDocxFromToolbar(): Promise<void> {
     const downloadBtn = document.getElementById('download-btn') as HTMLButtonElement | null;
     if (!downloadBtn || downloadBtn.disabled) {
@@ -192,7 +197,7 @@ export function createToolbarManager(options: ToolbarManagerOptions): ToolbarMan
       progressUi = beginExportProgress(downloadBtn);
 
       const markdown = rawMarkdown;
-      const filename = getDocumentFilename();
+      const filename = exportBaseName() + '.docx';
       const exportErrorFallback = translate('docx_export_failed_default');
       const result = await docxExporter.exportToDocx(markdown, filename, (completed, total) => {
         progressUi?.update(completed, total);
@@ -242,7 +247,7 @@ export function createToolbarManager(options: ToolbarManagerOptions): ToolbarMan
 
       await exportHtmlFlow({
         container: page,
-        filename: getFilenameFromURL(),
+        filename: exportBaseName() + '.html',
         title: document.title || getFilenameFromURL(),
         platform: globalThis.platform,
         onProgress: (completed, total) => {
@@ -289,7 +294,7 @@ export function createToolbarManager(options: ToolbarManagerOptions): ToolbarMan
 
       await exportEpubFlow({
         container: page,
-        filename: getFilenameFromURL(),
+        filename: exportBaseName(),
         title: document.title || getFilenameFromURL(),
         platform: globalThis.platform,
         onProgress: (completed, total) => {
@@ -776,7 +781,7 @@ export function createToolbarManager(options: ToolbarManagerOptions): ToolbarMan
     }
 
     try {
-      await printElement(contentDiv, document.title || getFilenameFromURL());
+      await printElement(contentDiv, exportBaseName());
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : String(error);
       if (errMsg === PRINT_BLOCKED_BY_SANDBOX) {

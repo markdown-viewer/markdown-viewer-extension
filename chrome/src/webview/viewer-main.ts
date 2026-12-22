@@ -1038,7 +1038,11 @@ export async function initializeViewerMain(options: ViewerMainOptions): Promise<
       const contentIsMarkdown = Boolean(htmlConverted)
         || /\.(md|markdown)$/i.test(getViewerDocumentLocation());
       return {
-        filename: toSaveFilename(getFilenameFromURL(), contentIsMarkdown),
+        filename: toSaveFilename(
+          getFilenameFromURL(),
+          contentIsMarkdown,
+          document.querySelector('#markdown-content h1')?.textContent ?? '',
+        ),
         mimeType: contentIsMarkdown ? 'text/markdown;charset=utf-8' : 'text/plain;charset=utf-8',
       };
     },

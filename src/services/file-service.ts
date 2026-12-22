@@ -130,7 +130,7 @@ export class FileService {
   /**
    * Convert Blob to base64 string
    */
-  private async blobToBase64(blob: Blob): Promise<string> {
+  protected async blobToBase64(blob: Blob): Promise<string> {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onloadend = () => {

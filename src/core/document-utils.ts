@@ -133,9 +133,18 @@ export function toMarkdownFilename(filename: string): string {
  *
  * @param filename - Current document filename (query string already stripped)
  * @param contentIsMarkdown - Whether the saved content is markdown
+ * @param heading - Plain text of the first rendered H1
  */
-export function toSaveFilename(filename: string, contentIsMarkdown: boolean): string {
-  return contentIsMarkdown ? toMarkdownFilename(filename) : filename;
+export function toSaveFilename(filename: string, contentIsMarkdown: boolean, heading = ''): string {
+  if (!contentIsMarkdown) return filename;
+
+  const title = heading.replace(/[\\/:*?"<>|\x00-\x1f]+/g, ' ').replace(/\s+/g, ' ').trim()
+    .replace(/\.(?:slides\.md|markdown|md)$/i, '')
+    .replace(/^\.+|[. ]+$/g, '');
+  if (!title) return toMarkdownFilename(filename);
+
+  const suffix = /\.slides\.md$/i.test(filename) ? '.slides.md' : '.md';
+  return Array.from(title).slice(0, 60).join('').trimEnd() + suffix;
 }
 
 /**
