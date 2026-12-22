@@ -115,6 +115,9 @@ const COLLECT_CSS_JS = `() => {
   return chunks.join('\\n');
 }`;
 
+// The viewer can be interactive before its theme stylesheet has been injected.
+const WAIT_THEME_CSS_JS = `() => document.getElementById('theme-dynamic-style')?.textContent.includes('--md-page-bg')`;
+
 /**
  * Sample the theme background coverage contract in the LIVE page:
  *  - `expected`  — the theme's page background resolved from its CSS variable
@@ -669,6 +672,7 @@ describe('installed Chrome extension (three open modes × full fixture matrix)',
       const target = modeTarget(mode);
       assert.ok(await evalJs(target, `() => document.querySelector('#download-btn').getBoundingClientRect().right <= innerWidth`));
       const readBackground = `() => getComputedStyle(document.querySelector('#markdown-content')).backgroundColor`;
+      await waitFor(target, WAIT_THEME_CSS_JS);
       const originalBackground = await evalJs<string>(target, readBackground);
       await target.click('.toolbar-center #theme-btn');
       const picker = target.locator('#theme-picker');
@@ -730,12 +734,7 @@ describe('installed Chrome extension (three open modes × full fixture matrix)',
         it(`[${mode}] ${label} theme (${themeId}): no white gutter between content and container`, async () => {
           const ctx = (n: string) => `[${mode}/${themeId}] ${n}`;
           await openFixture(mode, 'body-text.md', { themeId });
-          // Theme CSS is injected asynchronously — wait for the dynamic style
-          // that declares --md-page-bg before sampling backgrounds.
-          await waitFor(modeTarget(mode), `() => {
-            const s = document.getElementById('theme-dynamic-style');
-            return Boolean(s && s.textContent.includes('--md-page-bg'));
-          }`);
+          await waitFor(modeTarget(mode), WAIT_THEME_CSS_JS);
           const bg = await evalJs<{ expected: string | null; contentBg: string | null; pageBg: string | null; hasPage: boolean }>(
             modeTarget(mode),
             READ_BG_COVERAGE_JS,
