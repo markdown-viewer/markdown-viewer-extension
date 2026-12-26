@@ -1,9 +1,14 @@
 #!/usr/bin/env node
 
 /**
- * Download custom fonts for mobile app
- * These fonts are too large to commit to git, so we download them on demand
- * Fonts are stored in mobile/build/fonts (build artifacts, gitignored)
+ * Manual font regeneration utility.
+ *
+ * The converted fonts are committed under src/fonts:
+ *   - ZhuqueFangsong-Regular.woff2 (desktop preview fallback + mobile)
+ *   - ComicNeue-Regular.woff2 (mobile Comic Sans fallback)
+ * Builds consume the committed woff2 files directly and never call this
+ * script. Run `node scripts/download-fonts.js` only when refreshing fonts from
+ * their upstream releases (an already-committed woff2 is left untouched).
  */
 
 import fs from 'fs';
@@ -12,7 +17,7 @@ import { execSync } from 'child_process';
 import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const FONTS_DIR = path.join(__dirname, '../mobile/build/fonts');
+const FONTS_DIR = path.join(__dirname, '../src/fonts');
 
 const FONTS = [
   {
@@ -59,10 +64,10 @@ function checkWoff2Compress() {
   }
 }
 
-function processFont(font) {
-  const woff2Path = path.join(FONTS_DIR, font.filename);
-  const ttfPath = path.join(FONTS_DIR, font.ttfFilename);
-  const downloadPath = path.join(FONTS_DIR, font.downloadFilename);
+function processFont(font, fontsDir) {
+  const woff2Path = path.join(fontsDir, font.filename);
+  const ttfPath = path.join(fontsDir, font.ttfFilename);
+  const downloadPath = path.join(fontsDir, font.downloadFilename);
   
   // Check if woff2 already exists
   // If woff2 already exists, accept it
@@ -82,7 +87,7 @@ function processFont(font) {
       if (!fs.existsSync(woff2Path) && checkWoff2Compress()) {
         try {
           console.log(`  ⇄ Converting existing TTF to woff2 for ${font.name}...`);
-          execSync(`woff2_compress "${ttfPath}"`, { cwd: FONTS_DIR, stdio: 'inherit' });
+          execSync(`woff2_compress "${ttfPath}"`, { cwd: fontsDir, stdio: 'inherit' });
           if (fs.existsSync(woff2Path)) {
             const woff2Stats = fs.statSync(woff2Path);
             console.log(`    ✓ Converted to woff2 (${(woff2Stats.size / 1024).toFixed(1)} KB)`);
@@ -116,7 +121,7 @@ function processFont(font) {
     // Extract from zip if needed
     if (font.extractFrom === 'zip') {
       console.log(`    Extracting from zip...`);
-      execSync(`unzip -o "${downloadPath}" "${font.ttfPathInZip}" -d "${FONTS_DIR}"`, { stdio: 'inherit' });
+      execSync(`unzip -o "${downloadPath}" "${font.ttfPathInZip}" -d "${fontsDir}"`, { stdio: 'inherit' });
       // Clean up zip
       fs.unlinkSync(downloadPath);
       
@@ -132,7 +137,7 @@ function processFont(font) {
       }
       
       console.log(`    Converting to woff2...`);
-      execSync(`woff2_compress "${ttfPath}"`, { cwd: FONTS_DIR, stdio: 'inherit' });
+      execSync(`woff2_compress "${ttfPath}"`, { cwd: fontsDir, stdio: 'inherit' });
       
       // Clean up TTF
       if (fs.existsSync(ttfPath)) {
@@ -156,23 +161,16 @@ function processFont(font) {
 
 function main() {
   console.log('📦 Checking custom fonts...\n');
-  
-  // Ensure fonts directory exists
-  if (!fs.existsSync(FONTS_DIR)) {
-    fs.mkdirSync(FONTS_DIR, { recursive: true });
-  }
-  
+
   let allSuccess = true;
-  
   for (const font of FONTS) {
-    const success = processFont(font);
-    if (!success) {
+    if (!processFont(font, FONTS_DIR)) {
       allSuccess = false;
     }
   }
-  
+
   console.log('');
-  
+
   if (allSuccess) {
     console.log('✅ All fonts ready!\n');
   } else {
@@ -181,4 +179,13 @@ function main() {
   }
 }
 
-main();
+const isDirectRun = Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectRun) {
+  // Ensure the cache directory exists for the standalone CLI run
+  if (!fs.existsSync(FONTS_DIR)) {
+    fs.mkdirSync(FONTS_DIR, { recursive: true });
+  }
+  main();
+}

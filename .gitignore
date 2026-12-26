@@ -92,10 +92,11 @@ app.*.symbols
 # Obfuscation related
 app.*.map.json
 
-# Large font files (downloaded on demand)
+# Downloaded font cache (the bundled fonts below are committed)
 src/fonts/*.woff2
 src/fonts/*.ttf
-!src/fonts/.gitkeep
+!src/fonts/ZhuqueFangsong-Regular.woff2
+!src/fonts/ComicNeue-Regular.woff2
 .agent/*
 .agents/*
 

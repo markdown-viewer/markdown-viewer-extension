@@ -66,17 +66,6 @@ async function syncSettingsSchema() {
 }
 
 /**
- * Download custom fonts if not present
- */
-async function downloadFonts() {
-  try {
-    await import('../scripts/download-fonts.js');
-  } catch (error) {
-    console.error('⚠️  Warning: Failed to download fonts:', error.message);
-  }
-}
-
-/**
  * Copy directory recursively
  */
 function copyDirectory(sourceDir, targetDir) {
@@ -333,8 +322,8 @@ function copyResources() {
     console.log('  • fonts (KaTeX)');
   }
 
-  // Copy custom Chinese fonts (Zhuque Fangsong for FangSong fallback)
-  const customFontsDir = 'mobile/build/fonts';
+  // Copy committed fonts (Zhuque Fangsong for FangSong fallback, Comic Neue)
+  const customFontsDir = 'src/fonts';
   if (fs.existsSync(customFontsDir)) {
     const fontsDestDir = `${DIST_DIR}/fonts`;
     if (!fs.existsSync(fontsDestDir)) {
@@ -342,14 +331,14 @@ function copyResources() {
     }
     const fontFiles = fs.readdirSync(customFontsDir);
     for (const file of fontFiles) {
-      if (file.endsWith('.woff2') || file.endsWith('.ttf')) {
+      if (file.endsWith('.woff2')) {
         fs.copyFileSync(
           path.join(customFontsDir, file),
           path.join(fontsDestDir, file)
         );
       }
     }
-    console.log('  • fonts (custom Chinese)');
+    console.log('  • fonts (Zhuque Fangsong, Comic Neue)');
   }
 
   // Create self-contained Slidev Shell HTML (same approach as VS Code build)
@@ -410,9 +399,6 @@ async function main() {
 
   // Sync settings schema (Dart defaults)
   await syncSettingsSchema();
-
-  // Download fonts if needed
-  await downloadFonts();
 
   // Clean build/mobile
   if (fs.existsSync(DIST_DIR)) {
