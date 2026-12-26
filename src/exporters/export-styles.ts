@@ -112,6 +112,23 @@ function stripPreloadHidingRules(css: string): string {
 }
 
 /**
+ * Stylesheet element ids that only exist for the live preview surface and
+ * must never be collected into exported documents:
+ * - markdown-viewer-preload: FOUC hiding for the live viewer
+ * - mv-preview-fonts: preview-only bundled webfont fallback (Zhuque Fangsong,
+ *   see scripts/preview-fonts.js). Exports keep their font stacks unchanged
+ *   and do not embed this font.
+ */
+export const HOST_ONLY_STYLE_IDS: readonly string[] = [
+  'markdown-viewer-preload',
+  'mv-preview-fonts',
+];
+
+export function isHostOnlyStylesheetId(id: string | null | undefined): boolean {
+  return typeof id === 'string' && HOST_ONLY_STYLE_IDS.includes(id);
+}
+
+/**
  * Collect content CSS from every reachable stylesheet plus the dynamically
  * generated theme styles (`theme-dynamic-style`), filtered to the selectors
  * that matter for exported content.
@@ -123,7 +140,7 @@ function collectFilteredCss(keepFontFaces: boolean): string {
   const chunks: string[] = [];
   for (const stylesheet of Array.from(document.styleSheets)) {
     const owner = (stylesheet.ownerNode || null) as HTMLElement | null;
-    if (owner?.id === 'markdown-viewer-preload') {
+    if (isHostOnlyStylesheetId(owner?.id)) {
       continue;
     }
 

@@ -7,6 +7,7 @@
 
 import { Plugin, WorkspaceLeaf, TFile, MarkdownView, Menu, addIcon } from 'obsidian';
 import { MarkdownPreviewView, VIEW_TYPE, ViewerLeafState } from './preview-view';
+import { getEmbeddedAsset } from './embedded-assets';
 import { getFileType } from '../../../src/utils/file-wrapper';
 import { isYamlFilePath } from '../../../src/utils/openapi';
 import { ALL_FORMAT_EXTENSIONS } from '../../../src/types/formats';
@@ -33,6 +34,23 @@ function injectScopedViewStyles(): () => void {
 }
 
 /**
+ * Inject the preview-only bundled webfont (Zhuque Fangsong fallback).
+ * Kept in its own <style id="mv-preview-fonts"> so the export CSS collectors
+ * skip it — exports never embed this font.
+ */
+function injectPreviewFontStyles(): () => void {
+  const css = getEmbeddedAsset('preview-fonts.css') || '';
+  if (!css.includes('@font-face')) {
+    return () => {};
+  }
+  const styleEl = document.createElement('style');
+  styleEl.id = 'mv-preview-fonts';
+  styleEl.textContent = css;
+  document.head.appendChild(styleEl);
+  return () => styleEl.remove();
+}
+
+/**
  * Check if a file is supported for preview.
  * Supports all file types defined in file-wrapper.ts.
  */
@@ -50,6 +68,7 @@ export default class MarkdownViewerPlugin extends Plugin {
 
   async onload() {
     this.register(injectScopedViewStyles());
+    this.register(injectPreviewFontStyles());
 
     // Register non-markdown file extensions so Obsidian recognizes them as files
     try {

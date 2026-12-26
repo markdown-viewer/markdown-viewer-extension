@@ -735,10 +735,11 @@ export async function initializeViewerMain(options: ViewerMainOptions): Promise<
   // inline styles so they don't bleed into the Markdown viewer layout.
   if (htmlConverted) {
     // Remove external stylesheets and <style> blocks, keeping the extension's
-    // own two: the preload style, and ui/styles.css injected by
-    // inject-styles.js — dropping the latter leaves the reading view unstyled
-    // (the injected sheet predates this filter, which only knew the preload).
-    const extensionStyles = new Set(['markdown-viewer-preload', 'mv-content-styles']);
+    // own: the preload style, ui/styles.css injected by inject-styles.js and
+    // the preview-only webfont stylesheet (mv-preview-fonts) — dropping the
+    // content stylesheet leaves the reading view unstyled, and dropping the
+    // webfont brings back the black-body fallback on machines without FangSong.
+    const extensionStyles = new Set(['markdown-viewer-preload', 'mv-content-styles', 'mv-preview-fonts']);
     document.head.querySelectorAll<HTMLElement>('link[rel~="stylesheet"], style').forEach((el) => {
       if (!el.id || !extensionStyles.has(el.id)) {
         el.remove();

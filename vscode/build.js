@@ -14,6 +14,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { execSync } from 'node:child_process';
 import { dagreShimPlugin } from '../scripts/dagre-shim-plugin.js';
+import { previewFontPlugin } from '../scripts/preview-fonts.js';
 import { generateThemeBundles, writeRenderFrame, writeSlidevShell } from '../scripts/shared/panel-assets.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -185,6 +186,24 @@ async function buildWebview() {
     minify: true
   });
 
+  // Preview-only webfont fallback (Zhuque Fangsong). Loaded as its own
+  // stylesheet (id="mv-preview-fonts") so exports never embed it.
+  await build({
+    entryPoints: ['src/ui/preview-fonts.css'],
+    bundle: true,
+    outfile: 'dist/vscode/webview/preview-fonts.css',
+    loader: {
+      '.css': 'css',
+      '.woff2': 'file',
+      '.woff': 'empty',
+      '.ttf': 'empty',
+      '.eot': 'empty'
+    },
+    assetNames: '[name]',
+    minify: true,
+    plugins: [previewFontPlugin()]
+  });
+
   console.log('✅ Webview bundle built');
 }
 
@@ -275,8 +294,15 @@ function copyAssets() {
     console.log('  • toc-panel.css');
   }
 
-  // Note: fonts (ZhuqueFangsong, ComicNeue) are only needed for mobile app
-  // VS Code extension uses system fonts, no need to bundle custom fonts
+  // Preview font assets (ZhuqueFangsong-Regular.woff2) are emitted next to
+  // webview/preview-fonts.css by buildWebview(). Only the license text is
+  // copied here.
+  if (fs.existsSync('src/fonts/OFL-ZhuqueFangsong.txt')) {
+    const licensesDir = path.join(outdir, 'licenses');
+    fs.mkdirSync(licensesDir, { recursive: true });
+    fs.copyFileSync('src/fonts/OFL-ZhuqueFangsong.txt', path.join(licensesDir, 'OFL-ZhuqueFangsong.txt'));
+    console.log('  • licenses/OFL-ZhuqueFangsong.txt');
+  }
 
   // Copy README from vscode directory
   if (fs.existsSync('vscode/README.md')) {

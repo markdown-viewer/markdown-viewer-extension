@@ -45,6 +45,16 @@ describe('Font-config CJK fallback contract', () => {
     }
   });
 
+  it('FangSong keeps the bundled Zhuque Fangsong preview fallback between system FangSong and sans fallbacks', () => {
+    const stack = fontConfig()['FangSong'].webFallback;
+    const zhuqueIndex = stack.indexOf("'Zhuque Fangsong'");
+    assert.ok(zhuqueIndex !== -1, 'Zhuque Fangsong (bundled preview fallback) must stay in the FangSong stack');
+    assert.ok(stack.indexOf('FangSong,') < zhuqueIndex,
+      'system FangSong must be preferred over the bundled fallback');
+    assert.ok(zhuqueIndex < stack.indexOf("'PingFang SC'"),
+      'bundled Zhuque Fangsong must come before the sans-serif PingFang fallback');
+  });
+
   it('CJK fallbacks precede the generic serif keyword', () => {
     const entry = fontConfig()['FangSong'];
     const serifIndex = entry.webFallback.indexOf('serif');

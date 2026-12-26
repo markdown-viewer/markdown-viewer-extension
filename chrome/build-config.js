@@ -4,6 +4,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { dagreShimPlugin } from '../scripts/dagre-shim-plugin.js';
 import { nodeShimPlugin } from '../scripts/node-shim-plugin.js';
+import { previewFontPlugin } from '../scripts/preview-fonts.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(__dirname, '..');
@@ -101,7 +102,9 @@ export const createBuildConfig = (overrides = {}) => {
       'ui/popup/popup': 'chrome/src/popup/popup.ts',
       'ui/workspace/workspace': 'chrome/src/workspace/workspace.ts',
       'ui/workspace/viewer-embed': 'chrome/src/workspace/viewer-embed.ts',
-      'ui/styles': 'src/ui/styles.css'
+      'ui/styles': 'src/ui/styles.css',
+      // Preview-only FangSong fallback webfont (excluded from exports)
+      'ui/preview-fonts': 'src/ui/preview-fonts.css'
     },
     bundle: true,
     outdir: options.outdir,
@@ -133,6 +136,7 @@ export const createBuildConfig = (overrides = {}) => {
     plugins: [
       nodeShimPlugin,
       dagreShimPlugin,
+      previewFontPlugin(),
       // Redirect @markdown-viewer/drawio2svg and draw-uml imports to shims
       // ONLY for files under src/renderers/ — these run in the offscreen render
       // worker where the real libraries are loaded via separate <script> tags.
@@ -171,7 +175,8 @@ export const createBuildConfig = (overrides = {}) => {
                 { src: 'chrome/src/workspace/viewer-embed.html', dest: `${options.outdir}/ui/workspace/viewer-embed.html` },
                 { src: 'chrome/src/workspace/html-preview-sandbox.html', dest: `${options.outdir}/ui/workspace/html-preview-sandbox.html` },
                 { src: 'chrome/src/workspace/dark-preload.js', dest: `${options.outdir}/ui/workspace/dark-preload.js` },
-                { src: 'chrome/src/webview/offscreen-render.html', dest: `${options.outdir}/ui/offscreen-render.html` }
+                { src: 'chrome/src/webview/offscreen-render.html', dest: `${options.outdir}/ui/offscreen-render.html` },
+                { src: 'src/fonts/OFL-ZhuqueFangsong.txt', dest: `${options.outdir}/licenses/OFL-ZhuqueFangsong.txt` }
               ];
 
               fileCopies.push(...copyDirectory('icons', `${options.outdir}/icons`));
@@ -210,25 +215,30 @@ export const createBuildConfig = (overrides = {}) => {
 
               fileCopies.forEach(({ src, dest, log, mergeJson }) => copyFileIfExists(src, dest, log, mergeJson));
 
-              // Fix KaTeX font paths in styles.css
-              // esbuild bundles fonts to dist/ root with relative paths like ./KaTeX_*.woff2
-              // We convert them to absolute Chrome extension URLs so they work in content scripts
+              // Fix font paths in the built CSS files.
+              // esbuild bundles fonts to the extension root with relative paths like
+              // ./KaTeX_*.woff2 / ../ZhuqueFangsong-Regular.woff2. Convert them to
+              // absolute extension URLs so they also work in content-script pages
+              // (ui/styles.css is fetched and inlined as a <style> there, and
+              // ui/preview-fonts.css is injected the same way).
               // __MSG_@@extension_id__ will be resolved by Chrome when CSS is injected
-              const stylesCssSource = `${options.outdir}/ui/styles.css`;
+              const extensionFontUrl = `${options.browserProtocol}://__MSG_@@extension_id__/`;
+              const cssFilesToRewrite = [
+                `${options.outdir}/ui/styles.css`,
+                `${options.outdir}/ui/preview-fonts.css`,
+              ];
 
-              if (fs.existsSync(stylesCssSource)) {
-                let stylesContent = fs.readFileSync(stylesCssSource, 'utf8');
-                // Fix both ./ and ../ paths for KaTeX fonts
-                stylesContent = stylesContent.replace(
-                  /url\("\.\.\/KaTeX_([^"]+)"\)/g,
-                  `url("${options.browserProtocol}://__MSG_@@extension_id__/KaTeX_$1")`
+              for (const cssPath of cssFilesToRewrite) {
+                if (!fs.existsSync(cssPath)) continue;
+                const original = fs.readFileSync(cssPath, 'utf8');
+                const rewritten = original.replace(
+                  /url\("(?:\.\.?\/)?(KaTeX_[^"]+|ZhuqueFangsong-Regular\.woff2)"\)/g,
+                  `url("${extensionFontUrl}$1")`
                 );
-                stylesContent = stylesContent.replace(
-                  /url\("\.\/KaTeX_([^"]+)"\)/g,
-                  `url("${options.browserProtocol}://__MSG_@@extension_id__/KaTeX_$1")`
-                );
-                fs.writeFileSync(stylesCssSource, stylesContent);
-                console.log('📄 Fixed font paths in styles.css');
+                if (rewritten !== original) {
+                  fs.writeFileSync(cssPath, rewritten);
+                  console.log(`📄 Fixed font paths in ${path.basename(cssPath)}`);
+                }
               }
 
               console.log(`✅ Complete extension created in ${options.outdir}/`);

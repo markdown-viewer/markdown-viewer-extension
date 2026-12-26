@@ -34,6 +34,35 @@ function injectContentStyles(): void {
   })();
 }
 
+/**
+ * Inject the preview-only webfont stylesheet (bundled Zhuque Fangsong
+ * fallback). Kept in its own <style id="mv-preview-fonts"> so the export CSS
+ * collectors can skip it — exports never embed this font.
+ */
+function injectPreviewFontStyles(): void {
+  if (document.getElementById('mv-preview-fonts')) {
+    return;
+  }
+  void (async () => {
+    try {
+      const css = await fetch(chrome.runtime.getURL('ui/preview-fonts.css')).then((r) => {
+        if (!r.ok) throw new Error(`Unable to fetch ui/preview-fonts.css (${r.status})`);
+        return r.text();
+      });
+      if (!css.includes('@font-face')) {
+        return;
+      }
+      const style = document.createElement('style');
+      style.id = 'mv-preview-fonts';
+      style.textContent = css;
+      (document.head || document.documentElement).appendChild(style);
+    } catch {
+      // Preview falls back to system fonts when the webfont is unavailable.
+    }
+  })();
+}
+
+injectPreviewFontStyles();
 injectContentStyles();
 
 export {};

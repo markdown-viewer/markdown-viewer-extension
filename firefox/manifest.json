@@ -55,6 +55,7 @@
     {
       "resources": [
         "ui/styles.css",
+        "ui/preview-fonts.css",
         "ui/background.html",
         "core/main.js",
         "core/drawio2svg.js",

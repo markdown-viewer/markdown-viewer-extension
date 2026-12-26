@@ -1126,6 +1126,12 @@ export class MarkdownPreviewPanel {
       vscode.Uri.joinPath(this._extensionUri, 'webview', 'styles.css')
     );
 
+    // Preview-only bundled webfont (Zhuque Fangsong fallback). Its <link>
+    // carries id="mv-preview-fonts" so the export CSS collectors skip it.
+    const previewFontStyleUri = webview.asWebviewUri(
+      vscode.Uri.joinPath(this._extensionUri, 'webview', 'preview-fonts.css')
+    );
+
     // Settings panel styles
     const settingsStyleUri = webview.asWebviewUri(
       vscode.Uri.joinPath(this._extensionUri, 'webview', 'settings-panel.css')
@@ -1153,6 +1159,7 @@ export class MarkdownPreviewPanel {
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline' https://fonts.googleapis.com; script-src 'nonce-${nonce}' 'unsafe-eval' ${webview.cspSource}; img-src ${webview.cspSource} data: https: blob:; font-src ${webview.cspSource} data: https://fonts.gstatic.com; frame-src ${webview.cspSource} 'self' blob:; connect-src ${webview.cspSource} https:;">
   <link rel="stylesheet" href="${styleUri}">
+  <link rel="stylesheet" id="mv-preview-fonts" href="${previewFontStyleUri}">
   <link rel="stylesheet" href="${settingsStyleUri}">
   <link rel="stylesheet" href="${searchStyleUri}">
   <link rel="stylesheet" href="${tocStyleUri}">

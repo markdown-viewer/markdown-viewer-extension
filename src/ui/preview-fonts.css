@@ -1,0 +1,9 @@
+/*
+ * Preview-only webfont fallback (build-time generated).
+ *
+ * Builds that enable the desktop preview fallback pass scripts/preview-fonts.js
+ * `previewFontPlugin()`, which replaces this file with the bundled Zhuque
+ * Fangsong font-face rule. Builds that do not (CLI/mobile) leave it empty —
+ * mobile ships its own copy in mobile/mobile-fonts.css, and exports must never
+ * include the preview font.
+ */

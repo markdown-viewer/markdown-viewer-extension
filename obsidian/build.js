@@ -19,6 +19,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { dagreShimPlugin } from '../scripts/dagre-shim-plugin.js';
 import { scopeCss } from '../scripts/scope-css.js';
+import { previewFontPlugin } from '../scripts/preview-fonts.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(__dirname, '..');
@@ -99,7 +100,10 @@ function collectFiles(rootDir) {
 
 function generateEmbeddedAssetsModuleSource() {
   const webviewDir = path.join(stagingDir, 'webview');
-  const assetFiles = collectFiles(webviewDir);
+  // Font binaries are inlined as data URLs into styles.css / preview-fonts.css
+  // before this point, so they must not be embedded as (corrupted) UTF-8 text.
+  const assetFiles = collectFiles(webviewDir)
+    .filter((filePath) => !/\.(woff2?|ttf|eot)$/i.test(filePath));
   const entries = assetFiles
     .map((filePath) => {
       const relativePath = path.relative(webviewDir, filePath).split(path.sep).join('/');
@@ -226,6 +230,59 @@ async function buildCSS() {
     minify: !process.argv.includes('--dev'),
   });
   console.log('✅ CSS built');
+}
+
+/**
+ * Build the preview-only webfont stylesheet (Zhuque Fangsong fallback).
+ * Inlined as base64 before embedding so the host can inject it as its own
+ * <style id="mv-preview-fonts"> (exports skip it by id).
+ */
+async function buildPreviewFontsCSS() {
+  console.log('📦 Building preview-fonts.css...');
+  await build({
+    entryPoints: [path.join(projectRoot, 'src', 'ui', 'preview-fonts.css')],
+    bundle: true,
+    outfile: path.join(stagingDir, 'webview', 'preview-fonts.css'),
+    loader: {
+      '.css': 'css',
+      '.woff2': 'file',
+      '.woff': 'empty',
+      '.ttf': 'empty',
+      '.eot': 'empty',
+    },
+    assetNames: '[name]',
+    minify: !process.argv.includes('--dev'),
+    plugins: [previewFontPlugin()],
+  });
+  console.log('✅ preview-fonts.css built');
+}
+
+/**
+ * Replace @font-face woff2 url() references with base64 data URLs so a CSS
+ * asset is self-contained once embedded in the plugin bundle / styles.css.
+ * A face whose font file is missing is dropped.
+ */
+function inlineWoff2FontFaces(css, baseDir) {
+  return css.replace(/@font-face\s*\{[^}]*\}/g, (block) => {
+    const urlMatch = block.match(/url\(['"]?\.\/(.*?\.woff2)['"]?\)/);
+    if (!urlMatch) return block;
+    const fontFile = urlMatch[1];
+    const fontPath = path.join(baseDir, fontFile);
+    if (!fs.existsSync(fontPath)) return '';
+    const b64 = fs.readFileSync(fontPath).toString('base64');
+    return block.replace(/url\(['"]?\.\/(.*?\.woff2)['"]?\)\s*(format\([^)]*\))?/, `url("data:font/woff2;base64,${b64}") format("woff2")`);
+  });
+}
+
+/** Inline the preview font stylesheet in staging so embedded assets carry it. */
+function inlinePreviewFontsCss() {
+  const previewCssPath = path.join(stagingDir, 'webview', 'preview-fonts.css');
+  if (!fs.existsSync(previewCssPath)) return;
+  const css = fs.readFileSync(previewCssPath, 'utf8');
+  fs.writeFileSync(
+    previewCssPath,
+    inlineWoff2FontFaces(css, path.join(stagingDir, 'webview')),
+  );
 }
 
 /**
@@ -397,15 +454,7 @@ function copyAssets() {
   if (fs.existsSync(webviewCssPath)) {
     let webviewCss = fs.readFileSync(webviewCssPath, 'utf8');
     // Replace @font-face url() references with base64-embedded data URLs
-    webviewCss = webviewCss.replace(/@font-face\s*\{[^}]*\}/g, (block) => {
-      const urlMatch = block.match(/url\(['"]?\.\/(.*?\.woff2)['"]?\)/);
-      if (!urlMatch) return block;
-      const fontFile = urlMatch[1];
-      const fontPath = path.join(stagingDir, 'webview', fontFile);
-      if (!fs.existsSync(fontPath)) return '';
-      const b64 = fs.readFileSync(fontPath).toString('base64');
-      return block.replace(/url\(['"]?\.\/(.*?\.woff2)['"]?\)\s*(format\([^)]*\))?/, `url("data:font/woff2;base64,${b64}") format("woff2")`);
-    });
+    webviewCss = inlineWoff2FontFaces(webviewCss, path.join(stagingDir, 'webview'));
     sections.push(['/* === Webview Styles === */', webviewCss]);
   }
 
@@ -471,7 +520,9 @@ async function main() {
     // Build all parts
     await buildIframeRenderWorker();
     await buildCSS();
+    await buildPreviewFontsCSS();
     copyAssets();
+    inlinePreviewFontsCss();
     const { moduleSource, fileCount } = generateEmbeddedAssetsModuleSource();
     console.log(`  • embedded assets (${fileCount} files, virtual module)`);
     await buildHost(moduleSource);

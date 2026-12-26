@@ -4,6 +4,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { dagreShimPlugin } from '../scripts/dagre-shim-plugin.js';
 import { nodeShimPlugin } from '../scripts/node-shim-plugin.js';
+import { previewFontPlugin } from '../scripts/preview-fonts.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(__dirname, '..');
@@ -75,7 +76,9 @@ export const createBuildConfig = () => {
       'core/background': 'firefox/src/host/background.ts',
       'ui/popup/popup': 'firefox/src/popup/popup.ts',  // Firefox popup with Firefox platform
       'ui/workspace/viewer-embed': 'chrome/src/workspace/viewer-embed.ts',
-      'ui/styles': 'src/ui/styles.css'
+      'ui/styles': 'src/ui/styles.css',
+      // Preview-only FangSong fallback webfont (excluded from exports)
+      'ui/preview-fonts': 'src/ui/preview-fonts.css'
     },
     bundle: true,
     outdir: 'dist/firefox',
@@ -108,6 +111,7 @@ export const createBuildConfig = () => {
     plugins: [
       nodeShimPlugin,
       dagreShimPlugin,
+      previewFontPlugin(),
       {
         name: 'firefox-viewer-embed-platform-alias',
         setup(build) {
@@ -154,7 +158,8 @@ export const createBuildConfig = () => {
                 { src: 'chrome/src/popup/popup.css', dest: 'dist/firefox/ui/popup/popup.css' },
                 { src: 'firefox/src/host/background.html', dest: 'dist/firefox/ui/background.html', log: '📄 Copied background.html' },
                 { src: 'chrome/src/workspace/viewer-embed.html', dest: 'dist/firefox/ui/workspace/viewer-embed.html' },
-                { src: 'chrome/src/workspace/dark-preload.js', dest: 'dist/firefox/ui/workspace/dark-preload.js' }
+                { src: 'chrome/src/workspace/dark-preload.js', dest: 'dist/firefox/ui/workspace/dark-preload.js' },
+                { src: 'src/fonts/OFL-ZhuqueFangsong.txt', dest: 'dist/firefox/licenses/OFL-ZhuqueFangsong.txt' }
               ];
 
               fileCopies.push(...copyDirectory('icons', 'dist/firefox/icons'));
@@ -187,22 +192,27 @@ export const createBuildConfig = () => {
 
               fileCopies.forEach(({ src, dest, log }) => copyFileIfExists(src, dest, log));
 
-              // Fix KaTeX font paths in styles.css for Firefox
-              const stylesCssSource = 'dist/firefox/ui/styles.css';
+              // Fix font paths in the built CSS files (Firefox uses moz-extension://).
+              // ui/styles.css is fetched/inlined by the content scripts, and
+              // ui/preview-fonts.css is injected the same way for preview-only
+              // webfonts (never included in exports).
+              const extensionFontUrl = 'moz-extension://__MSG_@@extension_id__/';
+              const cssFilesToRewrite = [
+                'dist/firefox/ui/styles.css',
+                'dist/firefox/ui/preview-fonts.css',
+              ];
 
-              if (fs.existsSync(stylesCssSource)) {
-                let stylesContent = fs.readFileSync(stylesCssSource, 'utf8');
-                // Firefox uses moz-extension:// protocol
-                stylesContent = stylesContent.replace(
-                  /url\("\.\.\/KaTeX_([^"]+)"\)/g,
-                  'url("moz-extension://__MSG_@@extension_id__/KaTeX_$1")'
+              for (const cssPath of cssFilesToRewrite) {
+                if (!fs.existsSync(cssPath)) continue;
+                const original = fs.readFileSync(cssPath, 'utf8');
+                const rewritten = original.replace(
+                  /url\("(?:\.\.?\/)?(KaTeX_[^"]+|ZhuqueFangsong-Regular\.woff2)"\)/g,
+                  `url("${extensionFontUrl}$1")`
                 );
-                stylesContent = stylesContent.replace(
-                  /url\("\.\/KaTeX_([^"]+)"\)/g,
-                  'url("moz-extension://__MSG_@@extension_id__/KaTeX_$1")'
-                );
-                fs.writeFileSync(stylesCssSource, stylesContent);
-                console.log('📄 Fixed font paths in styles.css for Firefox');
+                if (rewritten !== original) {
+                  fs.writeFileSync(cssPath, rewritten);
+                  console.log(`📄 Fixed font paths in ${path.basename(cssPath)} for Firefox`);
+                }
               }
 
               console.log('✅ Complete extension created in dist/firefox/');

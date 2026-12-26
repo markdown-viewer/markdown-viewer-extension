@@ -101,7 +101,7 @@ const COLLECT_CSS_JS = `() => {
   const chunks = [];
   for (const ss of Array.from(document.styleSheets)) {
     const owner = ss.ownerNode;
-    if (owner && owner.id === 'markdown-viewer-preload') continue;
+    if (owner && (owner.id === 'markdown-viewer-preload' || owner.id === 'mv-preview-fonts')) continue;
     try {
       const text = Array.from(ss.cssRules)
         .filter((r) => (r.type === 1 && shouldKeep(r.selectorText)) || r.type === 5 /* FONT_FACE_RULE */)

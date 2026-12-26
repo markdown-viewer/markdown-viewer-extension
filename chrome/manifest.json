@@ -48,6 +48,7 @@
     {
       "resources": [
         "ui/styles.css",
+        "ui/preview-fonts.css",
         "ui/offscreen-render.html",
         "icons/icon16.png",
         "core/main.js",
