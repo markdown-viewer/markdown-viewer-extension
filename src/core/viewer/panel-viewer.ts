@@ -31,6 +31,13 @@ export interface PanelViewerOptions {
   container: HTMLElement;
   /** Scroll container (defaults to the content container). */
   scrollContainer?: HTMLElement;
+  /**
+   * When false, an absent `scrollContainer` means document/window scrolling
+   * instead of falling back to the content container itself. <markdown-viewer>
+   * elements pass false so host-page scrolling works when no scrollable
+   * ancestor exists.
+   */
+  useContainerAsFallback?: boolean;
   platform: PlatformAPI;
   renderer: PluginRenderer;
   translate: TranslateFn;
@@ -90,7 +97,7 @@ export interface PanelViewerOptions {
 export interface PanelViewerUpdateOptions {
   /** Explicit document key (defaults to the filename). */
   documentKey?: string;
-  /** Scroll to this 1-based line after rendering. */
+  /** Scroll to this 0-based source line after rendering. */
   scrollLine?: number;
   /** Force a full re-render even when the document key is unchanged. */
   forceRender?: boolean;
@@ -108,6 +115,8 @@ export interface PanelViewerController {
   updateContent(content: string, filename: string, options?: PanelViewerUpdateOptions): Promise<void>;
   switchTheme(themeId: string): Promise<void>;
   setScrollLine(line: number): void;
+  scrollToLine(line: number, options?: { topOffset?: number; behavior?: ScrollBehavior }): boolean;
+  setScrollContainer(scrollContainer?: HTMLElement): void;
   scrollToAnchor(anchor: string): void;
   getCurrentLine(): number | null;
   destroy(): void;
@@ -117,6 +126,7 @@ export function createPanelViewer(options: PanelViewerOptions): PanelViewerContr
   const {
     container,
     scrollContainer,
+    useContainerAsFallback = true,
     platform,
     renderer,
     translate,
@@ -140,7 +150,7 @@ export function createPanelViewer(options: PanelViewerOptions): PanelViewerContr
 
   const mountedViewer = createMountedViewer({
     container,
-    scrollContainer: scrollContainer ?? container,
+    scrollContainer: useContainerAsFallback ? (scrollContainer ?? container) : scrollContainer,
     platform,
     renderer,
     translate,
@@ -241,6 +251,12 @@ export function createPanelViewer(options: PanelViewerOptions): PanelViewerContr
     },
     setScrollLine(line) {
       mountedViewer.setScrollLine(line);
+    },
+    scrollToLine(line, options) {
+      return mountedViewer.scrollToLine(line, options);
+    },
+    setScrollContainer(nextScrollContainer) {
+      mountedViewer.setScrollContainer(nextScrollContainer);
     },
     scrollToAnchor(anchor) {
       mountedViewer.scrollToAnchor(anchor);

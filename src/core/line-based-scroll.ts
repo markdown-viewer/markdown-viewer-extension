@@ -437,20 +437,28 @@ export function scrollToLine(
   options: ScrollOptions
 ): boolean {
   const { behavior = 'auto' } = options;
-  
-  // Special case: line <= 0 means scroll to top
-  if (line <= 0) {
+  const topOffset = options.topOffset ?? 0;
+
+  // Plain "scroll to top" keeps the legacy zero position. When a top offset is
+  // requested (host sticky chrome), line 0 must still go through block geometry
+  // so the first block lands below that offset instead of being pinned to the
+  // viewport top.
+  if (line <= 0 && topOffset <= 0) {
     scrollToPosition(0, behavior, options.scrollContainer);
     return true;
   }
 
   const geometries = collectBlockGeometries(options.container, options.scrollContainer);
   if (geometries.length > 0) {
-    const top = getGeometryScrollTop(geometries, line, options.topOffset ?? 0);
+    const top = getGeometryScrollTop(geometries, Math.max(0, line), topOffset);
     if (top !== null) {
       scrollToPosition(top, behavior, options.scrollContainer);
       return true;
     }
+  }
+  if (line <= 0) {
+    scrollToPosition(0, behavior, options.scrollContainer);
+    return true;
   }
   
   // If no lineMapper, can't scroll to line
@@ -480,6 +488,10 @@ export function scrollToLine(
 export interface ScrollSyncController {
   /** Set target line from source (e.g., editor or restore) */
   setTargetLine(line: number): void;
+  /** Scroll to a source line with per-call geometry options and suppress echo reporting. */
+  scrollToLine(line: number, options?: { topOffset?: number; behavior?: ScrollBehavior }): boolean;
+  /** Re-bind scroll listeners to a different scroll container (undefined = window). */
+  setScrollContainer(scrollContainer?: HTMLElement): void;
   /** Get current scroll position as line number */
   getCurrentLine(): number | null;
   /** Notify that a streaming chunk is done — attempts scroll if not yet settled */
@@ -553,6 +565,7 @@ export function createScrollSyncController(options: ScrollSyncControllerOptions)
 
   let mutationObserver: MutationObserver | null = null;
   let inputTarget: EventTarget | null = null;
+  let attachedScrollTarget: EventTarget | null = null;
 
   const scrollOptions: ScrollOptions = {
     container,
@@ -629,19 +642,22 @@ export function createScrollSyncController(options: ScrollSyncControllerOptions)
     handleUserScroll();
   };
 
-  const scrollEventTarget: EventTarget = (scrollContainer ?? window) as EventTarget;
+  const scrollEventTarget = (): EventTarget =>
+    ((scrollOptions.scrollContainer ?? window) as EventTarget);
 
   const setupListeners = (): void => {
-    scrollEventTarget.addEventListener('scroll', handleScroll, { passive: true });
+    const target = scrollEventTarget();
+    attachedScrollTarget = target;
+    target.addEventListener('scroll', handleScroll, { passive: true });
 
     if (
       typeof window !== 'undefined'
       && typeof window.addEventListener === 'function'
-      && window !== scrollEventTarget
+      && window !== target
     ) {
       inputTarget = window;
     } else {
-      inputTarget = scrollEventTarget;
+      inputTarget = target;
     }
 
     if (inputTarget) {
@@ -665,7 +681,10 @@ export function createScrollSyncController(options: ScrollSyncControllerOptions)
   };
 
   const removeListeners = (): void => {
-    scrollEventTarget.removeEventListener('scroll', handleScroll);
+    if (attachedScrollTarget) {
+      attachedScrollTarget.removeEventListener('scroll', handleScroll);
+      attachedScrollTarget = null;
+    }
 
     if (inputTarget) {
       for (const eventName of ['wheel', 'pointerdown', 'touchstart', 'keydown']) {
@@ -686,6 +705,31 @@ export function createScrollSyncController(options: ScrollSyncControllerOptions)
       scrollSettled = false;
       if (doScroll(line)) {
         scrollSettled = true;
+      }
+    },
+
+    scrollToLine(line: number, lineOptions?: { topOffset?: number; behavior?: ScrollBehavior }): boolean {
+      targetLine = line;
+      const result = scrollToLine(line, getLineMapper(), {
+        ...scrollOptions,
+        behavior: lineOptions?.behavior ?? 'auto',
+        topOffset: lineOptions?.topOffset ?? scrollOptions.topOffset ?? 0,
+      });
+      if (result) {
+        scrollSettled = true;
+        programmaticScrollUntilMs = Date.now() + PROGRAMMATIC_SUPPRESS_MS;
+      }
+      return result;
+    },
+
+    setScrollContainer(nextScrollContainer?: HTMLElement): void {
+      if ((scrollOptions.scrollContainer ?? null) === (nextScrollContainer ?? null)) {
+        return;
+      }
+      scrollOptions.scrollContainer = nextScrollContainer;
+      if (started && !disposed) {
+        removeListeners();
+        setupListeners();
       }
     },
 

@@ -185,6 +185,8 @@ export interface MountedViewerOptions {
 export interface MountedViewerController extends MountedViewer {
   render(markdown: string, options?: MountedViewerRenderOptions): Promise<void>;
   setScrollLine(line: number): void;
+  scrollToLine(line: number, options?: { topOffset?: number; behavior?: ScrollBehavior }): boolean;
+  setScrollContainer(scrollContainer?: HTMLElement): void;
   getCurrentLine(): number | null;
   setZoomLevel(zoomLevel: number): void;
   getZoomLevel(): number;
@@ -243,6 +245,7 @@ export function createMountedViewer(options: MountedViewerOptions): MountedViewe
   };
   let currentMarkdown = '';
   let zoomLevel = initialZoomLevel;
+  let activeScrollContainer = scrollContainer;
 
   const scrollController = options.scrollController ?? createScrollSyncController({
     container,
@@ -325,6 +328,13 @@ export function createMountedViewer(options: MountedViewerOptions): MountedViewe
     setScrollLine(line: number) {
       scrollController.setTargetLine(line);
     },
+    scrollToLine(line: number, lineOptions?: { topOffset?: number; behavior?: ScrollBehavior }): boolean {
+      return scrollController.scrollToLine(line, lineOptions);
+    },
+    setScrollContainer(nextScrollContainer?: HTMLElement): void {
+      activeScrollContainer = nextScrollContainer;
+      scrollController.setScrollContainer(nextScrollContainer);
+    },
     getCurrentLine(): number | null {
       return scrollController.getCurrentLine();
     },
@@ -335,7 +345,7 @@ export function createMountedViewer(options: MountedViewerOptions): MountedViewe
       return zoomLevel;
     },
     scrollToAnchor(anchor: string): boolean {
-      return scrollToAnchor(anchor, container, scrollContainer);
+      return scrollToAnchor(anchor, container, activeScrollContainer);
     },
     async switchTheme(themeId: string): Promise<void> {
       if (!applyTheme) return;

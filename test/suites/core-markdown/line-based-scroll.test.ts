@@ -342,4 +342,69 @@ describe('line-based scroll fractional geometry mapping', () => {
       }
     });
   });
+
+  it('scrolls with per-call topOffset and rebinds the scroll container listeners', () => {
+    withPaddingStyle(() => {
+      const harness = createGeometryHarness();
+      const controller = createScrollSyncController({
+        container: harness.container,
+        scrollContainer: harness.scrollContainer,
+        getLineMapper: () => harness.mapper,
+      });
+      controller.start();
+      try {
+        assert.equal(controller.scrollToLine(4, { topOffset: 20 }), true);
+        assertClose(harness.scrollController.scrollTop, 175);
+
+        const listeners = new Set<() => void>();
+        const scrollCalls: number[] = [];
+        const nextContainer = {
+          scrollTop: 0,
+          getBoundingClientRect() {
+            return { top: 0, left: 0, width: 600, height: 600 };
+          },
+          scrollTo(options: { top: number }) {
+            scrollCalls.push(options.top);
+            nextContainer.scrollTop = options.top;
+          },
+          addEventListener(type: string, listener: () => void) {
+            if (type === 'scroll') listeners.add(listener);
+          },
+          removeEventListener(type: string, listener: () => void) {
+            if (type === 'scroll') listeners.delete(listener);
+          },
+        };
+
+        controller.setScrollContainer(nextContainer as unknown as HTMLElement);
+        assert.equal(harness.scrollController.scrollTop, 175, 'old container must not be scrolled after rebind');
+        controller.scrollToLine(8);
+        assert.equal(scrollCalls.length, 1, 'rebound container must receive the programmatic scroll');
+
+        controller.dispose();
+        assert.equal(listeners.size, 0, 'dispose must detach listeners from the rebound container');
+      } finally {
+        controller.dispose();
+      }
+    });
+  });
+
+  it('honors topOffset when locating line 0', () => {
+    withPaddingStyle(() => {
+      const harness = createGeometryHarness();
+      const options = {
+        container: harness.container,
+        scrollContainer: harness.scrollContainer,
+      };
+
+      harness.scrollController.scrollTop = 0;
+      assert.equal(scrollToLine(0, harness.mapper, { ...options, topOffset: 20 }), true);
+      // b0 contentTop = 50 → 50 - 20 = 30 when a top offset is requested.
+      assertClose(harness.scrollController.scrollTop, 30);
+
+      harness.scrollController.scrollTop = 0;
+      assert.equal(scrollToLine(0, harness.mapper, options), true);
+      // Plain line 0 without offset keeps the legacy scroll-to-top behavior.
+      assertClose(harness.scrollController.scrollTop, 0);
+    });
+  });
 });
