@@ -7,24 +7,29 @@ import { createViewerSession } from '../core/viewer/viewer-session';
 import type {
   ViewerDocumentDescriptor,
   ViewerPersistedState,
-  ViewerResolvedMode,
 } from '../core/viewer/viewer-session-contract';
 import { createViewerSurfacePort } from '../core/viewer/viewer-surface-port';
-import { escapeHtml } from '../core/markdown-utils';
+import { splitMarkdownIntoBlocksWithLines } from '../core/markdown-block-splitter';
 import themeManager from '../utils/theme-manager';
 import { loadAndApplyTheme } from '../utils/theme-to-css';
-import { getWebExtensionApi } from '../utils/platform-info';
-import { createTocManager } from '../../chrome/src/webview/ui/toc-manager';
 import type { PluginRenderer, PlatformAPI } from '../types';
-import { createViewerIframeHostBridge } from './iframe-viewer-host';
-import { anchorDownloadFile } from '../utils/file-download';
 
-const OBSERVED_ATTRIBUTES = ['value', 'scroll-line', 'mode'] as const;
+const OBSERVED_ATTRIBUTES = ['value', 'scroll-line', 'mode', 'scroll-container'] as const;
 const RENDER_REQUEST_EVENT = 'mv:render-request';
 const ANCHOR_REQUEST_EVENT = 'mv:scroll-to-anchor-request';
 const EXPORT_REQUEST_EVENT = 'mv:export-request';
+const LOCATE_REQUEST_EVENT = 'mv:locate-request';
+const CLEAR_LOCATE_REQUEST_EVENT = 'mv:clear-locate-request';
 const RESPONSE_EVENT = 'mv:response';
 const ELEMENT_BASE_STYLE_ID = 'mdv-element-base-style';
+const LOCATE_HIT_ATTRIBUTE = 'data-mv-locate-hit';
+const LOCATE_LINE_ATTRIBUTE = 'data-mv-locate-line';
+const LOCATE_END_LINE_ATTRIBUTE = 'data-mv-locate-end-line';
+// Removed elements keep their runtime (and rendered DOM) for a short grace
+// window so an intra-page move / SPA reparent preserves content without a
+// re-render; controllers are destroyed afterwards to avoid retaining scroll
+// listeners indefinitely.
+const ELEMENT_DISCONNECT_CLEANUP_MS = 1000;
 
 type MarkdownViewerRuntimeMode = 'inline' | 'iframe';
 
@@ -55,6 +60,46 @@ export interface MarkdownViewerExportOptions {
   title?: string;
 }
 
+export interface MarkdownViewerLocateOptions {
+  /** End source line (0-based, inclusive); defaults to the start line. */
+  endLine?: number;
+  /** Scroll animation; defaults to 'auto'. */
+  behavior?: 'auto' | 'smooth';
+  /** Show hit highlight; defaults to true. */
+  highlight?: boolean;
+  /** Pixels reserved above the target (e.g. host sticky toolbar); defaults to 0. */
+  topOffset?: number;
+  /** Max ms to wait for rendering/blocks; defaults to 10000. */
+  timeoutMs?: number;
+}
+
+export type MarkdownViewerLocateNotFoundReason =
+  | 'line-out-of-range'
+  | 'hidden-block'
+  | 'no-block'
+  | 'block-not-rendered'
+  | 'timeout'
+  | 'scroll-container-not-found'
+  | 'cancelled';
+
+export type MarkdownViewerLocateResult =
+  | {
+      status: 'located';
+      line: number;
+      endLine: number;
+      /** Block containing the start line; equals blockIds[0]. */
+      blockId: string;
+      /** Every visible block intersecting [line, endLine]. */
+      blockIds: string[];
+      /** First version returns 'block'; 'line' is a future refinement. */
+      precision: 'block' | 'line';
+    }
+  | {
+      status: 'not-found';
+      line: number;
+      reason: MarkdownViewerLocateNotFoundReason;
+    };
+
 interface MarkdownViewerExportRequestDetail extends MarkdownViewerExportOptions {
   requestId?: string;
   format?: string;
@@ -72,12 +117,24 @@ interface MarkdownViewerBridgeRequestDetail {
   anchor?: string;
 }
 
+interface MarkdownViewerLocateRequestDetail {
+  requestId?: string;
+  line?: number;
+  options?: MarkdownViewerLocateOptions;
+}
+
 export interface MarkdownViewerElementRuntimeController {
   render(markdown: string): Promise<void>;
   switchTheme(themeId: string): Promise<void>;
   scrollToAnchor(anchor: string): void;
   getCurrentLine(): number | null;
   setScrollLine(line: number): void;
+  locateLine(line: number, options?: MarkdownViewerLocateOptions): Promise<MarkdownViewerLocateResult>;
+  clearLocate(): void;
+  /** Re-resolve the scroll container after `scroll-container` changes. */
+  refreshScrollContainer(): void;
+  /** Re-sync the selected theme after an offline period / reconnect. */
+  refreshTheme(): void;
   /** Run an export command (docx | epub | html | pdf | save). */
   export(format: MarkdownViewerExportFormat, options?: MarkdownViewerExportOptions): Promise<void>;
   destroy(): void;
@@ -124,7 +181,8 @@ export function bindThemeSyncFromSettingsBroadcast(
     if (key === 'themeId' && typeof value === 'string') {
       controllers.forEach((controller, element) => {
         if (!element.isConnected) {
-          controllers.delete(element);
+          // Keep the controller attached so reconnecting the element preserves
+          // its rendered DOM instead of attaching a second runtime.
           return;
         }
         void controller.switchTheme(value).catch((error) => {
@@ -136,7 +194,6 @@ export function bindThemeSyncFromSettingsBroadcast(
       if (currentTheme) {
         controllers.forEach((controller, element) => {
           if (!element.isConnected) {
-            controllers.delete(element);
             return;
           }
           void controller.switchTheme(currentTheme.id).catch((error) => {
@@ -148,12 +205,19 @@ export function bindThemeSyncFromSettingsBroadcast(
   });
 }
 
-function dispatchBridgeResponse(target: HTMLElement, requestId: string | undefined, ok: boolean, error?: unknown): void {
+function dispatchBridgeResponse(
+  target: HTMLElement,
+  requestId: string | undefined,
+  ok: boolean,
+  error?: unknown,
+  result?: unknown,
+): void {
   target.dispatchEvent(new CustomEvent(RESPONSE_EVENT, {
     detail: {
       requestId,
       ok,
       error: error instanceof Error ? error.message : (error ? String(error) : undefined),
+      result,
     },
     bubbles: true,
     composed: true,
@@ -172,6 +236,24 @@ markdown-viewer {
   position: relative;
 }
 
+/* Locate hit highlight (locateLine). Uses the active theme tokens (with
+   light/dark fallbacks) so it follows theme switches instead of a fixed
+   color; the element renders in the host page light DOM. */
+markdown-viewer .md-block[data-mv-locate-hit="true"] {
+  position: relative;
+  border-radius: 6px;
+  outline: 2px solid var(--md-accent, var(--color-theme-accent, #f59e0b));
+  outline-offset: 3px;
+  background-color: var(--md-accent-bg, var(--color-theme-accent-bg, rgba(245, 158, 11, 0.14)));
+  box-shadow: 0 0 0 4px var(--md-accent-subtle, rgba(245, 158, 11, 0.2));
+}
+
+:root.dark markdown-viewer .md-block[data-mv-locate-hit="true"] {
+  outline-color: var(--md-accent, #fbbf24);
+  background-color: var(--md-accent-bg, rgba(251, 191, 36, 0.16));
+  box-shadow: 0 0 0 4px var(--md-accent-subtle, rgba(251, 191, 36, 0.24));
+}
+
 /* Embedded layout (no toolbar, no card, TOC docked in the container) lives
    in the shared stylesheet under .mv-embed — attachMarkdownViewerElementRuntime
    adds that class to the element. This style only covers the element box
@@ -184,15 +266,36 @@ function hasRenderableContent(markdown: string): boolean {
   return markdown.trim().length > 0;
 }
 
-function resolveRuntimeMode(target: HTMLElement): MarkdownViewerRuntimeMode {
-  const requestedMode = target.getAttribute('mode');
-  if (requestedMode === 'inline' || requestedMode === 'iframe') {
-    return requestedMode;
-  }
+interface ScrollContainerResolution {
+  container?: HTMLElement;
+  invalidSelector: boolean;
+  selector?: string | null;
+}
 
-  const existingMarkdownContent = document.getElementById('markdown-content');
-  const canUseIframeEmbed = !existingMarkdownContent || existingMarkdownContent === target;
-  return canUseIframeEmbed ? 'iframe' : 'inline';
+function findNearestScrollableAncestor(element: HTMLElement): HTMLElement | undefined {
+  let ancestor = element.parentElement;
+  while (ancestor && ancestor !== document.body && ancestor !== document.documentElement) {
+    const style = typeof getComputedStyle === 'function' ? getComputedStyle(ancestor) : null;
+    const overflowY = style?.overflowY;
+    if (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') {
+      return ancestor;
+    }
+    ancestor = ancestor.parentElement;
+  }
+  return undefined;
+}
+
+function parseLineNumber(raw: string | null): number | null {
+  if (raw === null) return null;
+  const value = Number.parseFloat(raw);
+  return Number.isFinite(value) ? value : null;
+}
+
+function isFrontmatterSourceBlock(content: string, startLine: number): boolean {
+  if (startLine !== 0) return false;
+  const lines = content.split('\n');
+  if (lines.length < 2) return false;
+  return lines[0].trim() === '---' && lines[lines.length - 1].trim() === '---';
 }
 
 export function attachMarkdownViewerElementRuntime(
@@ -226,287 +329,54 @@ export function attachMarkdownViewerElementRuntime(
   };
 
   let container = target.querySelector(':scope > .markdown-viewer-content') as HTMLDivElement | null;
-  let scrollContainer: HTMLElement | null = target.closest('#markdown-wrapper') as HTMLElement | null;
-  let generateTOC = async (): Promise<void> => {};
-  let updateActiveTocItem = (): void => {};
-  const tocManager = createTocManager(
-    (state) => saveElementState(state as Record<string, unknown>),
-    async () => getElementState(),
-    false,
-  );
-  generateTOC = tocManager.generateTOC;
-  updateActiveTocItem = tocManager.updateActiveTocItem;
-  const runtimeMode = resolveRuntimeMode(target);
+  // Inline elements do not render a TOC (toc-manager.ts addresses
+  // #markdown-wrapper / #table-of-contents / #markdown-content with
+  // document-wide id lookups, which must never touch a host page's nodes or
+  // another element's nodes when multiple elements or same-name ids exist).
 
-  // HTML element mode: host the full reader in an iframe, instead of rebuilding
-  // toolbar/toc logic in this runtime.
-  if (runtimeMode === 'iframe') {
-    const webExtensionApi = getWebExtensionApi();
-    const frameId = target.id ? `mdv-frame-${target.id}` : 'mdv-frame';
-    let frame = target.querySelector(`:scope > iframe#${CSS.escape(frameId)}`) as HTMLIFrameElement | null;
-
-    if (!frame) {
-      target.innerHTML = '';
-      frame = document.createElement('iframe');
-      frame.id = frameId;
-      frame.style.display = 'block';
-      frame.style.width = '100%';
-      frame.style.height = 'min(78vh, 880px)';
-      frame.style.border = '0';
-      frame.style.borderRadius = '10px';
-      frame.style.background = 'transparent';
-      frame.src = webExtensionApi.runtime.getURL('ui/workspace/viewer-embed.html') + '?embed=1';
-      target.appendChild(frame);
-    }
-
-    let frameReady = false;
-    let currentValue = target.getAttribute('value') ?? '';
-    const frameHostBridge = createViewerIframeHostBridge((message) => {
-      postToFrame(message);
-    });
-
-    interface PendingIframeExport {
-      resolve: () => void;
-      reject: (error: Error) => void;
-      dispatchResponse: (ok: boolean, error?: string) => void;
-      timer: ReturnType<typeof setTimeout>;
-    }
-    const pendingIframeExports = new Map<string, PendingIframeExport>();
-
-    const setFrameVisible = (visible: boolean): void => {
-      if (!frame) return;
-      frame.style.display = visible ? 'block' : 'none';
-    };
-    setFrameVisible(false);
-
-    const postToFrame = (data: unknown): void => {
-      if (!frame || !frame.contentWindow || !frameReady) {
-        return;
-      }
-      frame.contentWindow.postMessage(data, '*');
-    };
-
-    const syncUi = (): void => {
-      frameHostBridge.syncHostUi({
-        containerMode: 'panel',
-      });
-    };
-
-    const syncRender = (targetLine?: number): void => {
-      frameHostBridge.syncDocument({
-        documentKey: 'inline',
-        content: currentValue,
-        filename: 'inline.md',
-        fileDir: '',
-        codeView: false,
-        targetLine,
-      });
-    };
-
-    const onFrameMessage = (event: MessageEvent): void => {
-      if (!frame || event.source !== frame.contentWindow) return;
-      if (!event.data || typeof event.data !== 'object') return;
-      const data = event.data as { type?: string };
-      if (data.type === 'VIEWER_READY') {
-        frameReady = true;
-        frameHostBridge.reset();
-        syncUi();
-        const shouldShow = hasRenderableContent(currentValue);
-        setFrameVisible(shouldShow);
-        if (shouldShow) {
-          const rawLine = target.getAttribute('scroll-line');
-          const line = rawLine ? Number.parseFloat(rawLine) : Number.NaN;
-          syncRender(Number.isFinite(line) ? line : undefined);
-        }
-        return;
-      }
-      if (data.type === 'VIEWER_RENDERED') {
-        setFrameVisible(hasRenderableContent(currentValue));
-        return;
-      }
-      if (data.type === 'EXPORT_RESULT') {
-        const detail = data as { requestId?: string; ok?: boolean; error?: string };
-        const requestId = detail.requestId;
-        if (!requestId) {
-          return;
-        }
-        const pending = pendingIframeExports.get(requestId);
-        if (pending) {
-          clearTimeout(pending.timer);
-          pendingIframeExports.delete(requestId);
-          pending.dispatchResponse(Boolean(detail.ok), detail.error);
-          if (detail.ok) {
-            pending.resolve();
-          } else {
-            pending.reject(new Error(detail.error || 'Export failed'));
-          }
-        }
-        return;
-      }
-      if (data.type === 'VIEWER_SCROLL_LINE_CHANGED') {
-        const detail = data as { line?: unknown };
-        const line = typeof detail.line === 'number' && Number.isFinite(detail.line) ? detail.line : null;
-        if (line === null) {
-          return;
-        }
-        target.setAttribute('data-mv-current-line', String(line));
-        target.dispatchEvent(new CustomEvent('scrolllinechange', {
-          detail: { line },
-          bubbles: true,
-          composed: true,
-        }));
-        return;
-      }
-      // The framed viewer cannot download from inside its own frame, so it
-      // hands the file over and this page writes it.
-      if (data.type === 'SAVE_FILE') {
-        const detail = data as { filename?: unknown; mimeType?: unknown; content?: unknown; encoding?: unknown };
-        if (typeof detail.filename !== 'string' || !detail.filename) return;
-        if (typeof detail.content !== 'string') return;
-        anchorDownloadFile({
-          filename: detail.filename,
-          mimeType: typeof detail.mimeType === 'string' && detail.mimeType ? detail.mimeType : 'text/plain;charset=utf-8',
-          content: detail.content,
-          encoding: detail.encoding === 'base64' ? 'base64' : 'text',
-        });
-      }
-    };
-    window.addEventListener('message', onFrameMessage);
-
-    const runIframeExport = (
-      format: MarkdownViewerExportFormat,
-      options: MarkdownViewerExportOptions | undefined,
-      requestId: string,
-      dispatchResponse: (ok: boolean, error?: string) => void,
-    ): Promise<void> => {
-      return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          pendingIframeExports.delete(requestId);
-          const error = new Error('Export timed out: the embedded viewer did not respond');
-          dispatchResponse(false, error.message);
-          reject(error);
-        }, 60000);
-        pendingIframeExports.set(requestId, {
-          resolve,
-          reject,
-          dispatchResponse,
-          timer,
-        });
-        frameHostBridge.requestExport({
-          format,
-          requestId,
-          filename: options?.filename,
-          title: options?.title,
-        });
-      });
-    };
-
-    const iframeExportDocument = (
-      format: MarkdownViewerExportFormat,
-      options?: MarkdownViewerExportOptions,
-      requestId?: string,
-    ): Promise<void> => {
-      const exportId = requestId || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-      const dispatchResponse = (ok: boolean, error?: string): void => {
-        if (!requestId) {
-          return;
-        }
-        dispatchBridgeResponse(target, requestId, ok, error);
-      };
-      return runIframeExport(format, options, exportId, dispatchResponse);
-    };
-
-    const onExportRequest = (event: Event): void => {
-      const detail = (event as CustomEvent<MarkdownViewerExportRequestDetail>).detail ?? {};
-      const format = normalizeExportFormat(detail.format);
-      if (!format) {
-        dispatchBridgeResponse(
-          target,
-          detail.requestId,
-          false,
-          `Unsupported export format: ${String(detail.format)}`,
-        );
-        return;
-      }
-      void iframeExportDocument(format, detail, detail.requestId).catch(() => {
-        // Failure already reported via dispatchResponse above.
-      });
-    };
-    target.addEventListener(EXPORT_REQUEST_EVENT, onExportRequest as EventListener);
-
-    const attributeObserver = new MutationObserver((mutations) => {
-      for (const mutation of mutations) {
-        if (mutation.type !== 'attributes') continue;
-        const name = mutation.attributeName;
-        if (name === 'value') {
-          currentValue = target.getAttribute('value') ?? '';
-          const shouldShow = hasRenderableContent(currentValue);
-          setFrameVisible(shouldShow);
-          const rawLine = target.getAttribute('scroll-line');
-          const line = rawLine ? Number.parseInt(rawLine, 10) : Number.NaN;
-          syncRender(Number.isFinite(line) ? line : undefined);
-          continue;
-        }
-        if (name === 'scroll-line') {
-          const rawLine = target.getAttribute('scroll-line');
-          if (!rawLine) continue;
-          const line = Number.parseInt(rawLine, 10);
-          if (Number.isFinite(line)) {
-            frameHostBridge.syncHostNavigation({ line });
-          }
-          continue;
-        }
-      }
-    });
-    attributeObserver.observe(target, {
-      attributes: true,
-      attributeFilter: ['value', 'scroll-line'],
-    });
-
-    return {
-      async render(markdown: string): Promise<void> {
-        currentValue = markdown;
-        const shouldShow = hasRenderableContent(currentValue);
-        setFrameVisible(shouldShow);
-        const rawLine = target.getAttribute('scroll-line');
-        const line = rawLine ? Number.parseInt(rawLine, 10) : Number.NaN;
-        syncRender(Number.isFinite(line) ? line : undefined);
-      },
-      async switchTheme(themeId: string): Promise<void> {
-        const resolvedThemeId = await resolveThemeId(themeId);
-        frameHostBridge.syncHostUi({ themeId: resolvedThemeId });
-      },
-      scrollToAnchor(anchor: string): void {
-        frameHostBridge.syncHostNavigation({ anchor });
-      },
-      getCurrentLine(): number | null {
-        return null;
-      },
-      setScrollLine(): void {
-        const rawLine = target.getAttribute('scroll-line');
-        if (!rawLine) {
-          return;
-        }
-        const line = Number.parseInt(rawLine, 10);
-        if (Number.isFinite(line)) {
-          frameHostBridge.syncHostNavigation({ line });
-        }
-      },
-      export(format: MarkdownViewerExportFormat, options?: MarkdownViewerExportOptions): Promise<void> {
-        return iframeExportDocument(format, options);
-      },
-      destroy(): void {
-        window.removeEventListener('message', onFrameMessage);
-        attributeObserver.disconnect();
-        target.removeEventListener(EXPORT_REQUEST_EVENT, onExportRequest as EventListener);
-        for (const pending of pendingIframeExports.values()) {
-          clearTimeout(pending.timer);
-          pending.reject(new Error('markdown-viewer element destroyed before export completed'));
-        }
-        pendingIframeExports.clear();
-      },
-    };
+  let warnedModeDeprecation = false;
+  const warnModeDeprecated = (): void => {
+    if (warnedModeDeprecation) return;
+    warnedModeDeprecation = true;
+    console.warn('[markdown-viewer] mode="iframe" is deprecated; rendering inline instead.');
+  };
+  if (target.getAttribute('mode') === 'iframe') {
+    warnModeDeprecated();
   }
+
+  const resolveScrollContainer = (): ScrollContainerResolution => {
+    const rawSelector = target.getAttribute('scroll-container');
+    const selector = rawSelector && rawSelector.trim() ? rawSelector.trim() : null;
+    if (selector) {
+      let found: Element | null = null;
+      try {
+        found = document.querySelector(selector);
+      } catch {
+        found = null;
+      }
+      if (found instanceof HTMLElement) {
+        return { container: found, invalidSelector: false, selector };
+      }
+      return { container: undefined, invalidSelector: true, selector };
+    }
+    return {
+      container: findNearestScrollableAncestor(target),
+      invalidSelector: false,
+      selector: null,
+    };
+  };
+
+  let warnedInvalidSelector: string | null = null;
+  const initialResolution = resolveScrollContainer();
+  if (initialResolution.invalidSelector && initialResolution.selector) {
+    warnedInvalidSelector = initialResolution.selector;
+    console.warn(
+      `[markdown-viewer] scroll-container selector not found: ${initialResolution.selector}; falling back to auto detection`,
+    );
+  }
+  const initialScrollContainer = initialResolution.invalidSelector
+    ? findNearestScrollableAncestor(target)
+    : initialResolution.container;
 
   if (!container) {
     container = document.createElement('div');
@@ -521,55 +391,22 @@ export function attachMarkdownViewerElementRuntime(
     container.id = 'markdown-content';
   }
 
-  if (!container) {
-    throw new Error('[element-runtime] markdown-content container not found after shell init');
-  }
-
-  const getMountedReaderRoot = (): HTMLElement => {
-    const shell = target.querySelector(':scope > #page-shell') as HTMLElement | null;
-    return shell ?? container;
-  };
-
   const setMountedReaderVisible = (visible: boolean): void => {
-    const root = getMountedReaderRoot();
-    root.style.display = visible ? '' : 'none';
+    container.style.display = visible ? '' : 'none';
   };
 
   setMountedReaderVisible(false);
 
-  const applyUiAttributes = (): void => {
-    const pageHeader = target.querySelector('#page-header') as HTMLElement | null;
-    const tocDiv = target.querySelector('#table-of-contents') as HTMLElement | null;
-    const overlayDiv = target.querySelector('#toc-overlay') as HTMLElement | null;
-
-    if (pageHeader) {
-      pageHeader.style.display = '';
-    }
-
-    if (tocDiv) {
-      tocDiv.classList.remove('floating');
-    }
-
-    if (overlayDiv) {
-      overlayDiv.classList.add('hidden');
-    }
-
-  };
-
   const panelViewer = createPanelViewer({
     container,
-    scrollContainer: scrollContainer ?? undefined,
+    scrollContainer: initialScrollContainer,
+    useContainerAsFallback: false,
     platform,
     renderer,
     translate,
     // The element manages its own scroll-line attribute; no fileState
     // persistence under a shared key (multiple elements on one page).
     persistScroll: false,
-    onHeadings: () => {
-      void generateTOC().then(() => {
-        updateActiveTocItem();
-      });
-    },
     onScrollLineChange: (line) => {
       void viewerAssembler.reportCurrentLine(line);
       target.setAttribute('data-mv-current-line', String(line));
@@ -578,11 +415,51 @@ export function attachMarkdownViewerElementRuntime(
         bubbles: true,
         composed: true,
       }));
-      updateActiveTocItem();
     },
     applyTheme: (themeId) => loadAndApplyTheme(themeId),
     saveTheme: (themeId) => themeManager.saveSelectedTheme(themeId),
   });
+
+  let appliedScrollContainer: HTMLElement | undefined = initialScrollContainer;
+  const applyResolvedScrollContainer = (warnOnInvalid = true): ScrollContainerResolution => {
+    const resolution = resolveScrollContainer();
+    const effective = resolution.invalidSelector
+      ? findNearestScrollableAncestor(target)
+      : resolution.container;
+    if (effective !== appliedScrollContainer) {
+      appliedScrollContainer = effective;
+      panelViewer.setScrollContainer(effective);
+    }
+    if (resolution.invalidSelector && resolution.selector) {
+      if (target.isConnected && warnOnInvalid && warnedInvalidSelector !== resolution.selector) {
+        warnedInvalidSelector = resolution.selector;
+        console.warn(
+          `[markdown-viewer] scroll-container selector not found: ${resolution.selector}; falling back to auto detection`,
+        );
+      }
+    } else {
+      warnedInvalidSelector = null;
+    }
+    return resolution;
+  };
+
+  const clearLocateMarkers = (): void => {
+    const hitBlocks = container.querySelectorAll<HTMLElement>(
+      `.md-block[${LOCATE_HIT_ATTRIBUTE}], .md-block[${LOCATE_LINE_ATTRIBUTE}], .md-block[${LOCATE_END_LINE_ATTRIBUTE}]`,
+    );
+    hitBlocks.forEach((block) => {
+      block.removeAttribute(LOCATE_HIT_ATTRIBUTE);
+      block.removeAttribute(LOCATE_LINE_ATTRIBUTE);
+      block.removeAttribute(LOCATE_END_LINE_ATTRIBUTE);
+    });
+  };
+
+  let activeLocateCancel: (() => void) | null = null;
+  const invalidateActiveLocate = (): void => {
+    const cancel = activeLocateCancel;
+    activeLocateCancel = null;
+    cancel?.();
+  };
 
   const mapElementStateToPersistedState = (state: Record<string, unknown>): ViewerPersistedState => {
     const persistedState: ViewerPersistedState = {};
@@ -621,32 +498,6 @@ export function attachMarkdownViewerElementRuntime(
     }
 
     return nextState;
-  };
-
-  const applyResolvedModePresentation = (resolvedMode: ViewerResolvedMode, tocVisible: boolean): void => {
-    const tocDiv = target.querySelector('#table-of-contents') as HTMLElement | null;
-    const overlayDiv = target.querySelector('#toc-overlay') as HTMLElement | null;
-    const readerRoot = getMountedReaderRoot();
-
-    if (resolvedMode !== 'rendered') {
-      if (tocDiv) {
-        tocDiv.classList.add('hidden');
-        tocDiv.style.display = 'none';
-      }
-      overlayDiv?.classList.add('hidden');
-      readerRoot.classList.add('toc-hidden');
-      return;
-    }
-
-    if (tocDiv?.style.display === 'none') {
-      overlayDiv?.classList.add('hidden');
-      readerRoot.classList.add('toc-hidden');
-      return;
-    }
-
-    tocDiv?.classList.toggle('hidden', !tocVisible);
-    readerRoot.classList.toggle('toc-hidden', !tocVisible);
-    overlayDiv?.classList.add('hidden');
   };
 
   // Style-gated first reveal. The filtered content CSS (#mv-content-styles,
@@ -693,16 +544,18 @@ export function attachMarkdownViewerElementRuntime(
       } else {
         await panelViewer.openDocument(effect.renderModel.markdown, 'document.md', update);
       }
-      await generateTOC();
-      applyUiAttributes();
-      updateActiveTocItem();
     },
     applyTheme: async (themeId) => {
+      // Theme rerenders are tracked as in-flight work (see switchTheme), so a
+      // pending locate waits for them instead of being cancelled. Old markers
+      // are cleared here as a rerender may reuse DOM nodes.
+      clearLocateMarkers();
       const resolvedThemeId = await resolveThemeId(themeId);
       await panelViewer.switchTheme(resolvedThemeId);
     },
-    applyPresentation: (effect) => {
-      applyResolvedModePresentation(effect.resolvedMode, effect.tocVisible);
+    applyPresentation: () => {
+      // Inline elements have no built-in TOC or shell UI to present; content
+      // visibility is managed by setMountedReaderVisible() in render().
     },
     readCurrentLine: () => panelViewer.getCurrentLine(),
     scrollToLine: (line) => {
@@ -728,6 +581,10 @@ export function attachMarkdownViewerElementRuntime(
 
   let currentValue = '';
   let hasOpenedDocument = false;
+  const inFlightRenders = new Set<Promise<void>>();
+  let renderRunSeq = 0;
+  let latestRenderRunId = 0;
+  let lastCompletedRenderMarkdown: string | undefined;
 
   const buildElementDocumentDescriptor = (): ViewerDocumentDescriptor => ({
     documentKey: target.id || 'markdown-viewer-element',
@@ -739,47 +596,313 @@ export function attachMarkdownViewerElementRuntime(
   });
 
   const render = async (markdown: string): Promise<void> => {
+    invalidateActiveLocate();
+    clearLocateMarkers();
     currentValue = markdown;
-    if (!hasOpenedDocument) {
-      const persistedState = mapElementStateToPersistedState(await getElementState());
-      await viewerAssembler.openDocument({
-        document: buildElementDocumentDescriptor(),
-        content: markdown,
-        persistedState,
-        targetLine: typeof persistedState.scrollLine === 'number' ? persistedState.scrollLine : undefined,
-      });
-      hasOpenedDocument = true;
-      return;
-    }
+    // Remember the last rendered source on the element so a runtime rebuilt
+    // after the disconnect cleanup window can restore content that was set via
+    // render() without a `value` attribute (DOM alone has no source text).
+    const renderedStore = target as unknown as {
+      __mdvRenderedMarkdown?: string;
+      __mdvRenderedValueAttr?: string | null;
+    };
+    renderedStore.__mdvRenderedMarkdown = markdown;
+    renderedStore.__mdvRenderedValueAttr = target.getAttribute('value');
+    const runId = ++renderRunSeq;
+    latestRenderRunId = runId;
+    const task = (async () => {
+      if (!hasOpenedDocument) {
+        const persistedState = mapElementStateToPersistedState(await getElementState());
+        await viewerAssembler.openDocument({
+          document: buildElementDocumentDescriptor(),
+          content: markdown,
+          persistedState,
+          targetLine: typeof persistedState.scrollLine === 'number' ? persistedState.scrollLine : undefined,
+        });
+        hasOpenedDocument = true;
+        return;
+      }
 
-    const targetLineAttr = target.getAttribute('scroll-line');
-    const targetLine = targetLineAttr ? Number.parseFloat(targetLineAttr) : Number.NaN;
-    await viewerAssembler.updateContent(markdown, Number.isFinite(targetLine) ? targetLine : undefined);
+      const targetLine = parseLineNumber(target.getAttribute('scroll-line')) ?? undefined;
+      await viewerAssembler.updateContent(markdown, targetLine);
+    })();
+    inFlightRenders.add(task);
+    try {
+      await task;
+    } finally {
+      inFlightRenders.delete(task);
+      if (runId === latestRenderRunId) {
+        lastCompletedRenderMarkdown = markdown;
+      }
+    }
   };
 
-  const switchTheme = async (themeId: string): Promise<void> => {
-    const resolvedThemeId = await resolveThemeId(themeId);
-    // No-op when the resolved theme is already active AND its CSS is actually
-    // in the DOM: skip the full apply+rerender cycle. The attach-time
-    // switchTheme('') would otherwise re-render (forceRender) concurrently
-    // with the initial render and race it — the aborted initial render could
-    // still append its footnote section into the re-render's container (see
-    // viewer-controller abort guards). The CSS-tag check keeps the guard
-    // honest: if the styles were somehow removed, re-apply instead of leaving
-    // the page unstyled.
-    if (themeManager.getCurrentTheme()?.id === resolvedThemeId
-      && document.getElementById('theme-dynamic-style')) {
-      return;
-    }
-    await viewerAssembler.setTheme(resolvedThemeId);
+  const switchTheme = (themeId: string): Promise<void> => {
+    const task = (async () => {
+      const resolvedThemeId = await resolveThemeId(themeId);
+      // No-op when the resolved theme is already active AND its CSS is actually
+      // in the DOM: skip the full apply+rerender cycle. The attach-time
+      // switchTheme('') would otherwise re-render (forceRender) concurrently
+      // with the initial render and race it — the aborted initial render could
+      // still append its footnote section into the re-render's container (see
+      // viewer-controller abort guards). The CSS-tag check keeps the guard
+      // honest: if the styles were somehow removed, re-apply instead of leaving
+      // the page unstyled.
+      if (themeManager.getCurrentTheme()?.id === resolvedThemeId
+        && document.getElementById('theme-dynamic-style')) {
+        return;
+      }
+      await viewerAssembler.setTheme(resolvedThemeId);
+    })();
+    inFlightRenders.add(task);
+    return task.finally(() => {
+      inFlightRenders.delete(task);
+    });
+  };
+
+  const refreshTheme = (): void => {
+    void switchTheme('').catch((error) => {
+      console.error('[element-runtime] theme refresh after reconnect failed', error);
+    });
   };
 
   const scrollToAnchor = (anchor: string): void => {
+    applyResolvedScrollContainer(true);
     void viewerAssembler.requestAnchor(anchor);
   };
 
   const setScrollLine = (line: number): void => {
+    applyResolvedScrollContainer(true);
     void viewerAssembler.requestTargetLine(line);
+  };
+
+  interface SourceBlockRange {
+    startLine: number;
+    endLine: number;
+    frontmatter: boolean;
+  }
+
+  const getSourceBlocks = (markdown: string): SourceBlockRange[] => {
+    return splitMarkdownIntoBlocksWithLines(markdown).map((block) => {
+      const lineCount = Math.max(block.content.split('\n').length, 1);
+      return {
+        startLine: block.startLine,
+        endLine: block.startLine + lineCount - 1,
+        frontmatter: isFrontmatterSourceBlock(block.content, block.startLine),
+      };
+    });
+  };
+
+  const findRenderedBlockByStartLine = (startLine: number): HTMLElement | null => {
+    const candidates = container.querySelectorAll<HTMLElement>('.md-block[data-block-id][data-line]');
+    for (const candidate of Array.from(candidates)) {
+      if (Number(candidate.getAttribute('data-line')) === startLine) {
+        return candidate;
+      }
+    }
+    return null;
+  };
+
+  const hasPendingPlaceholdersBefore = (line: number): boolean => {
+    const blocks = container.querySelectorAll<HTMLElement>('.md-block[data-line]');
+    for (const block of Array.from(blocks)) {
+      const blockLine = Number(block.getAttribute('data-line'));
+      if (!Number.isFinite(blockLine) || blockLine > line) continue;
+      if (block.querySelector('.async-placeholder')) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const locateLine = (
+    line: number,
+    options?: MarkdownViewerLocateOptions,
+  ): Promise<MarkdownViewerLocateResult> => {
+    invalidateActiveLocate();
+    // A new locate request must drop the previous hit immediately — including
+    // when validation/waiting fails later — so no stale markers survive on any
+    // not-found path or with highlight:false.
+    clearLocateMarkers();
+    // Hosts often set `value` and call locateLine in the same task, before the
+    // MutationObserver microtask starts the render. Start it before registering
+    // this locate so render()'s own invalidation cannot cancel the new request.
+    const valueAttr = target.getAttribute('value');
+    if (typeof valueAttr === 'string' && valueAttr !== currentValue) {
+      void render(valueAttr).catch(() => undefined);
+    }
+    return new Promise<MarkdownViewerLocateResult>((resolve) => {
+      let settled = false;
+      let cancelled = false;
+      let resolveCancel: (() => void) | null = null;
+      const cancelPromise = new Promise<void>((res) => {
+        resolveCancel = res;
+      });
+      let cancel: () => void = () => undefined;
+
+      const finish = (result: MarkdownViewerLocateResult): void => {
+        if (settled) return;
+        settled = true;
+        if (activeLocateCancel === cancel) {
+          activeLocateCancel = null;
+        }
+        resolve(result);
+      };
+
+      cancel = (): void => {
+        if (cancelled) return;
+        cancelled = true;
+        resolveCancel?.();
+        finish({ status: 'not-found', line, reason: 'cancelled' });
+      };
+      activeLocateCancel = cancel;
+
+      void (async () => {
+        if (!Number.isInteger(line) || line < 0) {
+          finish({ status: 'not-found', line, reason: 'line-out-of-range' });
+          return;
+        }
+
+        const source = currentValue;
+        const totalLines = source.split('\n').length;
+        if (line >= totalLines) {
+          finish({ status: 'not-found', line, reason: 'line-out-of-range' });
+          return;
+        }
+
+        let endLine: number;
+        if (options?.endLine === undefined) {
+          endLine = line;
+        } else if (!Number.isInteger(options.endLine) || options.endLine < line) {
+          finish({ status: 'not-found', line, reason: 'line-out-of-range' });
+          return;
+        } else {
+          endLine = Math.min(options.endLine, totalLines - 1);
+        }
+
+        if (applyResolvedScrollContainer(true).invalidSelector) {
+          finish({ status: 'not-found', line, reason: 'scroll-container-not-found' });
+          return;
+        }
+
+        const sourceBlocks = getSourceBlocks(source);
+        const startBlock = sourceBlocks.find(
+          (block) => line >= block.startLine && line <= block.endLine,
+        );
+        if (!startBlock) {
+          finish({ status: 'not-found', line, reason: 'no-block' });
+          return;
+        }
+        const intersectingBlocks = sourceBlocks.filter(
+          (block) => block.startLine <= endLine && block.endLine >= line,
+        );
+
+        const timeoutMs = typeof options?.timeoutMs === 'number'
+          && Number.isFinite(options.timeoutMs)
+          && options.timeoutMs > 0
+          ? options.timeoutMs
+          : 10000;
+        const deadline = Date.now() + timeoutMs;
+        const sleep = (ms: number): Promise<void> => new Promise((res) => setTimeout(res, ms));
+
+        while (!cancelled) {
+          if (inFlightRenders.size > 0) {
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) {
+              finish({ status: 'not-found', line, reason: 'timeout' });
+              return;
+            }
+            const waits: Promise<unknown>[] = [sleep(Math.min(25, remaining)), cancelPromise];
+            for (const renderPromise of inFlightRenders) {
+              waits.push(renderPromise.catch(() => undefined));
+            }
+            await Promise.race(waits);
+            continue;
+          }
+
+          const startDom = findRenderedBlockByStartLine(startBlock.startLine);
+          const allIntersectingPresent = intersectingBlocks.every(
+            (block) => findRenderedBlockByStartLine(block.startLine) !== null,
+          );
+          const placeholdersPending = hasPendingPlaceholdersBefore(line);
+          if (startDom && allIntersectingPresent && !placeholdersPending) {
+            break;
+          }
+
+          // Never report block-not-rendered while async content is still
+          // pending or while no completed render exists for the current
+          // markdown (a queued/streaming render may not have registered in
+          // inFlightRenders yet). Keep waiting/retrying until timeoutMs.
+          if (placeholdersPending || lastCompletedRenderMarkdown !== currentValue) {
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) {
+              finish({ status: 'not-found', line, reason: 'timeout' });
+              return;
+            }
+            await Promise.race([sleep(Math.min(25, remaining)), cancelPromise]);
+            continue;
+          }
+
+          if (startBlock.frontmatter && !startDom) {
+            finish({ status: 'not-found', line, reason: 'hidden-block' });
+            return;
+          }
+          finish({ status: 'not-found', line, reason: 'block-not-rendered' });
+          return;
+        }
+        if (cancelled) return;
+
+        const hitBlocks: Array<{ block: SourceBlockRange; element: HTMLElement }> = [];
+        for (const block of intersectingBlocks) {
+          const element = findRenderedBlockByStartLine(block.startLine);
+          if (element) {
+            hitBlocks.push({ block, element });
+          }
+        }
+        if (hitBlocks.length === 0) {
+          finish({ status: 'not-found', line, reason: 'block-not-rendered' });
+          return;
+        }
+
+        const scrolled = panelViewer.scrollToLine(line, {
+          topOffset: options?.topOffset,
+          behavior: options?.behavior ?? 'auto',
+        });
+        if (!scrolled) {
+          finish({ status: 'not-found', line, reason: 'block-not-rendered' });
+          return;
+        }
+
+        clearLocateMarkers();
+        if (options?.highlight !== false) {
+          for (const { block, element } of hitBlocks) {
+            element.setAttribute(LOCATE_HIT_ATTRIBUTE, 'true');
+            element.setAttribute(LOCATE_LINE_ATTRIBUTE, String(block.startLine));
+            element.setAttribute(
+              LOCATE_END_LINE_ATTRIBUTE,
+              String(Math.min(block.endLine, endLine)),
+            );
+          }
+        }
+
+        const blockIds = hitBlocks.map(({ block, element }) =>
+          element.getAttribute('data-block-id') || `line-${block.startLine}`,
+        );
+        finish({
+          status: 'located',
+          line,
+          endLine,
+          blockId: blockIds[0],
+          blockIds,
+          precision: 'block',
+        });
+      })();
+    });
+  };
+
+  const clearLocate = (): void => {
+    invalidateActiveLocate();
+    clearLocateMarkers();
   };
 
   const runInlineExport = async (
@@ -836,40 +959,38 @@ export function attachMarkdownViewerElementRuntime(
   };
   target.addEventListener(EXPORT_REQUEST_EVENT, onExportRequest as EventListener);
 
-  const toggleTocBtn = target.querySelector('#toggle-toc-btn') as HTMLButtonElement | null;
-  if (toggleTocBtn) {
-    toggleTocBtn.addEventListener('click', () => {
-      const tocDiv = target.querySelector('#table-of-contents') as HTMLElement | null;
-      if (!tocDiv || tocDiv.style.display === 'none') {
-        return;
-      }
-      const nextVisible = tocDiv.classList.contains('hidden');
-      void viewerAssembler.setTocVisibility(nextVisible);
-    });
-  }
-
   const applyCurrentAttributes = (): void => {
     const valueAttr = target.getAttribute('value');
-    if (typeof valueAttr === 'string' && valueAttr !== currentValue) {
-      void render(valueAttr);
+    const stored = target as unknown as {
+      __mdvRenderedMarkdown?: string;
+      __mdvRenderedValueAttr?: string | null;
+    };
+    const storedMarkdown = stored.__mdvRenderedMarkdown;
+    const storedValueAttr = stored.__mdvRenderedValueAttr ?? null;
+    // render() content is the freshest source when the value attribute has not
+    // changed since; if the host updated value while detached, that explicit
+    // attribute wins over the previous render.
+    const valueAttrChanged = typeof storedMarkdown === 'string' && valueAttr !== storedValueAttr;
+    let initialContent: string | null = null;
+    if (typeof storedMarkdown === 'string') {
+      initialContent = valueAttrChanged && typeof valueAttr === 'string' ? valueAttr : storedMarkdown;
+    } else if (typeof valueAttr === 'string') {
+      initialContent = valueAttr;
+    }
+    if (typeof initialContent === 'string' && initialContent !== currentValue) {
+      void render(initialContent);
     }
 
-    const scrollLineAttr = target.getAttribute('scroll-line');
-    if (scrollLineAttr) {
-      const line = Number.parseFloat(scrollLineAttr);
-      if (Number.isFinite(line)) {
-        setScrollLine(line);
-      }
+    const scrollLine = parseLineNumber(target.getAttribute('scroll-line'));
+    if (scrollLine !== null) {
+      setScrollLine(scrollLine);
     }
-
-    applyUiAttributes();
   };
 
   const attributeObserver = new MutationObserver((mutations) => {
     for (const mutation of mutations) {
       if (mutation.type !== 'attributes') continue;
       const name = mutation.attributeName;
-      const nextValue = name ? target.getAttribute(name) : null;
       if (name === 'value') {
         const value = target.getAttribute('value') ?? '';
         if (value !== currentValue) {
@@ -878,11 +999,19 @@ export function attachMarkdownViewerElementRuntime(
         continue;
       }
       if (name === 'scroll-line') {
-        const rawLine = target.getAttribute('scroll-line');
-        if (!rawLine) continue;
-        const line = Number.parseFloat(rawLine);
-        if (Number.isFinite(line)) {
+        const line = parseLineNumber(target.getAttribute('scroll-line'));
+        if (line !== null) {
           setScrollLine(line);
+        }
+        continue;
+      }
+      if (name === 'scroll-container') {
+        applyResolvedScrollContainer(true);
+        continue;
+      }
+      if (name === 'mode') {
+        if (target.getAttribute('mode') === 'iframe') {
+          warnModeDeprecated();
         }
         continue;
       }
@@ -910,8 +1039,24 @@ export function attachMarkdownViewerElementRuntime(
     }
   };
 
+  const onLocateRequest = (event: Event): void => {
+    const detail = (event as CustomEvent<MarkdownViewerLocateRequestDetail>).detail ?? {};
+    const line = typeof detail.line === 'number' ? detail.line : Number.NaN;
+    void locateLine(line, detail.options).then((result) => {
+      dispatchBridgeResponse(target, detail.requestId, true, undefined, result);
+    }).catch((error) => {
+      dispatchBridgeResponse(target, detail.requestId, false, error);
+    });
+  };
+
+  const onClearLocateRequest = (): void => {
+    clearLocate();
+  };
+
   target.addEventListener(RENDER_REQUEST_EVENT, onRenderRequest as EventListener);
   target.addEventListener(ANCHOR_REQUEST_EVENT, onAnchorRequest as EventListener);
+  target.addEventListener(LOCATE_REQUEST_EVENT, onLocateRequest as EventListener);
+  target.addEventListener(CLEAR_LOCATE_REQUEST_EVENT, onClearLocateRequest as EventListener);
 
   void switchTheme('');
   applyCurrentAttributes();
@@ -924,13 +1069,22 @@ export function attachMarkdownViewerElementRuntime(
       return viewerAssembler.getSnapshot().currentLine ?? panelViewer.getCurrentLine();
     },
     setScrollLine,
+    locateLine,
+    clearLocate,
+    refreshScrollContainer(): void {
+      applyResolvedScrollContainer(true);
+    },
+    refreshTheme,
     export(format: MarkdownViewerExportFormat, options?: MarkdownViewerExportOptions): Promise<void> {
       return inlineExportDocument(format, options);
     },
     destroy(): void {
+      invalidateActiveLocate();
       attributeObserver.disconnect();
       target.removeEventListener(RENDER_REQUEST_EVENT, onRenderRequest as EventListener);
       target.removeEventListener(ANCHOR_REQUEST_EVENT, onAnchorRequest as EventListener);
+      target.removeEventListener(LOCATE_REQUEST_EVENT, onLocateRequest as EventListener);
+      target.removeEventListener(CLEAR_LOCATE_REQUEST_EVENT, onClearLocateRequest as EventListener);
       target.removeEventListener(EXPORT_REQUEST_EVENT, onExportRequest as EventListener);
       panelViewer.destroy();
     },
@@ -944,47 +1098,156 @@ export function createMarkdownViewerElementClass(options: MarkdownViewerElementF
     }
 
     private runtimeController: MarkdownViewerElementRuntimeController | null = null;
+    private runtimeWaiters: Array<{
+      resolve: (controller: MarkdownViewerElementRuntimeController) => void;
+      reject: (error: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }> = [];
+    private pendingLocateCancels = new Set<() => void>();
+    private disconnectCleanupTimer: ReturnType<typeof setTimeout> | undefined;
+
+    private cancelPendingLocates(): void {
+      const cancels = Array.from(this.pendingLocateCancels);
+      this.pendingLocateCancels.clear();
+      for (const cancel of cancels) cancel();
+    }
+
+    private flushRuntimeWaiters(): void {
+      const controller = this.runtimeController;
+      if (!controller) return;
+      const waiters = this.runtimeWaiters.splice(0);
+      for (const waiter of waiters) {
+        clearTimeout(waiter.timer);
+        waiter.resolve(controller);
+      }
+    }
+
+    private waitForRuntimeController(): Promise<MarkdownViewerElementRuntimeController> {
+      if (this.runtimeController) {
+        return Promise.resolve(this.runtimeController);
+      }
+      return new Promise((resolve, reject) => {
+        const waiter = {
+          resolve,
+          reject,
+          timer: setTimeout(() => {
+            const index = this.runtimeWaiters.indexOf(waiter);
+            if (index >= 0) this.runtimeWaiters.splice(index, 1);
+            reject(new Error(
+              'markdown-viewer runtime not attached: the element is not connected or the runtime did not initialize. ' +
+              'Make sure the Markdown Viewer extension is installed and active on this page.',
+            ));
+          }, 10000),
+        };
+        this.runtimeWaiters.push(waiter);
+      });
+    }
 
     connectedCallback(): void {
+      if (this.disconnectCleanupTimer !== undefined) {
+        clearTimeout(this.disconnectCleanupTimer);
+        this.disconnectCleanupTimer = undefined;
+      }
       if (!this.runtimeController) {
         try {
           this.runtimeController = attachMarkdownViewerElementRuntime(this, options);
         } catch (error) {
           console.error('[markdown-viewer-element] createMountedViewer failed', error);
+          const waiters = this.runtimeWaiters.splice(0);
+          for (const waiter of waiters) {
+            clearTimeout(waiter.timer);
+            waiter.reject(error instanceof Error ? error : new Error(String(error)));
+          }
           throw error;
         }
+        this.flushRuntimeWaiters();
+        return;
       }
+      // Reconnect: only re-resolve/rebind the scroll container and catch up
+      // on any theme change missed while offline — keep the rendered DOM and
+      // never trigger a second render of `value`.
+      this.runtimeController.refreshScrollContainer();
+      this.runtimeController.refreshTheme();
     }
 
     disconnectedCallback(): void {
-      this.runtimeController?.destroy();
-      this.runtimeController = null;
+      // Do not destroy the runtime immediately: disconnecting/reconnecting
+      // must preserve the rendered DOM, content and locate state. Only rebind
+      // scrolling now, and destroy after a grace window if the element stays
+      // detached (SPA removals must not leak controllers/listeners).
+      this.runtimeController?.refreshScrollContainer();
+      if (this.runtimeController && this.disconnectCleanupTimer === undefined) {
+        this.disconnectCleanupTimer = setTimeout(() => {
+          this.disconnectCleanupTimer = undefined;
+          if (this.isConnected || !this.runtimeController) return;
+          this.runtimeController.destroy();
+          this.runtimeController = null;
+        }, ELEMENT_DISCONNECT_CLEANUP_MS);
+      }
     }
 
     attributeChangedCallback(name: string, oldValue: string | null, newValue: string | null): void {
-      if (!this.runtimeController || oldValue === newValue) return;
-
-      if (name === 'mode') {
-        this.runtimeController.destroy();
-        this.runtimeController = attachMarkdownViewerElementRuntime(this, options);
-        return;
-      }
-
+      if (oldValue === newValue) return;
       if (name === 'value') {
-        void this.render(newValue ?? '');
-        return;
+        this.cancelPendingLocates();
       }
-
-      if (name === 'scroll-line' && newValue) {
-        const line = Number.parseInt(newValue, 10);
-        if (Number.isFinite(line)) {
-          this.runtimeController.setScrollLine(line);
-        }
-      }
+      // Rendering / scroll-line / scroll-container / mode changes are handled
+      // by the runtime's own MutationObserver once attached; before attach,
+      // attachMarkdownViewerElementRuntime reads the observed attributes on
+      // connect. Keeping this callback free of duplicate render calls avoids
+      // double renders in the same-world path.
     }
 
     async render(markdown: string): Promise<void> {
-      await this.runtimeController?.render(markdown);
+      this.cancelPendingLocates();
+      const controller = await this.waitForRuntimeController();
+      await controller.render(markdown);
+    }
+
+    async locateLine(
+      line: number,
+      options?: MarkdownViewerLocateOptions,
+    ): Promise<MarkdownViewerLocateResult> {
+      this.cancelPendingLocates();
+      const cancelledResult: MarkdownViewerLocateResult = {
+        status: 'not-found',
+        line,
+        reason: 'cancelled',
+      };
+      let settled = false;
+      let resolveCancel: ((result: MarkdownViewerLocateResult) => void) | null = null;
+      const cancelPromise = new Promise<MarkdownViewerLocateResult>((resolve) => {
+        resolveCancel = resolve;
+      });
+      let cancel: () => void = () => undefined;
+      cancel = (): void => {
+        if (settled) return;
+        settled = true;
+        this.pendingLocateCancels.delete(cancel);
+        resolveCancel?.(cancelledResult);
+      };
+      this.pendingLocateCancels.add(cancel);
+
+      const run = (async (): Promise<MarkdownViewerLocateResult> => {
+        const controller = await this.waitForRuntimeController();
+        if (settled) return cancelledResult;
+        return controller.locateLine(line, options);
+      })();
+      try {
+        return await Promise.race([run, cancelPromise]);
+      } finally {
+        settled = true;
+        this.pendingLocateCancels.delete(cancel);
+      }
+    }
+
+    clearLocate(): void {
+      this.cancelPendingLocates();
+      void this.waitForRuntimeController().then((controller) => {
+        controller.clearLocate();
+      }).catch(() => {
+        // Runtime never attached — nothing to clear.
+      });
     }
 
     get value(): string | undefined {
@@ -1027,12 +1290,28 @@ export function createMarkdownViewerElementClass(options: MarkdownViewerElementF
       this.setAttribute('scroll-line', String(line));
     }
 
+    get scrollContainer(): string | undefined {
+      return this.getAttribute('scroll-container') ?? undefined;
+    }
+
+    set scrollContainer(selector: string | undefined) {
+      if (selector === undefined) {
+        this.removeAttribute('scroll-container');
+        return;
+      }
+      this.setAttribute('scroll-container', selector);
+    }
+
     getCurrentLine(): number | null {
       return this.runtimeController?.getCurrentLine() ?? null;
     }
 
     scrollToAnchor(anchor: string): void {
-      this.runtimeController?.scrollToAnchor(anchor);
+      void this.waitForRuntimeController().then((controller) => {
+        controller.scrollToAnchor(anchor);
+      }).catch(() => {
+        // Runtime never attached — anchor navigation cannot be delivered.
+      });
     }
 
     /**
@@ -1049,7 +1328,8 @@ export function createMarkdownViewerElementClass(options: MarkdownViewerElementF
       if (!normalized) {
         throw new Error(`Unsupported export format: ${String(format)}`);
       }
-      await this.runtimeController?.export(normalized, options);
+      const controller = await this.waitForRuntimeController();
+      await controller.export(normalized, options);
     }
   };
 }
