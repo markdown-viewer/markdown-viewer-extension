@@ -462,7 +462,7 @@ describe('Baseline: fixed theme "default"', () => {
     it('display math keeps block margins and KaTeX sizing', async () => {
       const m = await harness.measureLayout(
         path.join(LAYOUT_DIR, 'math.md'),
-        ['.katex-display', '.katex'],
+        ['.katex-display', '.katex', '.katex .msupsub .mord'],
         { ...FIXED_PARAMS, ...CENTER },
       );
       const display = firstOf(m, '.katex-display');
@@ -471,6 +471,9 @@ describe('Baseline: fixed theme "default"', () => {
       const inline = firstOf(m, '.katex');
       // 14pt body theme (db81b3c): KaTeX follows the body font size.
       assert.equal(inline.fontSize, '18.6667px', 'KaTeX should follow the body font size');
+      // Fails when the KaTeX that renders and the KaTeX stylesheet are different versions.
+      const superscript = firstOf(m, '.katex .msupsub .mord');
+      assert.ok(px(superscript.fontSize) < px(inline.fontSize), 'Superscripts should be smaller than the formula');
     });
   });
 });

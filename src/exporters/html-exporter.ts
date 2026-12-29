@@ -1,3 +1,4 @@
+import katex from 'katex';
 import type { DocumentService } from '../types/platform';
 import { ResourceEmbedder } from './resource-embedder';
 import { collectContentCss } from './export-styles';
@@ -19,7 +20,8 @@ export interface HtmlExportResult {
   error?: string;
 }
 
-const KATEX_CDN_URL = 'https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css';
+// Same version as the bundled KaTeX: class names differ between releases.
+const KATEX_CDN_URL = `https://cdn.jsdelivr.net/npm/katex@${katex.version}/dist/katex.min.css`;
 
 const EXPORT_LAYOUT_CSS = `
 html, body {
