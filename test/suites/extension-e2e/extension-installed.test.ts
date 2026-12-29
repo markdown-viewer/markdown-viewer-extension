@@ -568,10 +568,11 @@ describe('installed Chrome extension (three open modes × full fixture matrix)',
       run: async (mode) => {
         const ctx = (n: string) => `[${mode}] math: ${n}`;
         await waitForContent(mode, '.katex-display');
-        const m = await measure(mode, ['.katex-display', '.katex']);
+        const m = await measure(mode, ['.katex-display', '.katex', '.katex .msupsub .mord']);
         const display = firstOf(m, '.katex-display');
         assert.ok(px(display.marginTop) > 0 && px(display.marginBottom) > 0, ctx('display math should keep block margins'));
         assert.equal(firstOf(m, '.katex').fontSize, '18.6667px', ctx('KaTeX should follow the body font size'));
+        assert.ok(px(firstOf(m, '.katex .msupsub .mord').fontSize) < px(firstOf(m, '.katex').fontSize), ctx('superscripts should be smaller than the formula'));
       },
     },
   ];
